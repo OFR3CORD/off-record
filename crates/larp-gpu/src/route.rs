@@ -1,0 +1,867 @@
+//! The benchmark route (`LARP_BENCH=city`, driven by `larp_hle`'s bench run):
+//! the built-in city route ([`CITY`]) flown in this process, the dev camera
+//! along the streets and the player held over it, with the title Presents
+//! inside a window of route seconds measured.
+//!
+//! Ported from Darner by TrustNo1-Coder (GPL-3.0-or-later),
+//! `crates/darner-gpu/src/route.rs` at 37d76df6 (the driven route of
+//! 52c914ee): its route format, the player's and the dev camera's rows, the
+//! phases and the measure window. Left out: Darner's remote block (an outside
+//! tool asking for a route file), the trainer's free camera and the settings
+//! advisor around it.
+//!
+//! Why in this process: Darner's kit first flew the player from a tool
+//! outside the process that read the title's memory about 200 times a
+//! second. Each read from outside takes the process's address-space lock,
+//! which the write watch (`GetWriteWatch`) takes too, so a bench run spent
+//! several times the write watch time of normal play. Here no outside
+//! program touches the title's memory.
+//!
+//! The route text: lines starting with a digit are `SECONDS X Y Z [OVER]`
+//! (world metres, Z up), `# part: NAME FROM TO` names a stretch in seconds
+//! (the record's segment, 1-based in file order).
+//!
+//! What a step writes, for the player the title follows: P = [image +
+//! 0x7efe9b0], O = [P + 0x38], B = [O + 0x20]; P + 0x70 and O + 0x80 get the
+//! position in cell form (x, y inside the 32 m cell, z, then the cell's two
+//! numbers as int16), and with a body B + 0xc0 the same at the body's own
+//! offset (the three floats at B + 0x140), B + 0x210 and B + 0x250 the world
+//! position, B + 0xd0, + 0x150 and + 0x170 the velocity (z + 0.5 while level,
+//! so the body does not settle), and B + 0xe0, + 0x160 and + 0x180 zero. The
+//! offsets are of the title build b99f876b, the one larp runs.
+//!
+//! The dev camera: the debug director D = [image + 0x98c1488] (its vtable at
+//! image + 0x65b1c60), both its frames (D + 0x20 and D + 0x180, 0xb0 bytes
+//! each, from the template at image + 0xa02cf40: right, forward and up rows,
+//! the position in cell form, depth of field made neutral) and D + 0x258 = 1,
+//! D + 0x25d..0x25f = 0; the 8 bytes at D + 0x258 are put back when the route
+//! ends. The player is held at the camera's x, y and `char_z` (90 m) so the
+//! title fills the streets around the camera with him out of view.
+//!
+//! The phases: holding the first point until the body has been there 2 s
+//! (30 s at most, else given up), the route from that moment (the route
+//! clock), then holding the last point, then done: the writes stop.
+//!
+//! Memory: the title's pointers are read and its rows written in this
+//! process ([`load`], [`store`]): to the guards and the write watch a row
+//! written here is our write into title memory (`crate::watch::writing`).
+//! Each pointer must lie in the title's window, and whenever P, O or B is new
+//! its rows' pages are checked with `VirtualQuery`. A copy that faults
+//! anyway (a body the title freed since) fails cleanly and the step counts
+//! no body.
+//!
+//! Cost with no run: [`driven_step`] is one relaxed load and a branch.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
+
+/// In the title's image: the pointer to the player's entity.
+const IMG_CHILD: u64 = 0x07ef_e9b0;
+
+/// Positions are kept inside 32 m cells.
+const CELL: f64 = 32.0;
+
+/// The dev camera: the director's pointer, its vtable, the frame template.
+const D_PTR: u64 = 0x098c_1488;
+const D_VTABLE: u64 = 0x065b_1c60;
+const FRAME_TEMPLATE: u64 = 0x0a02_cf40;
+const FRAME_LEN: usize = 0xb0;
+/// The heading table's step and its averaging half-width.
+const DT: f64 = 0.02;
+const EASE: f64 = 0.75;
+/// The camera's pitch in degrees.
+const PITCH: f64 = -3.0;
+
+/// How long the body must have been at the first point before the route starts.
+const HOLD_FIRST_S: f64 = 2.0;
+/// Given up when the body has not held the first point that long by then.
+const HOLD_FIRST_MAX_S: f64 = 30.0;
+/// The clean check counts from this far into the route (its own hold at the start).
+const CHECK_FROM_S: f64 = 5.0;
+
+/// Where title memory lies (`larp_hle` xmem: from 4 GiB up to 40 bits).
+const WINDOW: (u64, u64) = (1 << 32, 1 << 40);
+
+/// The phases.
+pub const HOLDING_FIRST: u32 = 1;
+pub const FLYING: u32 = 2;
+pub const HOLDING_LAST: u32 = 3;
+pub const DONE: u32 = 4;
+pub const GAVE_UP: u32 = 5;
+
+/// A route: keys `[seconds, x, y, z]` raised, and named parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    keys: Vec<[f64; 4]>,
+    parts: Vec<(String, f64, f64)>,
+    /// Heading (degrees) every `DT` seconds: the direction of travel, held
+    /// through stops, averaged over `EASE` seconds each side.
+    hd: Vec<f64>,
+}
+
+impl Route {
+    /// Reads the route text; every point raised by `up` metres. `None` with
+    /// fewer than two points or times going backwards.
+    pub fn parse(text: &str, up: f64) -> Option<Route> {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_start();
+            if line.starts_with(|c: char| c.is_ascii_digit()) {
+                let body = line.split('#').next().unwrap_or("");
+                let v: Vec<f64> = body.split_whitespace().take(4).filter_map(|w| w.parse().ok()).collect();
+                if v.len() < 4 {
+                    return None;
+                }
+                keys.push([v[0], v[1], v[2], v[3] + up]);
+            } else if let Some(rest) = line.strip_prefix('#').map(str::trim_start).and_then(|l| l.strip_prefix("part:")) {
+                let w: Vec<&str> = rest.split_whitespace().collect();
+                if let [name, from, to, ..] = w[..]
+                    && let (Ok(from), Ok(to)) = (from.parse(), to.parse())
+                {
+                    parts.push((name.to_string(), from, to));
+                }
+            }
+        }
+        let ordered = keys.windows(2).all(|w| w[1][0] >= w[0][0]);
+        if keys.len() < 2 || !ordered {
+            return None;
+        }
+        let mut route = Route { keys, parts, hd: Vec::new() };
+        route.hd = route.headings();
+        Some(route)
+    }
+
+    /// The heading table: positions every `DT`, speed by central
+    /// differences, the angle of the nearest earlier moving sample (the first
+    /// moving one before any), then a box average of its cosine and sine over
+    /// `EASE` seconds each side, ends held.
+    fn headings(&self) -> Vec<f64> {
+        let n = (self.end() / DT).floor() as usize + 1;
+        let p: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let q = self.at(i as f64 * DT).0;
+                [q[0], q[1]]
+            })
+            .collect();
+        let v: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let (a, b, span) = match (i, n) {
+                    (_, 1) => (0, 0, 1.0),
+                    (0, _) => (0, 1, DT),
+                    (i, n) if i == n - 1 => (n - 2, n - 1, DT),
+                    (i, _) => (i - 1, i + 1, 2.0 * DT),
+                };
+                [(p[b][0] - p[a][0]) / span, (p[b][1] - p[a][1]) / span]
+            })
+            .collect();
+        let moving: Vec<bool> = v.iter().map(|v| v[0].hypot(v[1]) > 0.05).collect();
+        let first = moving.iter().position(|&m| m).unwrap_or(0);
+        let mut last: Option<usize> = None;
+        let ang: Vec<f64> = (0..n)
+            .map(|i| {
+                if moving[i] {
+                    last = Some(i);
+                }
+                let j = last.unwrap_or(first);
+                v[j][1].atan2(v[j][0])
+            })
+            .collect();
+        let w = (EASE / DT) as usize;
+        let at = |i: isize| ang[i.clamp(0, n as isize - 1) as usize];
+        (0..n as isize)
+            .map(|i| {
+                let (mut c, mut s) = (0.0, 0.0);
+                for k in i - w as isize..=i + w as isize {
+                    c += at(k).cos();
+                    s += at(k).sin();
+                }
+                s.atan2(c).to_degrees()
+            })
+            .collect()
+    }
+
+    /// The camera's heading (degrees) at route second `t`.
+    pub fn heading(&self, t: f64) -> f64 {
+        let i = ((t.clamp(0.0, self.end()) / DT).round() as usize).min(self.hd.len() - 1);
+        self.hd[i]
+    }
+
+    /// The route's length in seconds.
+    pub fn end(&self) -> f64 {
+        self.keys.last().map_or(0.0, |k| k[0])
+    }
+
+    /// Where the camera is at route second `t` and how fast it moves there
+    /// (straight lines between the points, held at both ends; no speed on a
+    /// jump over 150 m/s).
+    pub fn at(&self, t: f64) -> ([f64; 3], [f64; 3]) {
+        let k = &self.keys;
+        let t = t.clamp(k[0][0], self.end());
+        let i = k.windows(2).position(|w| t <= w[1][0]).unwrap_or(k.len() - 2);
+        let (a, b) = (k[i], k[i + 1]);
+        let span = b[0] - a[0];
+        let f = if span > 0.0 { ((t - a[0]) / span).clamp(0.0, 1.0) } else { 1.0 };
+        let pos = std::array::from_fn(|j| a[j + 1] + (b[j + 1] - a[j + 1]) * f);
+        let d: [f64; 3] = std::array::from_fn(|j| b[j + 1] - a[j + 1]);
+        let len = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let vel = if span > 0.0 && len / span < 150.0 { d.map(|x| x / span) } else { [0.0; 3] };
+        (pos, vel)
+    }
+
+    /// The part (1-based, in file order) route second `t` is in; 0 for none.
+    pub fn segment(&self, t: f64) -> u32 {
+        self.parts.iter().position(|&(_, a, b)| a <= t && t < b).map_or(0, |i| i as u32 + 1)
+    }
+
+    /// The part named `name` as (from, to) route seconds.
+    pub fn part(&self, name: &str) -> Option<(f64, f64)> {
+        self.parts.iter().find(|(n, _, _)| n == name).map(|&(_, a, b)| (a, b))
+    }
+
+    /// The named parts in file order.
+    pub fn parts(&self) -> impl Iterator<Item = (&str, f64, f64)> {
+        self.parts.iter().map(|(n, a, b)| (n.as_str(), *a, *b))
+    }
+
+    /// The first point.
+    pub fn first(&self) -> [f64; 3] {
+        self.at(self.keys[0][0]).0
+    }
+}
+
+/// A position in the title's cell form: x and y inside the 32 m cell, z, then
+/// the cell's two numbers as int16 (rounded half to even).
+pub fn cell_row(p: [f64; 3]) -> [u8; 16] {
+    let cx = (p[0] / CELL).round_ties_even();
+    let cy = (p[1] / CELL).round_ties_even();
+    let mut row = [0u8; 16];
+    row[0..4].copy_from_slice(&((p[0] - cx * CELL) as f32).to_le_bytes());
+    row[4..8].copy_from_slice(&((p[1] - cy * CELL) as f32).to_le_bytes());
+    row[8..12].copy_from_slice(&(p[2] as f32).to_le_bytes());
+    row[12..14].copy_from_slice(&(cx as i16).to_le_bytes());
+    row[14..16].copy_from_slice(&(cy as i16).to_le_bytes());
+    row
+}
+
+/// The city camera route, built in: Darner's bench kit `cam-city.txt`.
+pub const CITY: &str = include_str!("../routes/cam-city.txt");
+
+/// [`CITY`] read for the dev camera (not raised).
+pub fn city() -> Option<Route> {
+    Route::parse(CITY, 0.0)
+}
+
+/// How a run flies its route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drive {
+    /// The player's height while he is held over the camera.
+    pub char_z: f64,
+    /// The route seconds whose title Presents are measured.
+    pub measure: (f64, f64),
+    /// How long the last point is held after the flight, in seconds.
+    pub hold_last: f64,
+}
+
+/// A run that ended: its phase ([`DONE`] or [`GAVE_UP`]), the body's share of
+/// the checked steps in thousandths, and per measured title Present its
+/// route part and the milliseconds since the Present before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flight {
+    pub phase: u32,
+    pub body_permille: u32,
+    pub samples: Vec<(u32, f32)>,
+}
+
+/// The run's state between steps.
+struct Run {
+    route: Route,
+    how: Drive,
+    asked: Instant,
+    phase: u32,
+    /// Since when the body has held the first point.
+    body_since: Option<Instant>,
+    /// The route clock's zero, once flying.
+    began: Option<Instant>,
+    /// When the last point's hold began.
+    end_hold: Option<Instant>,
+    /// Checked steps, and those with a body.
+    checked: u64,
+    with_body: u64,
+    /// P, O, B whose rows were last found usable (0: check again).
+    known: (u64, u64, u64),
+    /// The director, the 8 bytes at D + 0x258 to put back, and the frame
+    /// template; `None` until found.
+    camera: Option<(u64, [u8; 8], [u8; FRAME_LEN])>,
+    samples: Vec<(u32, f32)>,
+    last_present: Option<Instant>,
+}
+
+impl Run {
+    fn new(route: Route, how: Drive, now: Instant) -> Run {
+        Run {
+            route,
+            how,
+            asked: now,
+            phase: HOLDING_FIRST,
+            body_since: None,
+            began: None,
+            end_hold: None,
+            checked: 0,
+            with_body: 0,
+            known: (0, 0, 0),
+            camera: None,
+            samples: Vec::new(),
+            last_present: None,
+        }
+    }
+}
+
+static DRIVEN: Mutex<Option<Run>> = Mutex::new(None);
+/// Whether [`DRIVEN`] holds a run: what [`driven_step`] asks first.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The title's image base, as `larp_hle` gave it ([`set_image`]); 0 unknown.
+static IMAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The route's place at the newest title Present while flying, for the
+/// benchmark record (`crate::bench`): segment (0 none), then x, y, z,
+/// heading, speed as f32 bits. Segment `u32::MAX`: no tags.
+pub(crate) static TAGS: [AtomicU32; 6] = [const { AtomicU32::new(u32::MAX) }; 6];
+
+/// Where the title's main image is mapped.
+pub fn set_image(base: Option<usize>) {
+    if let Some(base) = base {
+        IMAGE.store(base as u64, Ordering::Relaxed);
+    }
+}
+
+fn image() -> Option<u64> {
+    Some(IMAGE.load(Ordering::Relaxed)).filter(|&b| b != 0)
+}
+
+/// Starts flying `route`; false when a run is still there.
+pub fn drive(route: Route, how: Drive) -> bool {
+    let mut slot = DRIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return false;
+    }
+    tracing::info!(seconds = route.end(), char_z = how.char_z, "bench route: flying the built-in route");
+    *slot = Some(Run::new(route, how, Instant::now()));
+    ACTIVE.store(true, Ordering::Release);
+    true
+}
+
+/// The run's phase and route second; `None` without one.
+pub fn driven() -> Option<(u32, f64)> {
+    let slot = DRIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let run = slot.as_ref()?;
+    let t = match run.phase {
+        HOLDING_FIRST => 0.0,
+        FLYING => run.began.map_or(0.0, |b| b.elapsed().as_secs_f64()),
+        _ => run.route.end(),
+    };
+    Some((run.phase, t))
+}
+
+/// The run once it ended (done or given up), taken out; `None` without one
+/// or while it still flies.
+pub fn take_flight() -> Option<Flight> {
+    let mut slot = DRIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.as_ref().is_some_and(|r| matches!(r.phase, DONE | GAVE_UP)) {
+        return None;
+    }
+    let mut run = slot.take()?;
+    ACTIVE.store(false, Ordering::Release);
+    release_camera(&mut run);
+    clear_tags();
+    Some(Flight { phase: run.phase, body_permille: permille(&run), samples: std::mem::take(&mut run.samples) })
+}
+
+/// Ends the run at once: the title gets its camera back and the writes stop.
+pub fn stop_driven() {
+    let run = DRIVEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    ACTIVE.store(false, Ordering::Release);
+    clear_tags();
+    if let Some(mut run) = run {
+        release_camera(&mut run);
+        tracing::info!("bench route: stopped");
+    }
+}
+
+fn clear_tags() {
+    TAGS[0].store(u32::MAX, Ordering::Relaxed);
+}
+
+/// One step of the run, at title Present `frame` (`crate::queue`) or a pad
+/// poll (`None`, `larp_hle` gameinput).
+pub fn driven_step(frame: Option<u64>) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut slot = DRIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(run) = slot.as_mut() else {
+        return;
+    };
+    if let Some(tags) = advance(run, image(), frame.is_some(), Instant::now()) {
+        for (at, v) in TAGS.iter().zip(tags) {
+            at.store(v, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether host pipelines are queued or being made (the run waits for none
+/// before it flies).
+pub fn pipelines_busy() -> bool {
+    crate::pipeline::making() > 0
+}
+
+/// When the world was first shown: the first second of 500 draws a frame or
+/// more (`crate::host`'s frame meter, [`world_seen`]).
+static WORLD_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn world_seen() {
+    WORLD_SINCE.get_or_init(Instant::now);
+}
+
+/// When the world was first shown, if it was.
+pub fn world_since() -> Option<Instant> {
+    WORLD_SINCE.get().copied()
+}
+
+/// One step of `run` at `now`: the tags for this Present (`present`), while
+/// flying or holding the last point.
+fn advance(run: &mut Run, image: Option<u64>, present: bool, now: Instant) -> Option<[u32; 6]> {
+    let end = run.route.end();
+    let (tgt, vel, t) = match run.phase {
+        HOLDING_FIRST => (run.route.first(), [0.0; 3], 0.0),
+        FLYING => {
+            let t = run.began.map_or(0.0, |b| now.duration_since(b).as_secs_f64());
+            let (p, v) = run.route.at(t);
+            (p, v, t)
+        }
+        HOLDING_LAST => (run.route.at(end).0, [0.0; 3], end),
+        _ => return None,
+    };
+    let body = match image {
+        None => false,
+        Some(base) => {
+            let hdg = run.route.heading(t);
+            if !put_camera(run, base, tgt, hdg) {
+                run.phase = GAVE_UP;
+                tracing::warn!("bench route: given up, the dev camera's director was not found or not writable");
+                release_camera(run);
+                return None;
+            }
+            place(run, base, [tgt[0], tgt[1], run.how.char_z], [vel[0], vel[1], 0.0], 0.5)
+        }
+    };
+    match run.phase {
+        HOLDING_FIRST => {
+            run.body_since = if body { Some(run.body_since.unwrap_or(now)) } else { None };
+            if run.body_since.is_some_and(|s| now.duration_since(s).as_secs_f64() >= HOLD_FIRST_S) {
+                run.phase = FLYING;
+                run.began = Some(now);
+                tracing::info!(
+                    after_s = now.duration_since(run.asked).as_secs_f64(),
+                    "bench route: the body held the first point; flying"
+                );
+            } else if now.duration_since(run.asked).as_secs_f64() > HOLD_FIRST_MAX_S {
+                run.phase = GAVE_UP;
+                release_camera(run);
+                tracing::warn!("bench route: given up, the body never held the first point for 2 s in 30 s");
+            }
+        }
+        FLYING => {
+            if t >= CHECK_FROM_S {
+                run.checked += 1;
+                run.with_body += u64::from(body);
+            }
+            if present {
+                let (from, to) = run.how.measure;
+                if let Some(last) = run.last_present
+                    && t >= from
+                    && t <= to
+                {
+                    run.samples.push((run.route.segment(t), now.duration_since(last).as_secs_f32() * 1000.0));
+                }
+                run.last_present = Some(now);
+            }
+            if t >= end {
+                run.phase = HOLDING_LAST;
+                run.end_hold = Some(now);
+            }
+        }
+        HOLDING_LAST => {
+            if run.end_hold.is_some_and(|e| now.duration_since(e).as_secs_f64() >= run.how.hold_last) {
+                release_camera(run);
+                run.phase = DONE;
+                tracing::info!(body_permille = permille(run), "bench route: done; the writes stop");
+            }
+        }
+        _ => {}
+    }
+    if !present || !matches!(run.phase, FLYING | HOLDING_LAST) {
+        return None;
+    }
+    let speed = vel.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let f = |x: f64| (x as f32).to_bits();
+    Some([run.route.segment(t), f(tgt[0]), f(tgt[1]), f(tgt[2]), f(run.route.heading(t)), f(speed)])
+}
+
+fn permille(run: &Run) -> u32 {
+    (run.with_body * 1000).checked_div(run.checked).map_or(0, |p| p as u32)
+}
+
+/// Whether `a` lies in the window of the title's memory.
+fn inside(a: u64) -> bool {
+    (WINDOW.0..WINDOW.1).contains(&a)
+}
+
+/// The pointer the title keeps at `a`; 0 when the read faulted.
+fn pointer_at(a: u64) -> u64 {
+    let mut word = [0u8; 8];
+    if load(a, &mut word) { u64::from_le_bytes(word) } else { 0 }
+}
+
+/// True when `[a, a + len)` is committed memory that is neither a guard page
+/// nor no-access (one `VirtualQuery` a region). Read-only pages pass: the
+/// guards make title memory so, and [`store`] opens them.
+fn usable(a: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let mut at = a;
+    while at < a + len {
+        // SAFETY: a plain query of our own address space into a local.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = size_of::<MEMORY_BASIC_INFORMATION>();
+        // SAFETY: as above.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+            return false;
+        }
+        let end = info.BaseAddress as u64 + info.RegionSize as u64;
+        if end <= at {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+/// Stores `bytes` at `address` in our own process as our write into title
+/// memory: its guarded blocks opened first (`crate::watch::writing`), then the
+/// in-place copy while the runtime cannot remap it, else `WriteProcessMemory`
+/// (which checks the target and fails cleanly). False when it could not.
+fn store(address: u64, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (at, len) = (address as usize, bytes.len());
+    let _written = crate::watch::writing(at, len);
+    if let Some(_mapped) = crate::watch::title_memory_reading_now(at, len)
+        && crate::safecopy::copy_known(bytes.as_ptr(), at as *mut u8, len)
+    {
+        return true;
+    }
+    let mut done = 0;
+    // SAFETY: the call checks the target itself and fails cleanly; the
+    // source is our own slice.
+    let ok = unsafe { WriteProcessMemory(GetCurrentProcess(), address as _, bytes.as_ptr().cast(), len, &mut done) != 0 };
+    ok && done == len
+}
+
+/// Reads `out.len()` bytes at `address` in our own process: the guarded copy
+/// first, then `ReadProcessMemory`; false when neither could.
+fn load(address: u64, out: &mut [u8]) -> bool {
+    // The destination is our own slice; a fault at the source fails cleanly.
+    if crate::safecopy::copy_known(address as *const u8, out.as_mut_ptr(), out.len()) {
+        return true;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    // SAFETY: the call checks the source itself and fails cleanly; the
+    // destination is our own slice.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as _, out.as_mut_ptr().cast(), out.len(), &mut done) != 0
+    };
+    ok && done == out.len()
+}
+
+/// The camera's three rows (right, forward, up) for `heading` and `pitch` in degrees.
+fn camera_rows(heading: f64, pitch: f64) -> [[f64; 3]; 3] {
+    let (a, e) = (heading.to_radians(), pitch.to_radians());
+    let f = [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()];
+    let r = [a.sin(), -a.cos(), 0.0];
+    let u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    [r, f, u]
+}
+
+/// One camera frame from the template.
+fn camera_frame(template: &[u8; FRAME_LEN], pos: [f64; 3], heading: f64) -> [u8; FRAME_LEN] {
+    let mut fb = *template;
+    for (k, row) in camera_rows(heading, PITCH).iter().enumerate() {
+        for (j, x) in row.iter().enumerate() {
+            fb[16 * k + 4 * j..16 * k + 4 * j + 4].copy_from_slice(&(*x as f32).to_le_bytes());
+        }
+    }
+    fb[0x30..0x40].copy_from_slice(&cell_row(pos));
+    fb[0x70..0x74].copy_from_slice(&500.0f32.to_le_bytes());
+    fb[0x74..0x78].copy_from_slice(&0.0f32.to_le_bytes());
+    fb
+}
+
+/// Puts the dev camera at `pos` facing `heading`; false when the director is
+/// not there (found once, then reused).
+fn put_camera(run: &mut Run, image: u64, pos: [f64; 3], heading: f64) -> bool {
+    if run.camera.is_none() {
+        let d = pointer_at(image + D_PTR);
+        if !inside(d) || !usable(d, 0x260) || pointer_at(d).wrapping_sub(image) != D_VTABLE {
+            return false;
+        }
+        let mut st0 = [0u8; 8];
+        let mut template = [0u8; FRAME_LEN];
+        if !load(d + 0x258, &mut st0) || !load(image + FRAME_TEMPLATE, &mut template) {
+            return false;
+        }
+        run.camera = Some((d, st0, template));
+        tracing::info!(director = format_args!("{d:#x}"), "bench route: the dev camera flies the route");
+    }
+    let Some((d, _, template)) = run.camera else {
+        return false;
+    };
+    let fb = camera_frame(&template, pos, heading);
+    store(d + 0x20, &fb) & store(d + 0x180, &fb) & store(d + 0x258, &1i32.to_le_bytes()) & store(d + 0x25d, &[0, 0])
+}
+
+/// Gives the title its camera back: D + 0x258's 8 bytes as they were.
+fn release_camera(run: &mut Run) {
+    if let Some((d, st0, _)) = run.camera.take() {
+        store(d + 0x258, &st0);
+        tracing::info!("bench route: the dev camera released");
+    }
+}
+
+/// Writes the player's rows at `tgt` moving at `vel`; true when the body
+/// exists and was written.
+fn place(run: &mut Run, image: u64, tgt: [f64; 3], vel: [f64; 3], bias: f64) -> bool {
+    let p = pointer_at(image + IMG_CHILD);
+    if !inside(p) || (run.known.0 != p && !usable(p, 0x80)) {
+        return false;
+    }
+    let o = pointer_at(p + 0x38);
+    if !inside(o) || (run.known.1 != o && !usable(o, 0x90)) {
+        return false;
+    }
+    let b = pointer_at(o + 0x20);
+    let mut body = inside(b) && (run.known.2 == b || usable(b, 0x260));
+    run.known = (p, o, if body { b } else { 0 });
+    if body {
+        let mut raw = [0u8; 12];
+        let off: [f32; 3] = if load(b + 0x140, &mut raw) {
+            std::array::from_fn(|j| f32::from_le_bytes([raw[4 * j], raw[4 * j + 1], raw[4 * j + 2], raw[4 * j + 3]]))
+        } else {
+            [f32::NAN; 3]
+        };
+        let off = if off.iter().all(|x| x.is_finite() && x.abs() < 3.0) { off.map(f64::from) } else { [0.0; 3] };
+        body &= store(b + 0xc0, &cell_row(std::array::from_fn(|j| tgt[j] + off[j])));
+        let world: Vec<u8> = tgt.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+        body &= store(b + 0x210, &world) & store(b + 0x250, &world);
+        let v: Vec<u8> = [vel[0], vel[1], vel[2] + bias, 0.0].iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+        for at in [0xd0, 0x150, 0x170] {
+            body &= store(b + at, &v);
+        }
+        for at in [0xe0, 0x160, 0x180] {
+            body &= store(b + at, &[0u8; 16]);
+        }
+        if !body {
+            run.known.2 = 0;
+        }
+    }
+    let row = cell_row(tgt);
+    if !(store(p + 0x70, &row) & store(o + 0x80, &row)) {
+        run.known = (0, 0, 0);
+    }
+    body
+}
+
+/// What a measured flight gives: frames, fps over the window, the median,
+/// the 99th percentile and the worst frame time, the fps of the slowest
+/// tenth and hundredth (1000 / their frame time percentile), and the frames
+/// over 50 and 100 ms. `None` with fewer than 30 frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Measure {
+    pub frames: usize,
+    pub fps: f64,
+    pub median_ms: f64,
+    pub p99_ms: f64,
+    pub worst_ms: f64,
+    pub low10_fps: f64,
+    pub low1_fps: f64,
+    pub over50: usize,
+    pub over100: usize,
+}
+
+impl Measure {
+    pub fn of(ms: impl Iterator<Item = f32>) -> Option<Measure> {
+        let mut v: Vec<f64> = ms.map(f64::from).collect();
+        if v.len() < 30 {
+            return None;
+        }
+        v.sort_unstable_by(f64::total_cmp);
+        let n = v.len();
+        // Nearest rank: the smallest value with at least `q` of them at or below.
+        let q = |q: f64| v[((q * n as f64).ceil() as usize).clamp(1, n) - 1];
+        let total: f64 = v.iter().sum();
+        Some(Measure {
+            frames: n,
+            fps: n as f64 * 1000.0 / total,
+            median_ms: q(0.5),
+            p99_ms: q(0.99),
+            worst_ms: v[n - 1],
+            low10_fps: 1000.0 / q(0.9),
+            low1_fps: 1000.0 / q(0.99),
+            over50: v.iter().filter(|&&x| x > 50.0).count(),
+            over100: v.iter().filter(|&&x| x > 100.0).count(),
+        })
+    }
+
+    /// The summary's words: `fps 41.2 median 24.1 ms p99 38.0 ms ...`.
+    pub fn text(&self) -> String {
+        format!(
+            "fps {:.1}, median {:.2} ms, low 10% {:.1} fps, low 1% {:.1} fps, p99 {:.2} ms, worst {:.1} ms, \
+             over 50 ms {}, over 100 ms {}, frames {}",
+            self.fps,
+            self.median_ms,
+            self.low10_fps,
+            self.low1_fps,
+            self.p99_ms,
+            self.worst_ms,
+            self.over50,
+            self.over100,
+            self.frames
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTE: &str = "# name: t\n# part: fast 1.0 3.0\n# part: slow 3.0 4.0\n0.00 0 0 10 8.0  # start\n2.00 20 0 10\n4.00 20 10 12 8.0\n";
+
+    #[test]
+    fn a_route_is_read_raised_and_followed() {
+        let r = Route::parse(ROUTE, 50.0).unwrap();
+        assert_eq!(r.end(), 4.0);
+        assert_eq!(r.first(), [0.0, 0.0, 60.0]);
+        let (p, v) = r.at(1.0);
+        assert_eq!(p, [10.0, 0.0, 60.0]);
+        assert_eq!(v, [10.0, 0.0, 0.0]);
+        let (p, v) = r.at(3.0);
+        assert_eq!(p, [20.0, 5.0, 61.0]);
+        assert_eq!(v, [0.0, 5.0, 1.0]);
+        assert_eq!(r.at(9.0).0, [20.0, 10.0, 62.0]);
+        assert_eq!((r.segment(0.5), r.segment(1.0), r.segment(3.5), r.segment(4.0)), (0, 1, 2, 0));
+    }
+
+    #[test]
+    fn the_camera_faces_the_way_the_route_goes() {
+        let r = Route::parse("0 0 0 10\n5 0 0 10\n15 100 0 10\n25 100 100 10\n30 100 100 10\n", 0.0).unwrap();
+        assert!((r.heading(0.0) - 0.0).abs() < 1e-6, "a hold takes the first moving heading: {}", r.heading(0.0));
+        assert!((r.heading(10.0) - 0.0).abs() < 1e-6);
+        assert!((r.heading(20.0) - 90.0).abs() < 1e-6);
+        assert!((r.heading(30.0) - 90.0).abs() < 1e-6, "held after the end: {}", r.heading(30.0));
+        let mid = r.heading(15.0);
+        assert!(mid > 30.0 && mid < 60.0, "eased through the corner: {mid}");
+        let t = [7u8; FRAME_LEN];
+        let fb = camera_frame(&t, [10.0, 20.0, 30.0], 90.0);
+        let f = |i: usize| f32::from_le_bytes(fb[i..i + 4].try_into().unwrap());
+        // facing +y: right is +x, forward (0, cos -3, sin -3)
+        assert!((f(0) - 1.0).abs() < 1e-6 && f(4).abs() < 1e-6);
+        assert!(f(16).abs() < 1e-6 && (f(20) - (-3f32).to_radians().cos()).abs() < 1e-6);
+        assert_eq!((fb[12], fb[0x40], f(0x70), f(0x74)), (7, 7, 500.0, 0.0));
+    }
+
+    #[test]
+    fn not_a_route() {
+        assert_eq!(Route::parse("# nothing\n", 0.0), None);
+        assert_eq!(Route::parse("0 1 2 3\n", 0.0), None);
+        assert_eq!(Route::parse("2 0 0 0\n1 0 0 0\n", 0.0), None);
+    }
+
+    #[test]
+    fn cells_as_the_kit_writes_them() {
+        let f = |row: &[u8; 16], i: usize| f32::from_le_bytes(row[i..i + 4].try_into().unwrap());
+        let h = |row: &[u8; 16], i: usize| i16::from_le_bytes(row[i..i + 2].try_into().unwrap());
+        // -690 / 32 = -21.56 -> -22, -690 + 704 = 14; 300 / 32 = 9.375 -> 9, 300 - 288 = 12
+        let a = cell_row([-690.0, 300.0, 60.1]);
+        assert_eq!((f(&a, 0), f(&a, 4), f(&a, 8), h(&a, 12), h(&a, 14)), (14.0, 12.0, 60.1, -22, 9));
+        // half to even: 16 / 32 = 0.5 -> 0, 48 / 32 = 1.5 -> 2
+        let b = cell_row([16.0, 48.0, 0.0]);
+        assert_eq!((h(&b, 12), h(&b, 14)), (0, 2));
+    }
+
+    #[test]
+    fn the_built_in_city_route_is_read() {
+        let r = city().expect("the built-in route parses");
+        assert!((r.end() - 172.09).abs() < 1e-9, "length {}", r.end());
+        assert_eq!(r.first(), [-690.0, 300.0, 10.1]);
+        assert_eq!(r.part("fast"), Some((5.0, 74.2)));
+        assert_eq!(r.part("slow"), Some((78.6, 170.1)));
+        assert_eq!(r.parts().count(), 2);
+    }
+
+    fn how(measure: (f64, f64)) -> Drive {
+        Drive { char_z: 90.0, measure, hold_last: 0.0 }
+    }
+
+    #[test]
+    fn a_run_without_the_title_gives_up() {
+        let t0 = Instant::now();
+        let mut run = Run::new(Route::parse(ROUTE, 0.0).unwrap(), how((1.0, 3.0)), t0);
+        assert_eq!(advance(&mut run, None, true, t0), None);
+        assert_eq!(run.phase, HOLDING_FIRST);
+        advance(&mut run, None, true, t0 + std::time::Duration::from_secs(31));
+        assert_eq!(run.phase, GAVE_UP);
+        assert!(run.samples.is_empty());
+    }
+
+    #[test]
+    fn a_flight_measures_only_its_window_tags_its_parts_and_ends() {
+        let t0 = Instant::now();
+        let mut run = Run::new(Route::parse(ROUTE, 0.0).unwrap(), how((1.0, 2.0)), t0);
+        run.phase = FLYING;
+        run.began = Some(t0);
+        let ms = std::time::Duration::from_millis;
+        let mut tags = Vec::new();
+        for i in 0..=45u64 {
+            tags.push(advance(&mut run, None, true, t0 + ms(i * 100)));
+        }
+        // Presents at 1.0 .. 2.0 s fall in the window: 11 intervals of 100 ms, all in part 1.
+        assert_eq!(run.samples.len(), 11, "{:?}", run.samples);
+        assert!(run.samples.iter().all(|&(seg, x)| seg == 1 && (x - 100.0).abs() < 0.5));
+        assert_eq!(run.phase, DONE);
+        // Tagged while flying: at 0.5 s no part, at 3.5 s the second, x of the route.
+        assert_eq!(tags[5].map(|t| t[0]), Some(0));
+        assert_eq!(tags[35].map(|t| (t[0], f32::from_bits(t[1]))), Some((2, 20.0)));
+        // Done: no more tags, and a pad poll (not a Present) is never tagged.
+        assert_eq!(tags[45], None);
+        let mut flying = Run::new(Route::parse(ROUTE, 0.0).unwrap(), how((1.0, 2.0)), t0);
+        (flying.phase, flying.began) = (FLYING, Some(t0));
+        assert_eq!(advance(&mut flying, None, false, t0 + ms(500)), None);
+    }
+
+    #[test]
+    fn the_measure_reads_lows_and_hitches() {
+        // 98 frames of 20 ms, one of 60, one of 120.
+        let ms = std::iter::repeat_n(20.0f32, 98).chain([60.0, 120.0]);
+        let m = Measure::of(ms).unwrap();
+        assert_eq!((m.frames, m.over50, m.over100), (100, 2, 1));
+        assert!((m.fps - 100.0 * 1000.0 / (98.0 * 20.0 + 180.0)).abs() < 1e-9);
+        assert_eq!((m.median_ms, m.p99_ms, m.worst_ms), (20.0, 60.0, 120.0));
+        assert!((m.low10_fps - 50.0).abs() < 1e-9 && (m.low1_fps - 1000.0 / 60.0).abs() < 1e-9);
+        assert_eq!(Measure::of(std::iter::repeat_n(10.0, 29)), None);
+    }
+}
