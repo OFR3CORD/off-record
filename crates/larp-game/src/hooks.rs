@@ -1526,6 +1526,19 @@ pub struct Hooks {
     /// ported from Darner 8d7b3f74 (trustno1-coder, 2026-12-13,
     /// GPL-3.0-or-later).
     pub turn_limit: Option<Load>,
+    /// Where the title sizes its pool of 48-byte records (the pool of
+    /// [`RecordPool`], `atMemoryPool`): `mov eax, [rax+18h]; shl eax, 4;
+    /// lea ebx, [rax+rax*2]`, 48 times a count from its config (20,000).
+    /// The size goes to a global the pool's maker reads (+0x50cee40), which
+    /// makes the count of it (size / 48) and lays the free list over it;
+    /// the storage is laid out from the same global, by the title. Busy
+    /// scenes take every record within minutes, and the title then writes
+    /// through the null its allocator returns (+0x4f3fc13). Made
+    /// `mov ebx, size` of [`RECORD_POOL_ENTRIES`] records, nops after, so
+    /// the count and the storage grow together. PengVIn 9293224
+    /// (`at_pool.rs`, GPL-3.0-or-later); larp-huang's poolfix (07ec96e,
+    /// 3a718cd, 8ffcfe8 by garlique) was the first fix of the same crash.
+    pub record_pool_size: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1539,6 +1552,40 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+}
+
+/// The records [`Hooks::record_pool_size`] makes the pool: four times the
+/// title's 20,000. Under the title's own limits: the maker takes at most
+/// 0x5FFFFF bytes, and the free list ends at index 0x1FFFF.
+pub const RECORD_POOL_ENTRIES: u32 = 80_000;
+const RECORD: u32 = 48;
+const _: () = assert!(RECORD_POOL_ENTRIES < 0x1_FFFF && RECORD_POOL_ENTRIES * RECORD <= 0x5F_FFFF);
+
+/// `mov ebx, bytes`, then nops to the nine bytes it takes the place of.
+const fn mov_ebx(bytes: u32) -> [u8; 9] {
+    let b = bytes.to_le_bytes();
+    [0xBB, b[0], b[1], b[2], b[3], 0x90, 0x90, 0x90, 0x90]
+}
+const RECORD_POOL_SIZED: [u8; 9] = mov_ebx(RECORD_POOL_ENTRIES * RECORD);
+
+#[cfg(test)]
+mod record_pool_tests {
+    use super::*;
+
+    #[test]
+    fn the_record_pool_is_sized_for_its_grown_count() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the supported build");
+        let l = h.record_pool_size.expect("the supported build's record_pool_size entry");
+        assert_eq!(l.rva, 0xCC_83EC);
+        assert_eq!(l.old, [0x8B, 0x40, 0x18, 0xC1, 0xE0, 0x04, 0x8D, 0x1C, 0x40]);
+        assert_eq!(l.new.len(), l.old.len());
+        // mov ebx, 3,840,000 (80,000 records of 48 bytes).
+        assert_eq!(l.new, [0xBB, 0x00, 0x98, 0x3A, 0x00, 0x90, 0x90, 0x90, 0x90]);
+        // Every record's index still fits the bits the record-pool feed reads.
+        let pool = h.heap_events.as_ref().expect("the supported build's heap events").record_pool;
+        assert_eq!(pool.record, RECORD as usize);
+        assert!(u64::from(RECORD_POOL_ENTRIES - 1) & !pool.index_mask == 0);
+    }
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2394,6 +2441,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (Darner 8d7b3f74).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // mov eax, [rax+18h]; shl eax, 4; lea ebx, [rax+rax*2] becomes
+    // mov ebx, 80,000 * 48 (PengVIn 9293224).
+    record_pool_size: Some(Load {
+        rva: 0xCC_83EC,
+        old: &[0x8B, 0x40, 0x18, 0xC1, 0xE0, 0x04, 0x8D, 0x1C, 0x40],
+        new: &RECORD_POOL_SIZED,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches

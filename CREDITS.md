@@ -113,6 +113,8 @@ shows "worldsmith by worldsmithh".
   lowering behind `LARP_ONE_WAVE_LDS` (group meetings, wave ORs and first-lane reads in
   `crates/larp-shader/src/emit/lower/one_wave.rs`) and its tests, from `862f596` (v0.7.0-experimental) and
   its v0.6.2 groundwork `4d2ba45`.
+- **PengVIn**, GPL-3.0-or-later, from `9293224`: the record pool grown to 80,000 records (`atMemoryPool`). The first fix of the record pool's crash was
+  **larp-huang**'s poolfix by garlique (`07ec96e`, `3a718cd`, `8ffcfe8`), GPL-3.0-or-later.
 - **SHADDER** `02ce6d8` by shadder6, with rules by hasmangreg, ivorycrayon, rison1337 and adwen-007: the pool
   heap and card memory sharing.
 - **SAS CNF LARP LAUNCHER** 1.4.2 by SASKOMANDO, GPL-3.0: found the camera turn limit (taken as LarpCity

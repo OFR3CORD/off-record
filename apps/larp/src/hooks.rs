@@ -2816,6 +2816,33 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Grows the title's pool of 48-byte records from 20,000 to
+/// `larp_game::hooks::RECORD_POOL_ENTRIES` in the image at `base`, if it is
+/// a build we have the place for (`larp_game::hooks::Hooks::record_pool_size`).
+/// With the title's own size a busy scene takes every record within
+/// minutes, and the title then crashes writing through a null
+/// (+0x4f3fc13). Call before the title runs: it sizes the pool once, at
+/// start. PengVIn 9293224 (GPL-3.0-or-later), after larp-huang's poolfix.
+pub fn record_pool(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.record_pool_size) else {
+        tracing::warn!("hook: none for this build (record pool size): the title's pool keeps its 20,000 records");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!(
+            "hook: the title's record pool holds {} records (title+{:#x})",
+            larp_game::hooks::RECORD_POOL_ENTRIES,
+            l.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: the record pool's size at title+{:#x} not patched: {e}; it keeps its 20,000 records",
+            l.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
