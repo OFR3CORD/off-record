@@ -2490,7 +2490,6 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
@@ -2510,15 +2509,23 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted (`larp_hle::settings`). The function takes its one
-/// argument in rcx and returns in al.
-#[cfg(feature = "diagnostics")]
+/// build or a run that holds the saved HDR calibration: counted in a
+/// diagnostics build (`larp_hle::settings`), and the pending flag raised
+/// again after it when the HDR hold kept the pending block
+/// (`larp_hle::hdr_calibration`). The function takes its one argument in
+/// rcx and returns in al.
 extern "system" fn settings_updated(manager: usize) -> u64 {
     // SAFETY: the title's settings manager.
-    unsafe { larp_hle::settings::updating(manager) };
+    #[cfg(feature = "diagnostics")]
+    unsafe {
+        larp_hle::settings::updating(manager)
+    };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
-    original(manager)
+    let result = original(manager);
+    // SAFETY: the title's settings manager, whose update has just run.
+    unsafe { larp_hle::hdr_calibration::updated(manager) };
+    result
 }
 
 /// In place of `frame_settings_mgr_needs_update(manager)`, the condition
@@ -2639,15 +2646,30 @@ pub fn settings(blake3_hex: &str, base: usize) {
             false
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
+    // The saved HDR calibration held for the renderer's listeners (PengVIn
+    // 9293224): only with HDR on, and only with the update hooked, which
+    // keeps a held block's flag up.
+    let hdr_hold = larp_game::hooks::hooks(blake3_hex)
+        .and_then(|h| h.hdr_calibration.as_ref())
+        .filter(|_| larp_gpu::hdr::hdr_enabled());
+    if cfg!(feature = "diagnostics") || hdr_hold.is_some() {
         let f = &m.update;
         // SAFETY: as above.
         match unsafe {
             larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
         } {
-            Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
-            Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
+            Ok(()) => {
+                tracing::debug!("hook: frame_settings_mgr_update at title+{:#x}", f.rva);
+                if let Some(h) = hdr_hold {
+                    // SAFETY: the table is for this exact image, mapped at `base`, and no
+                    // title code runs yet; the update now calls `updated`.
+                    unsafe { larp_hle::hdr_calibration::install(h, m, base) };
+                }
+            }
+            Err(e) => tracing::warn!(
+                "settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted and a saved HDR calibration is not held",
+                f.rva
+            ),
         }
     }
     larp_hle::settings::hooked(m, live);

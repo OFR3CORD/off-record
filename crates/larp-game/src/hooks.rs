@@ -1541,6 +1541,8 @@ pub struct Hooks {
     pub record_pool_size: Option<Load>,
     /// The phone's exposure step (`apps/larp` `phone_exposure.rs`).
     pub phone_exposure: Option<PhoneExposure>,
+    /// The saved HDR calibration's hold at start (`larp_hle::hdr_calibration`).
+    pub hdr_calibration: Option<HdrCalibration>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1627,6 +1629,54 @@ pub struct PhoneExposure {
     /// What the set and the clear request, and the phone's modifier hash.
     pub frames: u32,
     pub phone: u32,
+}
+
+/// The saved HDR calibration lost at start (`larp_hle::hdr_calibration`).
+/// The title loads the saved profile on a thread of its own while its main
+/// thread runs the renderer's init, and the profile reaches the settings
+/// manager as its pending block. The renderer takes the HDR calibration only
+/// from its settings listener, as a change, and registers that listener in
+/// stage 2 of its init. A profile applied before then leaves the calibration
+/// at the renderer's defaults until the player changes it in the menu. The
+/// pending block is held (its flag kept up) until stage 2 has returned.
+/// The manager's update is `SettingsManager::update`. Found and fixed by
+/// PengVIn 9293224 (`hdr_calibration.rs`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct HdrCalibration {
+    /// `frame_settings_mgr_commit_pending(manager)`, the update's only call
+    /// to it: nothing while a restart is pending, else the pending block
+    /// applied (a jump to `SettingsManager::apply`); the update clears the
+    /// pending flag after it. `cmp byte [rcx+248Bh], 0` hooked.
+    pub pending_apply: Function,
+    /// The renderer's staged init `(stage)`; stage [`Self::listeners_stage`]
+    /// registers the HDR calibration's settings listener.
+    pub render_init: Function,
+    pub listeners_stage: u32,
+    /// Offsets in the manager of the pending block, and in a block of the
+    /// HDR calibration (a u32, logged).
+    pub pending_block_at: usize,
+    pub calibration_at: usize,
+}
+
+#[cfg(test)]
+mod hdr_calibration_tests {
+    use super::*;
+
+    /// The hooked commit tests the manager's restart flag first, and the
+    /// pending block lies right after the current one.
+    #[test]
+    fn the_hdr_hold_reads_the_manager_s_own_offsets() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the supported build");
+        let c = h.hdr_calibration.expect("the supported build's hdr_calibration entry");
+        let m = h.settings.expect("the supported build's settings manager");
+        assert_eq!(c.pending_apply.entry[..2], [0x80, 0xB9], "cmp byte [rcx+disp32], imm8");
+        assert_eq!(u32::from_le_bytes(c.pending_apply.entry[2..6].try_into().unwrap()) as usize, m.restart_flag_at);
+        assert_eq!(c.pending_block_at, m.current_at + crate::settings::BLOCK_SIZE);
+        assert!(c.calibration_at + 4 <= crate::settings::BLOCK_SIZE);
+        for f in [c.pending_apply, c.render_init] {
+            assert!((5..=19).contains(&f.entry.len()) && f.rip_relative.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2561,6 +2611,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         script_modifier: 0xAB4_BB04,
         frames: 3,
         phone: 0x89FC_4A95,
+    }),
+    hdr_calibration: Some(HdrCalibration {
+        // cmp byte [rcx+248Bh], 0.
+        pending_apply: Function { rva: 0x224_6720, entry: &[0x80, 0xB9, 0x8B, 0x24, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // push r14, rsi, rdi, rbx.
+        render_init: Function { rva: 0x1E7_77E0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        listeners_stage: 2,
+        pending_block_at: 0xF40,
+        calibration_at: 0x484,
     }),
 }];
 

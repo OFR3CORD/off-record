@@ -1415,10 +1415,13 @@ pub unsafe fn asking(manager: usize) {
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-    let busy = unsafe {
-        ((manager + m.pending_flag_at) as *const u8).read() != 0
-            || ((manager + m.restart_flag_at) as *const u8).read() != 0
-    };
+    // A block held for the renderer's listeners is busy too: its flag drops
+    // for a moment inside each update (`crate::hdr_calibration`).
+    let busy = crate::hdr_calibration::holding()
+        || unsafe {
+            ((manager + m.pending_flag_at) as *const u8).read() != 0
+                || ((manager + m.restart_flag_at) as *const u8).read() != 0
+        };
     if busy {
         #[cfg(feature = "diagnostics")]
         count::held();

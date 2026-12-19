@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod hdr_calibration;
 pub mod impulse;
 pub mod joinwake;
 mod heldfile;
