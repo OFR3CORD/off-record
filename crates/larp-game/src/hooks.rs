@@ -1539,6 +1539,8 @@ pub struct Hooks {
     /// (`at_pool.rs`, GPL-3.0-or-later); larp-huang's poolfix (07ec96e,
     /// 3a718cd, 8ffcfe8 by garlique) was the first fix of the same crash.
     pub record_pool_size: Option<Load>,
+    /// The phone's exposure step (`apps/larp` `phone_exposure.rs`).
+    pub phone_exposure: Option<PhoneExposure>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1585,6 +1587,86 @@ mod record_pool_tests {
         let pool = h.heap_events.as_ref().expect("the supported build's heap events").record_pool;
         assert_eq!(pool.record, RECORD as usize);
         assert!(u64::from(RECORD_POOL_ENTRIES - 1) & !pool.index_mask == 0);
+    }
+}
+
+/// The title's auto exposure snaps for a frame when the phone comes out or
+/// goes away (`apps/larp` `phone_exposure.rs`). The phone's script sets a
+/// timecycle modifier as the phone comes up (the depth of field behind it,
+/// by hash, through [`Self::set`]) and clears it as the phone goes
+/// ([`Self::clear`]). Both end in the exposure reset request
+/// ([`Self::request`]) with [`Self::frames`]: while the counter it writes is
+/// above 0, the auto exposure drops its averaged history and takes its target
+/// at once, one frame a count ([`Self::count_read`], [`Self::count_down`]).
+/// With the phone in view the target is about half a stop away, so the scene
+/// steps brighter or darker. Found and fixed by PengVIn 9293224
+/// (`phone_exposure.rs`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// The set by hash `(hash)`, the native's only callee: `sub rsp, 28h;
+    /// mov edx, ecx` hooked.
+    pub set: Function,
+    /// The rest of the set: the modifier looked up, its index stored as the
+    /// script's modifier, no transition, then `mov ecx, 3` and a jump to the
+    /// request.
+    pub set_body: Code,
+    /// The clear `()`: `mov rax, 3F800000FFFFFFFFh` hooked.
+    pub clear: Function,
+    /// The rest of the clear: `mov ecx, 3`, no modifier and strength 1
+    /// stored, then a jump to the request.
+    pub clear_body: Code,
+    /// The request `(frames)`: `mov [counter], ecx; ret`.
+    pub request: Code,
+    /// The auto exposure's read of the counter, and its count down.
+    pub count_read: Code,
+    pub count_down: Code,
+    /// Offsets in the image of the counter (a u32) and of the script's
+    /// modifier index (an i32, -1 for none).
+    pub counter: usize,
+    pub script_modifier: usize,
+    /// What the set and the clear request, and the phone's modifier hash.
+    pub frames: u32,
+    pub phone: u32,
+}
+
+#[cfg(test)]
+mod phone_exposure_tests {
+    use super::*;
+
+    /// Where a RIP-relative operand whose 32-bit displacement is at `at` in
+    /// `code` points, for an instruction that ends at `end` in it.
+    fn target(code: &Code, at: usize, end: usize) -> usize {
+        let disp = i32::from_le_bytes(code.bytes[at..at + 4].try_into().unwrap());
+        (code.rva as i64 + end as i64 + i64::from(disp)) as usize
+    }
+
+    /// The set and the clear request `frames` and jump to the request, which
+    /// writes the counter the auto exposure reads and counts down; the set
+    /// stores the modifier's index where the hook reads it.
+    #[test]
+    fn the_phone_s_sites_agree_with_each_other() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.phone_exposure)
+            .expect("the supported build's phone_exposure entry");
+        assert_eq!(p.set_body.rva, p.set.rva + p.set.entry.len());
+        assert_eq!(p.clear_body.rva, p.clear.rva + p.clear.entry.len());
+        for f in [p.set, p.clear] {
+            assert!((5..=19).contains(&f.entry.len()) && f.rip_relative.is_empty());
+        }
+        // mov [rip+d], eax: the looked-up index stored as the script's modifier.
+        assert_eq!(p.set_body.bytes[12..14], [0x89, 0x05]);
+        assert_eq!(target(&p.set_body, 14, 18), p.script_modifier);
+        // mov ecx, frames; then jmp rel32 to the request.
+        for (body, mov) in [(p.set_body, 28), (p.clear_body, 0)] {
+            assert_eq!(body.bytes[mov], 0xB9);
+            assert_eq!(u32::from_le_bytes(body.bytes[mov + 1..mov + 5].try_into().unwrap()), p.frames);
+            let n = body.bytes.len();
+            assert_eq!(body.bytes[n - 5], 0xE9);
+            assert_eq!(target(&body, n - 4, n), p.request.rva);
+        }
+        assert_eq!(target(&p.request, 2, 6), p.counter);
+        assert_eq!(target(&p.count_read, 2, 6), p.counter);
+        assert_eq!(target(&p.count_down, 6, 10), p.counter);
     }
 }
 
@@ -2447,6 +2529,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0xCC_83EC,
         old: &[0x8B, 0x40, 0x18, 0xC1, 0xE0, 0x04, 0x8D, 0x1C, 0x40],
         new: &RECORD_POOL_SIZED,
+    }),
+    phone_exposure: Some(PhoneExposure {
+        // sub rsp, 28h; mov edx, ecx.
+        set: Function { rva: 0x3C2_3680, entry: &[0x48, 0x83, 0xEC, 0x28, 0x89, 0xCA], rip_relative: &[] },
+        set_body: Code {
+            rva: 0x3C2_3686,
+            bytes: &[
+                0x48, 0x8D, 0x0D, 0x33, 0x32, 0xF2, 0x06, 0xE8, 0xAE, 0xE9, 0xA5, 0xFC, 0x89, 0x05, 0x6C, 0x84, 0xF2,
+                0x06, 0xC7, 0x05, 0x6A, 0x84, 0xF2, 0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xB9, 0x03, 0x00, 0x00, 0x00, 0x48,
+                0x83, 0xC4, 0x28, 0xE9, 0x40, 0xA2, 0xF5, 0x01,
+            ],
+        },
+        // mov rax, 3F800000FFFFFFFFh.
+        clear: Function {
+            rva: 0x3C3_5F40,
+            entry: &[0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x3F],
+            rip_relative: &[],
+        },
+        clear_body: Code {
+            rva: 0x3C3_5F4A,
+            bytes: &[
+                0xB9, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0x05, 0xAE, 0x5B, 0xF1, 0x06, 0xC7, 0x05, 0xAC, 0x5B, 0xF1,
+                0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xC6, 0x05, 0xB1, 0x5B, 0xF1, 0x06, 0x00, 0xE9, 0x84, 0x79, 0xF4, 0x01,
+            ],
+        },
+        request: Code { rva: 0x5B7_D8F0, bytes: &[0x89, 0x0D, 0x0A, 0xBF, 0xAD, 0x01, 0xC3] },
+        count_read: Code { rva: 0x555_30D9, bytes: &[0x8B, 0x05, 0x21, 0x67, 0x10, 0x02] },
+        count_down: Code { rva: 0x555_322F, bytes: &[0x41, 0xFF, 0xC8, 0x44, 0x89, 0x05, 0xC7, 0x65, 0x10, 0x02] },
+        counter: 0x765_9800,
+        script_modifier: 0xAB4_BB04,
+        frames: 3,
+        phone: 0x89FC_4A95,
     }),
 }];
 

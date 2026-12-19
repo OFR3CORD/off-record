@@ -18,6 +18,7 @@ mod mods;
 mod native_1440p;
 #[cfg(windows)]
 mod nvprofile;
+mod phone_exposure;
 mod pieces;
 mod record_guard;
 mod run;

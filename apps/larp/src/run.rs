@@ -290,6 +290,8 @@ pub fn run(
     crate::stall_dump::install(&hash, image.base());
     // Ported from Darner (GPL-3.0-or-later), apps/darner/src/run.rs (record guard install).
     crate::record_guard::install(&hash, image.base());
+    // The phone's exposure step for a frame (PengVIn 9293224).
+    crate::phone_exposure::install(&hash, image.base());
     // Screen effects the title's code makes: aim and speed vignette, lens flare (both on
     // unless their switch says off; `screen_patches`).
     // SAFETY: the mapped title image; no title thread runs yet.
