@@ -222,6 +222,6 @@ mod tests {
         // `char localId[250]` then a `uint16_t` format flag at 250.
         assert_eq!(std::mem::size_of::<ShotResult>(), 252);
         assert_eq!(std::mem::offset_of!(ShotResult, formats), 250);
-        assert_eq!(shot_name(1_765_555_200, 3), "larp-1765555200-3.png");
+        assert_eq!(shot_name(1_765_555_200, 3), "off-record-1765555200-3.png");
     }
 }

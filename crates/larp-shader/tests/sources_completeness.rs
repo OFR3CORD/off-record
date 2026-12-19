@@ -71,12 +71,14 @@ fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String>
 
 /// Every registered source, whichever key it goes to: the core sources
 /// (every translation's key), the scoped ones (the key of the programs that
-/// reach them, `emit::rules_for`) and the auxiliary ones (no key: not run by
-/// `emit::translate`). Since #3683/#3875 a file is in exactly one of them.
+/// reach them, `emit::rules_for`), the auxiliary ones (no key: not run by
+/// `emit::translate`) and DLSS Ray Reconstruction's (keyed only with
+/// `LARP_RR=1`). Since #3683/#3875 a file is in exactly one of them.
 fn registered() -> Vec<&'static str> {
     let mut all = larp_shader::sources().to_vec();
     all.extend_from_slice(larp_shader::scoped_sources());
     all.extend_from_slice(larp_shader::aux_sources());
+    all.extend_from_slice(larp_shader::rr_sources());
     all
 }
 
