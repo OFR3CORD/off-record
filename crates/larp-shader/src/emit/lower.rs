@@ -41,6 +41,13 @@ pub(super) mod rr;
 pub(super) mod reflection_color;
 #[path = "lower/glass_smudge.rs"]
 mod glass_smudge;
+/// `LARP_ONE_WAVE_LDS` (off by default; ported from larp-more-better 862f596, GPL-3.0-or-later):
+/// LDS in a group of one host wave of 32, a child module likewise.
+#[path = "lower/one_wave.rs"]
+mod one_wave;
+pub(super) use one_wave::{
+    OrReductions, WaveFences, first_lane_broadcasts, guarded_lds_fences, one_wave_lds_meetings, or_reductions_of,
+};
 
 type Why = &'static str;
 
@@ -776,6 +783,21 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// `LARP_ONE_WAVE_LDS` ([`one_wave`], from larp-more-better 862f596), a group of one host
+    /// wave of 32: per IR block whether the group meets at its start ([`one_wave_lds_meetings`]).
+    wave_meet: Vec<bool>,
+    /// The same: where the group meets after an LDS write only some lanes make
+    /// ([`guarded_lds_fences`]).
+    wave_fences: WaveFences,
+    /// The same: LDS reads that are a read of the lowest lane's register, by (block,
+    /// instruction), with the block whose branch that lane alone takes ([`first_lane_broadcasts`]).
+    broadcasts: HashMap<(usize, usize), usize>,
+    /// That lane, by host block and the branch's block.
+    broadcast_lanes: HashMap<(usize, usize), V>,
+    /// The same: LDS reads that are a wave OR ([`or_reductions_of`]).
+    or_reductions: OrReductions,
+    /// The wave OR of a dword so far, by IR block and dword.
+    or_sums: HashMap<(usize, u32), V>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -3219,6 +3241,11 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        // `LARP_ONE_WAVE_LDS` ([`one_wave`])
+        let mut wave_meet: Vec<bool> = Vec::new();
+        let mut wave_fences = WaveFences::default();
+        let mut broadcasts = HashMap::new();
+        let mut or_reductions = OrReductions::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -3379,6 +3406,23 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
+                }
+            }
+            // `LARP_ONE_WAVE_LDS` (larp-more-better 862f596): a group that is one host wave of 32
+            // on a host whose widest waves are 32 lanes (NVIDIA; `super::one_wave_lds`), with LDS
+            // and no barriers of its own each host wave keeps. Their checks, and the host wave
+            // of 32 asked for too: a group of 32 threads or fewer in waves of 32, or lane pairs
+            // (a console wave of 64 in one host wave) for the meetings alone. The OR and
+            // first-lane reads name only the title's dwords (not the spare or exchange ones).
+            if super::one_wave_lds() && s.lds_dwords > 0 && !own_barriers {
+                let whole = fixed.whole_blocks(x.st);
+                if group <= 32 && host_uses_wave32() && wave == 32 || group <= 64 && LANE_PAIRS.get() {
+                    wave_meet = one_wave_lds_meetings(p, x.st, whole);
+                    wave_fences = guarded_lds_fences(p, x.st, whole, &wave_meet);
+                }
+                if group <= 32 && host_uses_wave32() && wave == 32 && !LANE_PAIRS.get() {
+                    broadcasts = first_lane_broadcasts(p, x.st, s.title_lds_dwords);
+                    or_reductions = or_reductions_of(p, x.st, cs.threads, cs.lds_bytes() / 4, s.title_lds_dwords);
                 }
             }
             if wave == 32 && x.native.wave64 {
@@ -3596,6 +3640,12 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
+            wave_meet,
+            wave_fences,
+            broadcasts,
+            broadcast_lanes: HashMap::new(),
+            or_reductions,
+            or_sums: HashMap::new(),
         }
     }
 
@@ -4313,9 +4363,19 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if self.wave_meet.get(b).copied().unwrap_or(false) {
+                self.meeting_barrier();
+            }
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                if !self.wave_fences.before.is_empty() {
+                    let end = self.sections.get(&b).and_then(|s| s.get(&i)).map_or(i + 1, |s| s.end);
+                    if (i..end).any(|j| self.wave_fences.before.contains(&(b, j))) {
+                        self.close_span();
+                        self.meeting_barrier();
+                    }
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -4330,6 +4390,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.wave_fences.exit.get(b).copied().unwrap_or(false) {
+                self.meeting_barrier();
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -7434,6 +7497,18 @@ impl<'a> Lower<'a> {
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
+        let (lane, any) = self.lowest_lane(g);
+        let at = self.read_lane(x, lane);
+        (self.s.m.select(c, any, at, first), any)
+    }
+
+    /// The lowest lane of this host wave where `g` holds, and whether it has one (with none,
+    /// this lane: lane 0 with lane pairs). [`Self::first_lane`]'s, and `LARP_ONE_WAVE_LDS`'s
+    /// first-lane broadcasts (larp-more-better 862f596).
+    fn lowest_lane(&mut self, g: V) -> (V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
         let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
@@ -7450,9 +7525,7 @@ impl<'a> Lower<'a> {
         // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
         // value for the wave)
         let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
-        let lane = self.s.m.select(c, any, lane, me);
-        let at = self.read_lane(x, lane);
-        (self.s.m.select(c, any, at, first), any)
+        (self.s.m.select(c, any, lane, me), any)
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -8022,6 +8095,40 @@ impl<'a> Lower<'a> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            // `LARP_ONE_WAVE_LDS` (larp-more-better 862f596): a dword the first thread set to `k`
+            // and the lanes or-ed into before here in this block: `k` or the wave's OR
+            if let Some(&(slot, k)) = self.or_reductions.reads.get(&(b, i))
+                && let Some(&sum) = self.or_sums.get(&(b, slot))
+            {
+                let k = self.s.m.i32(k);
+                let x = self.s.m.bin(self.cur, Bin::Or, k, sum);
+                self.write(inst, Reg::V(reg), x, guard);
+                return Ok(());
+            }
+            // the same: what the lowest lane stored after its branch `w` is its register's value
+            if let Some(&w) = self.broadcasts.get(&(b, i))
+                && self.left.is_empty()
+                && let LaneExit::Branch { when, .. } = self.x.st.exits[w]
+            {
+                let lane = match self.broadcast_lanes.get(&(self.cur, w)) {
+                    Some(&lane) => lane,
+                    None => {
+                        let skipped = self.boolean(when, self.cur)?;
+                        let t = self.s.m.bool(true);
+                        let wrote = self.s.m.bin(self.cur, Bin::Xor, skipped, t);
+                        let (lane, _) = self.lowest_lane(wrote);
+                        self.broadcast_lanes.insert((self.cur, w), lane);
+                        lane
+                    }
+                };
+                let count: u32 = elements.iter().map(|&(_, w)| w).sum();
+                for n in 0..count as u8 {
+                    let old = self.kept(inst, Reg::V(reg + n), false);
+                    let x = self.read_lane(old, lane);
+                    self.write(inst, Reg::V(reg + n), x, guard);
+                }
+                return Ok(());
+            }
             let mut n = 0;
             for (off, w) in elements {
                 if spare.is_some() {
@@ -8103,6 +8210,28 @@ impl<'a> Lower<'a> {
             Some(d) => Some(self.vgprs(inst, d, 1)?[0]),
             None => None,
         };
+        // `LARP_ONE_WAVE_LDS` (larp-more-better 862f596): an OR a later read takes as the
+        // wave's OR (`WaveActiveBitOr` of the lanes here); the atomic stays
+        if let Some(&(slot, first)) = self.or_reductions.ors.get(&(b, i))
+            && self.left.is_empty()
+        {
+            let c = self.cur;
+            let mine = match guard {
+                Some(g) => {
+                    let z = self.s.m.i32(0);
+                    self.s.m.select(c, g, v0, z)
+                }
+                None => v0,
+            };
+            let bit_or = self.s.m.i8(1);
+            self.s.flags |= flags::WAVE_OPS;
+            let all = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, self.s.t.i32, 120, &[mine, bit_or]);
+            let sum = match self.or_sums.get(&(b, slot)) {
+                Some(&before) if !first => self.s.m.bin(c, Bin::Or, before, all),
+                _ => all,
+            };
+            self.or_sums.insert((b, slot), sum);
+        }
         let old_reg = dst_reg.and_then(|r| inst.read(Reg::V(r)).map(|v| (r, v)));
         let outside = match old_reg {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
@@ -8511,6 +8640,14 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
+        let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// `LARP_ONE_WAVE_LDS`: the group of one host wave meets (a group barrier with a
+    /// shared-memory fence), as [`Self::lds_meeting`] but not among a split program's meetings.
+    fn meeting_barrier(&mut self) {
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);

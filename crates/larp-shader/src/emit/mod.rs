@@ -187,6 +187,45 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_ONE_WAVE_LDS`'s value: `1`/`on`/`true`/`yes` turn it on (case and surrounding
+/// spaces ignored); unset or anything else leaves it off.
+fn one_wave_lds_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ONE_WAVE_LDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_ONE_WAVE_LDS` (off by default): LDS in a compute group that is one host wave of 32
+/// lanes, ported from larp-more-better 862f596 (`v0.7.0-experimental`, GPL-3.0-or-later;
+/// `lower::one_wave`):
+/// - the group meets (a group barrier) where a lane region that wrote LDS rejoins flow every
+///   lane runs that reads it later, and after an LDS write only some lanes make before the
+///   next access: the host's lanes of one wave need not run in step as the console's do;
+/// - a dword the first thread sets to a constant and lanes OR into, read back in the same
+///   block, is read as the constant or-ed with a wave OR (`WaveActiveBitOr`);
+/// - LDS the lowest lane stores in a branch of its own and the lanes read back after it is
+///   read as that lane's register (`WaveReadLaneAt`).
+///
+/// Only where the host's own widest waves are 32 lanes (NVIDIA): off on a 64-lane host (AMD)
+/// and for its 32-lane retries. Part of the translation: in [`crate::SWITCHES`], so the shader
+/// cache and the warm manifest key on it.
+pub fn one_wave_lds() -> bool {
+    if !lower::host_max_wave_is_32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_ONE_WAVE_LDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| one_wave_lds_requested(std::env::var_os("LARP_ONE_WAVE_LDS").as_deref()))
+}
+
 /// Whether this program's loops closed by a jump are tested against the
 /// iteration limit at a way out of their own (`lower`'s `fold_limits`)
 /// instead of at the jump, which otherwise adds a second way out to the

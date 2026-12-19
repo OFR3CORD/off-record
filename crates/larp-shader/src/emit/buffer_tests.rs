@@ -3276,4 +3276,757 @@ void main(uint id : SV_DispatchThreadID) {
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
     }
+
+    /// `LARP_ONE_WAVE_LDS` on the card (12-18): the OR-reduction and first-lane programs of
+    /// `lds_or_reduction_tests` and `first_lane_broadcast_tests` (larp-more-better 862f596's)
+    /// give the same results with the switch on (wave operations) as off (LDS), and the right
+    /// ones: the threads below 16 store 0 or-ed with 1..15, every thread stores `s0`.
+    /// The hardware adapter only (a group of one wave of 32).
+    #[test]
+    fn one_wave_lds_wave_forms_match_the_lds_forms_on_the_card() {
+        use super::{first_lane_broadcast_tests as broadcast, lds_or_reduction_tests as ors};
+        let emitted = |native: &NativeProgram, on: bool| -> HostShader {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, native).expect("io::raise");
+            let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let switch = super::super::TEST_ONE_WAVE_LDS.replace(Some(on));
+            let (shader, ops) =
+                super::super::shader::recording(|| super::super::emit(&no_container(), native, &p, &st, &io, &res));
+            super::super::TEST_ONE_WAVE_LDS.set(switch);
+            lower::TEST_HOST_WAVE32.set(wave32);
+            let shader = shader.expect("emit");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            }
+            let waves = ops.iter().filter(|o| *o == "waveActiveBit.i32" || *o == "waveReadLaneAt.i32").count();
+            assert_eq!(waves > 0, on, "wave operations with the switch {on}");
+            shader
+        };
+        let cases: Vec<[u32; 4]> = vec![[7, 0, 0, 0], [0xDEAD_BEEF, 1, 2, 3], [0, 0, 0, 0], [u32::MAX, 0, 0, 0]];
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let or_program = ors::program_with(ors::Twist::None, &[]);
+        let broadcast_program = broadcast::program_with(broadcast::Twist::None, &[]);
+        for on in [false, true] {
+            let got = run(&host, &emitted(&or_program, on), &cases, None).unwrap_or_else(|e| panic!("ors, on {on}: {e}"));
+            assert_eq!(got, vec![15; cases.len()], "ors, switch {on}");
+            let got = run(&host, &emitted(&broadcast_program, on), &cases, None)
+                .unwrap_or_else(|e| panic!("broadcast, on {on}: {e}"));
+            assert_eq!(got, cases.iter().map(|c| c[0]).collect::<Vec<_>>(), "broadcast, switch {on}");
+        }
+    }
+}
+
+
+// `LARP_ONE_WAVE_LDS` (12-18): the tests of larp-more-better 862f596 (`v0.7.0-experimental`,
+// GPL-3.0-or-later) for `lower::one_wave`, ported; each emitted count also with the switch
+// off, where the lowering is as before.
+
+/// Translations through `emit` on a host of 32-lane waves with `LARP_ONE_WAVE_LDS` `on` or off,
+/// and the `dx.op` calls they emitted, by name.
+fn one_wave_ops(native: &crate::native::NativeProgram, on: bool) -> Vec<String> {
+    use super::{lower, shader, validator::Validator};
+    use crate::{io, ir, resource, structure};
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+    let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+    let switch = super::TEST_ONE_WAVE_LDS.replace(Some(on));
+    let (shader, ops) = shader::recording(|| super::emit(&c, native, &p, &st, &io, &res));
+    super::TEST_ONE_WAVE_LDS.set(switch);
+    lower::TEST_HOST_WAVE32.set(wave32);
+    let shader = shader.expect("emit");
+    if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    ops
+}
+
+fn one_wave_count(native: &crate::native::NativeProgram, on: bool, op: &str) -> usize {
+    one_wave_ops(native, on).iter().filter(|o| *o == op).count()
+}
+
+mod one_wave_lds_meeting_tests {
+    use super::super::lower;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{ir, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
+    const S_LOAD_DWORDX4_S8_S4: [u32; 2] = [0xF408_0202, 125 << 25];
+    const V_MOV_V1_ZERO: u32 = 0x7E02_0280;
+    const V_MOV_V2_S0: u32 = 0x7E04_0200;
+    const V_MOV_V0_S1: u32 = 0x7E00_0201;
+    const V_CMP_EQ_U32_VCC_ZERO_V0: u32 = 0x7D84_0080;
+    const S_AND_SAVEEXEC_B32_S20_VCC: u32 = 0xBE94_3C6A;
+    const S_CBRANCH_EXECZ_OVER_THE_WRITE: u32 = 0xBF88_0002;
+    const DS_WRITE_B32_V1_V2: [u32; 2] = [0xD834_0000, 0x0000_0201];
+    const S_OR_B32_EXEC_S20: u32 = 0x887E_147E;
+    const DS_READ_B32_V0_V1: [u32; 2] = [0xD8D8_0000, 0x0000_0001];
+    const S_WAITCNT_LGKMCNT_0: u32 = 0xBF8C_C07F;
+    const BUFFER_STORE_DWORD_V0_S8: [u32; 2] = [0xE070_0000, 0x8002_0000];
+    const S_MOV_B32_S14_EXEC: u32 = 0xBE8E_037E;
+    const S_MOV_B32_S12_EXEC: u32 = 0xBE8C_037E;
+    const S_BRANCH_PAST_THE_HEAD: u32 = 0xBF82_0001;
+    const S_AND_B32_EXEC_S0_S12: u32 = 0x877E_0C00;
+    const V_MBCNT_LO_V8_EXEC: [u32; 2] = [0xD765_0008, 0x0001_007E];
+    const V_CMP_EQ_U32_VCC_ZERO_V8: u32 = 0x7D84_1080;
+    const S_AND_SAVEEXEC_B32_S0_VCC: u32 = 0xBE80_3C6A;
+    const S_ANDN2_B32_S12_EXEC: u32 = 0x8A0C_7E0C;
+    const S_CBRANCH_SCC1_HEAD: u32 = 0xBF85_FFF7;
+    const S_MOV_B32_EXEC_S14: u32 = 0xBEFE_030E;
+    const S_CBRANCH_EXECZ_OVER_THE_READ: u32 = 0xBF88_0003;
+
+    #[derive(Clone, Copy)]
+    enum Writer {
+        LaneZero,
+        EveryLane,
+        EachLaneOnItsWayOut,
+    }
+
+    fn program(writer: Writer, read_after: bool) -> NativeProgram {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([V_MOV_V1_ZERO, V_MOV_V2_S0]);
+        match writer {
+            Writer::LaneZero => {
+                words.extend([V_CMP_EQ_U32_VCC_ZERO_V0, S_AND_SAVEEXEC_B32_S20_VCC, S_CBRANCH_EXECZ_OVER_THE_WRITE]);
+                words.extend(DS_WRITE_B32_V1_V2);
+                words.push(S_OR_B32_EXEC_S20);
+            }
+            Writer::EveryLane => words.extend(DS_WRITE_B32_V1_V2),
+            Writer::EachLaneOnItsWayOut => {
+                words.extend([S_MOV_B32_S14_EXEC, S_MOV_B32_S12_EXEC, S_BRANCH_PAST_THE_HEAD, S_AND_B32_EXEC_S0_S12]);
+                words.extend(V_MBCNT_LO_V8_EXEC);
+                words.extend([V_CMP_EQ_U32_VCC_ZERO_V8, S_AND_SAVEEXEC_B32_S0_VCC]);
+                words.extend(DS_WRITE_B32_V1_V2);
+                words.extend([S_ANDN2_B32_S12_EXEC, S_CBRANCH_SCC1_HEAD, S_MOV_B32_EXEC_S14]);
+            }
+        }
+        if read_after {
+            words.extend(DS_READ_B32_V0_V1);
+            words.push(S_WAITCNT_LGKMCNT_0);
+        } else {
+            words.push(V_MOV_V0_S1);
+        }
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.push(S_ENDPGM);
+        native_of(&words)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reader {
+        Nobody,
+        EveryLane,
+        LaneZero,
+    }
+
+    fn lane_zero_writes_in_line(reader: Reader) -> NativeProgram {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([V_MOV_V1_ZERO, V_MOV_V2_S0, V_CMP_EQ_U32_VCC_ZERO_V0, S_AND_SAVEEXEC_B32_S20_VCC]);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.push(S_OR_B32_EXEC_S20);
+        match reader {
+            Reader::Nobody => words.push(V_MOV_V0_S1),
+            Reader::EveryLane => {
+                words.extend(DS_READ_B32_V0_V1);
+                words.push(S_WAITCNT_LGKMCNT_0);
+            }
+            Reader::LaneZero => {
+                words.extend([V_MOV_V0_S1, V_CMP_EQ_U32_VCC_ZERO_V0, S_AND_SAVEEXEC_B32_S20_VCC, S_CBRANCH_EXECZ_OVER_THE_READ]);
+                words.extend(DS_READ_B32_V0_V1);
+                words.extend([S_WAITCNT_LGKMCNT_0, S_OR_B32_EXEC_S20]);
+            }
+        }
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.push(S_ENDPGM);
+        native_of(&words)
+    }
+
+    fn native_of(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn block_with(p: &ir::Program, name: &str) -> usize {
+        p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == name)).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn meeting_blocks(native: &NativeProgram) -> (ir::Program, Vec<bool>, Vec<usize>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let whole = lower::all_lane_blocks(&st).expect("all-lane blocks");
+        let meet = lower::one_wave_lds_meetings(&p, &st, Some(&whole));
+        let at = meet.iter().enumerate().filter(|&(_, &m)| m).map(|(b, _)| b).collect();
+        (p, whole, at)
+    }
+
+    /// The group barriers `emit` makes with the switch on, and asserts none with it off.
+    fn emitted_barriers(native: &NativeProgram) -> usize {
+        assert_eq!(super::one_wave_count(native, false, "barrier"), 0, "switch off");
+        super::one_wave_count(native, true, "barrier")
+    }
+
+    fn fences(native: &NativeProgram) -> (ir::Program, structure::Structured, Vec<bool>, lower::WaveFences) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let whole = lower::all_lane_blocks(&st).expect("all-lane blocks");
+        let meet = lower::one_wave_lds_meetings(&p, &st, Some(&whole));
+        let fences = lower::guarded_lds_fences(&p, &st, Some(&whole), &meet);
+        (p, st, whole, fences)
+    }
+
+    fn inst_at(p: &ir::Program, name: &str) -> (usize, usize) {
+        let b = block_with(p, name);
+        (b, p.blocks[b].insts.iter().position(|i| i.name() == name).expect(name))
+    }
+
+    #[test]
+    fn a_lane_guarded_lds_write_every_lane_passes_meets_before_the_next_read() {
+        let native = lane_zero_writes_in_line(Reader::EveryLane);
+        let (p, st, whole, fences) = fences(&native);
+        let (wb, wi) = inst_at(&p, "ds_write_b32");
+        assert!(whole[wb], "the write sits in flow every lane runs");
+        assert!(st.guards[wb][wi].is_some(), "only lane 0 writes");
+        let read = inst_at(&p, "ds_read_b32");
+        assert!(whole[read.0], "the read runs on every lane");
+        assert_eq!(fences.before.iter().copied().collect::<Vec<_>>(), [read]);
+        assert!(!fences.exit.contains(&true));
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    #[test]
+    fn a_lane_guarded_lds_write_meets_before_the_lane_region_that_reads_it() {
+        let native = lane_zero_writes_in_line(Reader::LaneZero);
+        let (p, _, whole, fences) = fences(&native);
+        let (wb, _) = inst_at(&p, "ds_write_b32");
+        let (rb, _) = inst_at(&p, "ds_read_b32");
+        assert!(!whole[rb], "the read runs in a lane region");
+        assert!(fences.before.is_empty());
+        let exits: Vec<usize> = (0..fences.exit.len()).filter(|&b| fences.exit[b]).collect();
+        assert_eq!(exits, [wb]);
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    #[test]
+    fn a_lane_guarded_lds_write_nobody_reads_does_not_meet() {
+        let native = lane_zero_writes_in_line(Reader::Nobody);
+        let (_, _, _, fences) = fences(&native);
+        assert!(fences.before.is_empty() && !fences.exit.contains(&true));
+        assert_eq!(emitted_barriers(&native), 0);
+    }
+
+    #[test]
+    fn a_lane_region_lds_write_read_after_the_merge_meets_at_the_merge() {
+        let native = program(Writer::LaneZero, true);
+        let (p, whole, at) = meeting_blocks(&native);
+        let write = block_with(&p, "ds_write_b32");
+        let read = block_with(&p, "ds_read_b32");
+        assert!(!whole[write], "the write runs in a lane region");
+        assert!(whole[read], "the read runs on every lane");
+        assert_eq!(at, [read]);
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    #[test]
+    fn a_loop_each_lane_leaves_on_its_own_meets_after_the_loop_not_at_its_test() {
+        let native = program(Writer::EachLaneOnItsWayOut, true);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let tests = lower::own_loop_tests(&st).expect("own loop tests");
+        let (_, whole, at) = meeting_blocks(&native);
+        let test = block_with(&p, "s_cbranch_scc1");
+        assert!(whole[test] && tests[test], "{whole:?} {tests:?}");
+        assert_eq!(at, [block_with(&p, "ds_read_b32")]);
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    #[test]
+    fn meetings_never_land_in_a_lane_region() {
+        for (writer, read_after) in
+            [(Writer::LaneZero, true), (Writer::LaneZero, false), (Writer::EveryLane, true), (Writer::EachLaneOnItsWayOut, true)]
+        {
+            let (_, whole, at) = meeting_blocks(&program(writer, read_after));
+            assert!(at.iter().all(|&b| whole[b]), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_region_lds_write_nobody_reads_does_not_meet() {
+        let native = program(Writer::LaneZero, false);
+        assert_eq!(meeting_blocks(&native).2, Vec::<usize>::new());
+        assert_eq!(emitted_barriers(&native), 0);
+    }
+
+    #[test]
+    fn an_lds_write_every_lane_makes_does_not_meet() {
+        let native = program(Writer::EveryLane, true);
+        assert_eq!(meeting_blocks(&native).2, Vec::<usize>::new());
+        assert_eq!(emitted_barriers(&native), 0);
+    }
+
+    /// A group of 64 threads is two host waves of 32: nothing of the switch (the split form's
+    /// own meetings, if any, are the same either way).
+    #[test]
+    fn a_group_of_two_host_waves_is_left_as_it_was() {
+        let mut native = lane_zero_writes_in_line(Reader::EveryLane);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [64, 1, 1] });
+        assert_eq!(super::one_wave_ops(&native, true), super::one_wave_ops(&native, false));
+    }
+
+    /// On a host of 64-lane waves (AMD) the switch is off, set or not.
+    #[test]
+    fn a_host_of_64_lane_waves_keeps_it_off() {
+        let wave32 = lower::TEST_HOST_WAVE32.replace(Some(false));
+        let switch = super::super::TEST_ONE_WAVE_LDS.replace(Some(true));
+        let on = super::super::one_wave_lds();
+        super::super::TEST_ONE_WAVE_LDS.set(switch);
+        lower::TEST_HOST_WAVE32.set(wave32);
+        assert!(!on);
+    }
+}
+
+mod first_lane_broadcast_tests {
+    use super::super::lower;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{ir, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
+    const S_LOAD_DWORDX4_S8_S4: [u32; 2] = [0xF408_0202, 125 << 25];
+    const V_MBCNT_LO_V8_EXEC: [u32; 2] = [0xD765_0008, 0x0001_007E];
+    const S_MOV_B32_S14_EXEC: u32 = 0xBE8E_037E;
+    const V_CMPX_EQ_U32_ZERO_V8: u32 = 0x7DA4_1080;
+    const V_CMPX_EQ_U32_ZERO_V0: u32 = 0x7DA4_0080;
+    const V_CMP_EQ_U32_VCC_ZERO_V8: u32 = 0x7D84_1080;
+    const S_ANDN2_B32_EXEC_EXEC_VCC: u32 = 0x8A7E_6A7E;
+    const S_CBRANCH_EXECZ_OVER_THE_WRITE: u32 = 0xBF88_0005;
+    const V_MOV_V1_ZERO: u32 = 0x7E02_0280;
+    const V_MOV_V1_FOUR: u32 = 0x7E02_0284;
+    const V_MOV_V2_S0: u32 = 0x7E04_0200;
+    const V_MOV_V3_S0: u32 = 0x7E06_0200;
+    const DS_WRITE_B32_V1_V2: [u32; 2] = [0xD834_0000, 0x0000_0201];
+    const DS_WRITE_B32_V1_V8: [u32; 2] = [0xD834_0000, 0x0000_0801];
+    const S_ANDN2_B32_EXEC_S14_EXEC: u32 = 0x8A7E_7E0E;
+    const S_WAITCNT_LGKMCNT_0: u32 = 0xBF8C_C07F;
+    const S_MOV_B32_EXEC_S14: u32 = 0xBEFE_030E;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(in crate::emit) enum Twist {
+        None,
+        SameScalar,
+        LaneZeroTest,
+        WriteBeforeRead,
+        OtherRegister,
+        OtherSlot,
+        AllButTheLowestWrite,
+    }
+
+    /// The lowest lane of EXEC stores `s0` (in `v2`) to dword 0 in a branch of its own; the
+    /// other lanes read dword 0 back into `v2` (`target`), which every lane had set to `s0`
+    /// too. `tail`: what comes after, with EXEC whole again (a store of `target`).
+    pub(in crate::emit) fn program_with(twist: Twist, tail: &[u32]) -> NativeProgram {
+        let target: u32 = match twist {
+            Twist::SameScalar => 3,
+            Twist::OtherRegister => 8,
+            _ => 2,
+        };
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend(V_MBCNT_LO_V8_EXEC);
+        words.push(S_MOV_B32_S14_EXEC);
+        match twist {
+            Twist::LaneZeroTest => words.push(V_CMPX_EQ_U32_ZERO_V0),
+            Twist::AllButTheLowestWrite => words.extend([V_CMP_EQ_U32_VCC_ZERO_V8, S_ANDN2_B32_EXEC_EXEC_VCC]),
+            _ => words.push(V_CMPX_EQ_U32_ZERO_V8),
+        }
+        words.extend([S_CBRANCH_EXECZ_OVER_THE_WRITE, V_MOV_V1_ZERO, V_MOV_V2_S0, V_MOV_V3_S0]);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.push(S_ANDN2_B32_EXEC_S14_EXEC);
+        words.push(if twist == Twist::OtherSlot { V_MOV_V1_FOUR } else { V_MOV_V1_ZERO });
+        if twist == Twist::WriteBeforeRead {
+            words.extend(DS_WRITE_B32_V1_V8);
+        }
+        words.extend([0xD8D8_0000, target << 24 | 1]);
+        words.extend([S_WAITCNT_LGKMCNT_0, S_MOV_B32_EXEC_S14]);
+        if tail.is_empty() {
+            words.extend([0xE070_0000, 0x8002_0000 | target << 8]);
+        } else {
+            words.extend(tail);
+        }
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn program(twist: Twist) -> NativeProgram {
+        program_with(twist, &[])
+    }
+
+    fn found(native: &NativeProgram) -> (ir::Program, Vec<((usize, usize), usize)>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let mut all: Vec<_> = lower::first_lane_broadcasts(&p, &st, 128).into_iter().collect();
+        all.sort_unstable();
+        (p, all)
+    }
+
+    /// The lane reads `emit` makes with the switch on, and asserts none with it off.
+    fn lane_reads(native: &NativeProgram) -> usize {
+        assert_eq!(super::one_wave_count(native, false, "waveReadLaneAt.i32"), 0, "switch off");
+        super::one_wave_count(native, true, "waveReadLaneAt.i32")
+    }
+
+    fn at(p: &ir::Program, name: &str) -> (usize, usize) {
+        p.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| blk.insts.iter().position(|i| i.name() == name).map(|i| (b, i)))
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn the_lowest_lane_store_read_back_by_the_others_is_a_lane_read() {
+        let native = program(Twist::None);
+        let (p, all) = found(&native);
+        let writer = at(&p, "v_cmpx_eq_u32").0;
+        assert_eq!(all, [(at(&p, "ds_read_b32"), writer)]);
+        assert_eq!(lane_reads(&native), 1);
+    }
+
+    #[test]
+    fn a_register_moved_from_the_stored_scalar_is_read_from_the_writer() {
+        let native = program(Twist::SameScalar);
+        let (p, all) = found(&native);
+        assert_eq!(all.iter().map(|&(read, _)| read).collect::<Vec<_>>(), [at(&p, "ds_read_b32")]);
+        assert_eq!(lane_reads(&native), 1);
+    }
+
+    #[test]
+    fn a_store_by_lane_zero_is_not_a_lowest_lane_broadcast() {
+        let native = program(Twist::LaneZeroTest);
+        assert_eq!(found(&native).1, []);
+        assert_eq!(lane_reads(&native), 0);
+    }
+
+    #[test]
+    fn an_lds_write_before_the_read_keeps_the_load() {
+        let native = program(Twist::WriteBeforeRead);
+        assert_eq!(found(&native).1, []);
+        assert_eq!(lane_reads(&native), 0);
+    }
+
+    #[test]
+    fn a_read_into_a_register_that_never_held_the_stored_value_keeps_the_load() {
+        let native = program(Twist::OtherRegister);
+        assert_eq!(found(&native).1, []);
+        assert_eq!(lane_reads(&native), 0);
+    }
+
+    #[test]
+    fn a_read_of_a_slot_the_writer_did_not_store_keeps_the_load() {
+        let native = program(Twist::OtherSlot);
+        assert_eq!(found(&native).1, []);
+        assert_eq!(lane_reads(&native), 0);
+    }
+
+    #[test]
+    fn a_store_by_every_lane_but_the_lowest_keeps_the_load() {
+        let native = program(Twist::AllButTheLowestWrite);
+        assert_eq!(found(&native).1, []);
+        assert_eq!(lane_reads(&native), 0);
+    }
+}
+
+mod lds_or_reduction_tests {
+    use super::super::lower;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{ir, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
+    const S_LOAD_DWORDX4_S8_S4: [u32; 2] = [0xF408_0202, 125 << 25];
+    const S_MOV_B32_S14_EXEC: u32 = 0xBE8E_037E;
+    const V_CMPX_EQ_U32_ZERO_V0: u32 = 0x7DA4_0080;
+    const V_MOV_V1_ZERO: u32 = 0x7E02_0280;
+    const V_MOV_V1_FOUR: u32 = 0x7E02_0284;
+    const DS_WRITE_B32_V1_V1: [u32; 2] = [0xD834_0000, 0x0000_0101];
+    const DS_WRITE_B32_V1_V0: [u32; 2] = [0xD834_0000, 0x0000_0001];
+    const S_MOV_B32_EXEC_S14: u32 = 0xBEFE_030E;
+    const V_CMP_GT_U32_VCC_SIXTEEN_V0: u32 = 0x7D88_0090;
+    const S_AND_SAVEEXEC_B32_S20_VCC: u32 = 0xBE94_3C6A;
+    const V_CMP_NE_U32_VCC_ZERO_V0: u32 = 0x7D8A_0080;
+    const S_AND_SAVEEXEC_B32_S21_VCC: u32 = 0xBE95_3C6A;
+    const DS_OR_B32_V1_V0: [u32; 2] = [0xD828_0000, 0x0000_0001];
+    const S_MOV_B32_EXEC_S21: u32 = 0xBEFE_0315;
+    const DS_READ_B32_V3_V1: [u32; 2] = [0xD8D8_0000, 0x0300_0001];
+    const S_WAITCNT_LGKMCNT_0: u32 = 0xBF8C_C07F;
+    const BUFFER_STORE_DWORD_V3_S8: [u32; 2] = [0xE070_0000, 0x8002_0300];
+    const S_MOV_B32_S30_TWO: u32 = 0xBE9E_0382;
+    const S_SUB_U32_S30_S30_ONE: u32 = 0x809E_811E;
+    const S_CMP_LG_U32_S30_ZERO: u32 = 0xBF07_801E;
+    const S_CBRANCH_SCC1: u32 = 0xBF85_0000;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(in crate::emit) enum Twist {
+        None,
+        InitFromALane,
+        StoreAfterTheOr,
+        ReadOfAnotherSlot,
+        OrOfAnotherSlot,
+        InAScalarLoop,
+    }
+
+    /// Thread 0 sets dword 0 to 0; the threads below 16 but thread 0 OR their id into it, and
+    /// the threads below 16 read it back into `v3` and store it (or do `tail` instead, with
+    /// that EXEC still).
+    pub(in crate::emit) fn program_with(twist: Twist, tail: &[u32]) -> NativeProgram {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([S_MOV_B32_S14_EXEC, V_CMPX_EQ_U32_ZERO_V0, V_MOV_V1_ZERO]);
+        words.extend(if twist == Twist::InitFromALane { DS_WRITE_B32_V1_V0 } else { DS_WRITE_B32_V1_V1 });
+        words.extend([S_MOV_B32_EXEC_S14, V_CMP_GT_U32_VCC_SIXTEEN_V0, S_AND_SAVEEXEC_B32_S20_VCC]);
+        let looped = twist == Twist::InAScalarLoop;
+        let mut region = if looped { vec![S_MOV_B32_S30_TWO] } else { Vec::new() };
+        region.extend([
+            V_CMP_NE_U32_VCC_ZERO_V0,
+            S_AND_SAVEEXEC_B32_S21_VCC,
+            if twist == Twist::OrOfAnotherSlot { V_MOV_V1_FOUR } else { V_MOV_V1_ZERO },
+        ]);
+        region.extend(DS_OR_B32_V1_V0);
+        if twist == Twist::StoreAfterTheOr {
+            region.extend(DS_WRITE_B32_V1_V0);
+        }
+        region.extend([S_MOV_B32_EXEC_S21, if twist == Twist::ReadOfAnotherSlot { V_MOV_V1_FOUR } else { V_MOV_V1_ZERO }]);
+        region.extend(DS_READ_B32_V3_V1);
+        region.push(S_WAITCNT_LGKMCNT_0);
+        if tail.is_empty() {
+            region.extend(BUFFER_STORE_DWORD_V3_S8);
+        } else {
+            region.extend(tail);
+        }
+        if looped {
+            region.extend([S_SUB_U32_S30_S30_ONE, S_CMP_LG_U32_S30_ZERO]);
+            region.push(S_CBRANCH_SCC1 | u32::from((-(region.len() as i16)) as u16));
+        }
+        words.push(0xBF88_0000 | region.len() as u32);
+        words.extend(region);
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn program(twist: Twist) -> NativeProgram {
+        program_with(twist, &[])
+    }
+
+    fn found(native: &NativeProgram) -> (ir::Program, lower::OrReductions) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let found = lower::or_reductions_of(&p, &st, [32, 1, 1], 128, 128);
+        (p, found)
+    }
+
+    /// The wave ORs `emit` makes with the switch on, and asserts none with it off.
+    fn wave_ors(native: &NativeProgram) -> usize {
+        assert_eq!(super::one_wave_count(native, false, "waveActiveBit.i32"), 0, "switch off");
+        super::one_wave_count(native, true, "waveActiveBit.i32")
+    }
+
+    fn at(p: &ir::Program, name: &str) -> (usize, usize) {
+        p.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| blk.insts.iter().position(|i| i.name() == name).map(|i| (b, i)))
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn a_first_thread_zero_ored_by_the_lanes_still_here_is_a_wave_or() {
+        let native = program(Twist::None);
+        let (p, found) = found(&native);
+        assert_eq!(found.reads.into_iter().collect::<Vec<_>>(), [(at(&p, "ds_read_b32"), (0, 0))]);
+        assert_eq!(found.ors.into_iter().collect::<Vec<_>>(), [(at(&p, "ds_or_b32"), (0, true))]);
+        assert_eq!(wave_ors(&native), 1);
+    }
+
+    #[test]
+    fn a_start_value_no_lane_is_known_to_write_keeps_the_load() {
+        let native = program(Twist::InitFromALane);
+        assert!(found(&native).1.reads.is_empty());
+        assert_eq!(wave_ors(&native), 0);
+    }
+
+    #[test]
+    fn a_store_to_the_slot_besides_the_ors_keeps_the_load() {
+        let native = program(Twist::StoreAfterTheOr);
+        assert!(found(&native).1.reads.is_empty());
+        assert_eq!(wave_ors(&native), 0);
+    }
+
+    #[test]
+    fn a_read_of_a_slot_no_lane_ored_keeps_the_load() {
+        let native = program(Twist::ReadOfAnotherSlot);
+        assert!(found(&native).1.reads.is_empty());
+        assert_eq!(wave_ors(&native), 0);
+    }
+
+    #[test]
+    fn an_or_into_another_slot_keeps_the_load() {
+        let native = program(Twist::OrOfAnotherSlot);
+        assert!(found(&native).1.reads.is_empty());
+        assert_eq!(wave_ors(&native), 0);
+    }
+
+    #[test]
+    fn ors_and_a_read_inside_a_loop_keep_the_load() {
+        let native = program(Twist::InAScalarLoop);
+        assert!(found(&native).1.reads.is_empty());
+        assert_eq!(wave_ors(&native), 0);
+    }
+}
+
+/// Translations of a saved corpus, for comparing two builds of the translator (`LARP_ONE_WAVE_LDS`,
+/// 12-18: off must translate every program as before). `LARP_CORPUS=<folder>` of `.cdxil`
+/// files (a run's `LARP_SHADER_SAVE`), `LARP_CORPUS_OUT=<file>`: one line per program, its
+/// name and the BLAKE3 of its DXIL (or the error), translated as on a host of 32-lane waves,
+/// on `LARP_CORPUS_THREADS` threads (8). Ignored: run with `--ignored corpus_translations`.
+mod corpus_translations {
+    use super::super::{lower, translate};
+
+    fn line(path: &std::path::Path) -> String {
+        let bytes = std::fs::read(path).expect("read");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // (`LARP_CORPUS_DETAIL=1`: the group barriers and wave ORs / lane reads made, and whether
+        // the validator takes the DXIL)
+        let detail = std::env::var_os("LARP_CORPUS_DETAIL").is_some_and(|v| v == "1");
+        let (got, ops) = super::super::shader::recording(|| std::panic::catch_unwind(|| translate(&bytes)));
+        match got {
+            Ok(Ok(shader)) => {
+                let mut line = format!("{name}\t{}\t{}", shader.dxil.len(), blake3::hash(&shader.dxil).to_hex());
+                if detail {
+                    let count = |op: &str| ops.iter().filter(|o| *o == op).count();
+                    let valid = match super::super::validator::Validator::load(
+                        super::super::validator::Validator::default_path().as_deref(),
+                    ) {
+                        Ok(mut v) => match v.validate(&mut shader.dxil.clone()) {
+                            Ok(_) => "valid".to_owned(),
+                            Err(e) => format!("INVALID {e}"),
+                        },
+                        Err(_) => "no validator".to_owned(),
+                    };
+                    line.push_str(&format!(
+                        "\tbarrier {} waveActiveBit {} waveReadLaneAt {}\t{valid}",
+                        count("barrier"),
+                        count("waveActiveBit.i32"),
+                        count("waveReadLaneAt.i32")
+                    ));
+                }
+                line
+            }
+            Ok(Err(e)) => format!("{name}\terror\t{e}"),
+            Err(_) => format!("{name}\tpanic"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn corpus_translations() {
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_CORPUS"), std::env::var_os("LARP_CORPUS_OUT")) else {
+            return;
+        };
+        let mut names: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .expect("corpus folder")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+            .collect();
+        names.sort();
+        let threads: usize = std::env::var("LARP_CORPUS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+        let names = std::sync::Arc::new(names);
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let names = names.clone();
+                std::thread::Builder::new()
+                    .stack_size(256 << 20)
+                    .spawn(move || {
+                        lower::TEST_HOST_WAVE32.set(Some(true));
+                        names.iter().skip(t).step_by(threads).map(|p| line(p)).collect::<Vec<String>>()
+                    })
+                    .expect("thread")
+            })
+            .collect();
+        let mut lines: Vec<String> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
+        lines.sort();
+        let failed = lines.iter().filter(|l| l.contains("\terror\t") || l.ends_with("\tpanic")).count();
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(out, text).expect("write");
+        eprintln!("corpus: {} programs, {} translated, {failed} not", names.len(), lines.len() - failed);
+    }
 }

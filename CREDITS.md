@@ -109,6 +109,10 @@ shows "worldsmith by worldsmithh".
 - **VIctory-RTX** `7ef45ba4` and longroad `630bdb4`; **VIctory-Hydra** by ToLIManl (`ecbd78be7`);
   **DexNom/VIctory** PR 62; **tomasoft/larp** `1c7f13e89` by Tom Stefanou; **Beer-by-Foxhound** `7cfbd14` by
   readmet3xt-lab (GPL-3.0-or-later), as adopted by VODKA.
+- **larp-more-better** (a branch of **larp-frontier** by CuddlyBlanket), GPL-3.0-or-later: the one-wave LDS
+  lowering behind `LARP_ONE_WAVE_LDS` (group meetings, wave ORs and first-lane reads in
+  `crates/larp-shader/src/emit/lower/one_wave.rs`) and its tests, from `862f596` (v0.7.0-experimental) and
+  its v0.6.2 groundwork `4d2ba45`.
 - **SHADDER** `02ce6d8` by shadder6, with rules by hasmangreg, ivorycrayon, rison1337 and adwen-007: the pool
   heap and card memory sharing.
 - **SAS CNF LARP LAUNCHER** 1.4.2 by SASKOMANDO, GPL-3.0: found the camera turn limit (taken as LarpCity

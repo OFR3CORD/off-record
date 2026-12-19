@@ -81,6 +81,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/one_wave.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -155,6 +156,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LDS_BOUNDS",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    // LDS in a group of one host wave of 32 (`emit::one_wave_lds`, larp-more-better 862f596).
+    "LARP_ONE_WAVE_LDS",
     // DLSS Ray Reconstruction (`emit::rr_enabled`): every translation is keyed on it.
     "LARP_RR",
     "LARP_SHADER_LOOP_LIMIT",
