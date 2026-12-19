@@ -6543,11 +6543,13 @@ mod early_tests {
         };
         has_started.recv().unwrap();
         let made: Arc<OnceLock<Option<u32>>> = Arc::default();
+        let (asking, is_asking) = mpsc::channel();
         let drain = {
             let (early, made, makings) = (early.clone(), made.clone(), makings.clone());
             std::thread::spawn(move || {
                 let mut waited = None;
                 let made = *made.get_or_init(|| {
+                    asking.send(()).unwrap();
                     let (early, w) = early.close_timed();
                     waited = w;
                     early.or_else(|| {
@@ -6558,7 +6560,10 @@ mod early_tests {
                 (made, waited)
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The drain is about to ask; give it ample time to reach the lock
+        // even on a slow, busy machine before the making goes on.
+        is_asking.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
         assert!(!drain.is_finished(), "the drain waits for the making early");
         go.send(()).unwrap();
         assert_eq!(maker.join().unwrap(), MadeEarly::Made);

@@ -488,17 +488,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             {
                 let _land = enter(Place::Land);
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(200));
             }
             to(Place::Flush);
         }
         assert_eq!(AT.get().map(|a| a.0), None, "out of every place again");
         let after = [Place::Lock, Place::Plan, Place::Land, Place::Flush].map(us);
         let d: [u64; 4] = std::array::from_fn(|i| (after[i] - before[i]) / 1000);
+        // Short sleeps overshoot by up to a timer tick (15.6 ms on a default
+        // Windows timer, more on a busy machine), so the bounds only tell the
+        // 200 ms land apart from the 5 ms stages around it.
         assert!(d[0] >= 5, "the lock {d:?}");
-        assert!(d[1] >= 5 && d[1] < 20, "the plan without the land {d:?}");
-        assert!(d[2] >= 20, "the land {d:?}");
-        assert!(d[3] < 5, "the flush, ended by the guard {d:?}");
+        assert!(d[1] >= 5 && d[1] < 150, "the plan without the land {d:?}");
+        assert!(d[2] >= 200, "the land {d:?}");
+        assert!(d[3] < 150, "the flush, ended by the guard {d:?}");
         // A stage outside every place is not begun.
         to(Place::Sweep);
         assert_eq!(AT.get().map(|a| a.0), None);
