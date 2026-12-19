@@ -1,10 +1,16 @@
 //! Skipping the title's Bink movies (`LARP_SKIP_BINK`). The title's own
-//! Bink DLL stays loaded and opens every movie as before, but a movie that is
-//! skipped is put on its last frame before its first one is shown and no
-//! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. Off unless asked for: `1` skips the movies that do not loop (logos,
+//! Bink DLL stays loaded and opens every movie as before, but no frame of a
+//! skipped movie is decoded. A skipped movie that plays once is put on its
+//! last frame before its first one is shown, so the title's own
+//! end-of-movie check ends it at once. A skipped movie that loops keeps
+//! counting its frames, wrapping to frame 1 after its last and going where
+//! `BinkGoto` asks, with nothing decoded: the title holds its movie lock
+//! while it waits for a loop to reach the frame it asked for, and a loop
+//! pinned to its last frame never reaches frame 1, which froze the title.
+//! Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark). `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! dark). The story's opening movie ([`OPENING`]) is never skipped by
+//! either. `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
 //! the intro's ([`INTRO`]); no later movie is skipped.
@@ -24,7 +30,9 @@
 //! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
 //! code written anew for VIctory's loader), as carried in
 //! CuteBooty/victory-8gb and lobomfz/VIctory-xmem (0a4aadf, 25b1a09);
-//! the `VICTORY_` switches renamed `LARP_` for this tree.
+//! the `VICTORY_` switches renamed `LARP_` for this tree. Loops advanced
+//! instead of pinned, and the opening movie kept: PengVIn 9293224
+//! (GPL-3.0-or-later).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -46,9 +54,11 @@ enum Mode {
     Intro,
 }
 
-/// The intro's width, height and frame count; the title's other movies are
-/// 1920x1080.
+/// The intro's width, height and frame count; most of the title's other
+/// movies are 1920x1080.
 const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+/// The story's opening movie (2560x1440, 2,177 frames): never skipped.
+const OPENING: (u32, u32, u32) = (2560, 1440, 2177);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -95,6 +105,8 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
+const NEXT_FRAME: usize = 7;
+const GOTO: usize = 8;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -168,9 +180,34 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Movie {
+    /// The frame a skipped movie is on after a call of export `export`
+    /// (with `arg` its second argument): a movie that plays once stays on
+    /// its last frame; a loop is advanced by `BinkNextFrame` (frame 1 after
+    /// its last), put where `BinkGoto` asks, and kept in its range by the
+    /// rest. The title holds its movie lock while it waits for a loop to
+    /// reach the frame it asked for, so a loop must get there. The looping
+    /// flag is read each time: `BinkSetWillLoop` can change it after the
+    /// skip was decided.
+    fn skip_frame(&mut self, export: usize, arg: usize) {
+        let frame = if self.open_flags & WILL_LOOP == 0 {
+            self.frames
+        } else {
+            match export {
+                NEXT_FRAME if self.frame_num >= self.frames => 1,
+                NEXT_FRAME => self.frame_num + 1,
+                GOTO => (arg as u32).clamp(1, self.frames),
+                _ => self.frame_num.clamp(1, self.frames),
+            }
+        };
+        self.frame_num = frame;
+        self.last_frame_num = frame;
+    }
+}
+
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
-/// is (kept) on its last frame.
-fn skipped(movie: *mut Movie) -> bool {
+/// is moved as [`Movie::skip_frame`] says for export `export`.
+fn skipped(movie: *mut Movie, export: usize, arg: usize) -> bool {
     if movie.is_null() {
         return false;
     }
@@ -186,7 +223,7 @@ fn skipped(movie: *mut Movie) -> bool {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
         } else {
-            !looping || mode == Mode::All as u8
+            (!looping || mode == Mode::All as u8) && (m.width, m.height, m.frames) != OPENING
         };
         let skip = m.frames > 0 && wanted;
         tracing::info!(
@@ -201,12 +238,9 @@ fn skipped(movie: *mut Movie) -> bool {
     });
     if skip {
         // SAFETY: as above; the title reads these fields, the DLL does not
-        // run for this movie any more (except to close it).
-        unsafe {
-            let frames = (*movie).frames;
-            (*movie).frame_num = frames;
-            (*movie).last_frame_num = frames;
-        }
+        // run for this movie any more (except to close it), and the
+        // wrappers move it only under the movies' lock.
+        unsafe { (*movie).skip_frame(export, arg) };
     }
     skip
 }
@@ -221,9 +255,9 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 /// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
 /// `$skipped` for a skipped movie and calls the DLL for any other.
 macro_rules! wrapper {
-    ($name:ident, $i:literal, $skipped:expr) => {
+    ($name:ident, $i:expr, $skipped:expr) => {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-            if skipped(movie) {
+            if skipped(movie, $i, a) {
                 return $skipped;
             }
             forward($i, movie, a, b, c)
@@ -232,16 +266,17 @@ macro_rules! wrapper {
 }
 
 // No waiting for the frame's time; nothing to skip; decoding done at once
-// (a started asynchronous decode is reported started and finished); no
-// advancing or seeking off the last frame.
+// (a started asynchronous decode is reported started and finished); a movie
+// that plays once is not advanced or sought off its last frame, a loop is
+// (`Movie::skip_frame`).
 wrapper!(wait, 1, 0);
 wrapper!(should_skip, 2, 0);
 wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
-wrapper!(goto, 8, 0);
+wrapper!(next_frame, NEXT_FRAME, 0);
+wrapper!(goto, GOTO, 0);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
 /// wrappers above when `LARP_SKIP_BINK` asks for it.
@@ -364,14 +399,54 @@ mod tests {
         assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
         assert!(movies().as_ref().unwrap().is_empty());
 
+        // The story's opening movie plays, though it plays once.
+        let opening = || {
+            let mut m = movie(2177, 0);
+            (m.width, m.height) = (2560, 1440);
+            m
+        };
+        let mut first_opening = opening();
+        let first_opening_ptr: *mut Movie = &mut *first_opening;
+        assert_eq!(wait(first_opening_ptr, 0, 0, 0), 7);
+        close(first_opening_ptr, 0, 0, 0);
+
         // With `all`, looping movies are skipped too (decided per movie,
-        // when it is first seen).
+        // when it is first seen). A skipped loop is not pinned to its last
+        // frame: it counts on, wraps to frame 1 after its last and goes
+        // where BinkGoto asks, all without the DLL.
         bind(Mode::All, dll, "BinkWait", dll_wait);
+        let goto = bind(Mode::All, dll, "BinkGoto", dll_wait);
+        let calls = CALLS.load(Ordering::Relaxed);
         let mut menu = movie(120, WILL_LOOP);
         let menu_ptr: *mut Movie = &mut *menu;
+        let at = |m: *mut Movie| {
+            // SAFETY: the test's own movie.
+            unsafe { ((*m).frame_num, (*m).last_frame_num) }
+        };
         assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
-        assert_eq!(menu.frame_num, 120);
+        assert_eq!(at(menu_ptr).0, 1);
+        assert_eq!(next(menu_ptr, 0, 0, 0), 0);
+        assert_eq!(at(menu_ptr), (2, 2));
+        assert_eq!(goto(menu_ptr, 120, 0, 0), 0);
+        assert_eq!(at(menu_ptr), (120, 120));
+        next(menu_ptr, 0, 0, 0);
+        assert_eq!(at(menu_ptr), (1, 1));
+        goto(menu_ptr, 500, 0, 0);
+        assert_eq!(at(menu_ptr).0, 120);
+        goto(menu_ptr, 0, 0, 0);
+        assert_eq!(at(menu_ptr).0, 1);
+        // Made to play once later (BinkSetWillLoop): it ends.
+        // SAFETY: the test's own movie.
+        unsafe { (*menu_ptr).open_flags = 0 };
+        wait(menu_ptr, 0, 0, 0);
+        assert_eq!(at(menu_ptr), (120, 120));
+        assert_eq!(CALLS.load(Ordering::Relaxed), calls);
         close(menu_ptr, 0, 0, 0);
+        // The opening movie is not skipped with `all` either.
+        let mut all_opening = opening();
+        let all_opening_ptr: *mut Movie = &mut *all_opening;
+        assert_eq!(wait(all_opening_ptr, 0, 0, 0), 7);
+        close(all_opening_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
 
