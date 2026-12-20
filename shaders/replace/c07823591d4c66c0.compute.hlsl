@@ -96,6 +96,25 @@
 // - the float mode of the adds of the eight reads: a lane that stored at once gives its neighbours a register that
 //   is no float of the program's (0x650), which the host adds with its own denormal handling;
 // - the 4 x F32 type of each typed view and the raw view of the tile records are the translation's.
+// Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
+// round(63 v) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every store
+// and read of it here: the value above the class, and the value itself, not its square root (no sqrt in a
+// store, no square after a read). The tiled lighting reads the byte as a plain visibility (byte / 255): the
+// console's layout breaks that into blocks, and a square root in the high bits is shown as sqrt(v) (a pixel 5%
+// lit as 22%, and its ray noise with it). The other six replacements of the same atlas take the same layout.
+// shortcut: the atlas' translated Checkerboard writer (e6ac855a4cddb16d, crates/larp-shader/src/emit/by_hash/code.rs)
+// still stores round(63 sqrt(v)) << 2, which a read here takes for v (the FullRes one, eb9a057a81d18c42, squares it).
+// Departure from the console code: a lane of the eight reads stores the mean of the nine values, their sum times
+// 1/9, where the console stores the sum. The nine are weighted means of 0..1, so their sum goes to 9, and the
+// store's 6 bits hold 0..1 (63 at 1): past 1 the value runs over the byte in the layer's layout (more than 255
+// into R8_UINT) and into the class bits in the console's. The lanes are those of class 0 in a tile whose cell
+// value at +0xa0 is above 10, and class 0 is what the trace programs store in every pixel of a tile where a
+// lane's hit passes their test (002e93a6cc2aa355, `_15415`: such a tile takes no history): whole tiles, each
+// frame.
+// Departure from the console code: each of the eight reads keeps to the lane's own tile. Its column clamps to
+// v0 & 4 .. v0 | 3, where the console's clamps to 0..7: that gives a lane within two columns of the other tile
+// (v0 2, 3 at dx +2; v0 4, 5 at dx -2) the other tile's values, and the group's two tiles are two records of the
+// list, any two tiles.
 
 #include "view_heap_layout.hlsli"
 
@@ -208,13 +227,13 @@ void comp_main()
     else
     {
         uint _401 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2(_328 | _83, _329 + _78), 0u)).x);
-        float _406 = float((63u & _401) & 255u);
+        float _406 = float((_401 >> 2u) & 255u);
         precise float _410 = 0.01587301678955554962158203125f * _406;
         float _413 = (_406 == 0.0f) ? 0.0f : _410;
-        precise float _415 = _413 * _413;
+        precise float _415 = _413; // the atlas holds the value itself: no square (the head's departure)
         _419 = asuint(_415);
         _420 = asuint(_413);
-        _421 = asuint(float(((_401 >> 6u) & 3u) & 255u));
+        _421 = asuint(float((_401 & 3u) & 255u));
     }
     bool _422 = _291 && _294;
     uint _424 = asuint(float(_207));
@@ -394,7 +413,7 @@ void comp_main()
     uint _1055 = _926 ? (_329 + _78) : _179;
     uint _1058 = _926 ? uint(asfloat(_926 ? asuint(_944) : _929)) : _929;
     uint _1066 = _926 ? ((3u < _1058) ? 3u : _1058) : _929;
-    uint _1071 = (_1066 << 6u) | (_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? asuint(sqrt(asfloat(_939))) : _930), 0.5f)) : _930)) : _930);
+    uint _1071 = ((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? _939 : _930), 0.5f)) : _930)) : _930) << 2u) | _1066;
     uint _1072 = _926 ? _1071 : _73;
     uint _1075 = _926 ? ((_78 + (_926 ? (_73 << 3u) : _483)) << 2u) : _930;
     uint _1077 = _926 ? (_328 | _83) : _483;
@@ -504,11 +523,11 @@ void comp_main()
         uint _1417 = (_1334 && (_1395 && (_165 <= (_1409 ? (_1406 - _165) : _1406)))) ? (1u + _1410) : _1410;
         uint _1418 = _1417 * _165;
         uint _1439 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_1399 - _1418)) + _1276, (_1417 << 3u) + _1314), 0u)).x);
-        uint _1442 = (_1439 >> 6u) & 3u;
-        float _1444 = float((63u & _1439) & 255u);
+        uint _1442 = _1439 & 3u;
+        float _1444 = float((_1439 >> 2u) & 255u);
         precise float _1448 = 0.01587301678955554962158203125f * _1444;
         float _1450 = (_1444 == 0.0f) ? 0.0f : _1448;
-        precise float _1452 = _1450 * _1450;
+        precise float _1452 = _1450; // the atlas holds the value itself: no square (the head's departure)
         _1456 = _1442;
         _1457 = asuint(_1450);
         _1458 = asuint(float(_1442 & 255u));
@@ -635,11 +654,11 @@ void comp_main()
         uint _1883 = (_1806 && (_1861 && (_165 <= (_1875 ? (_1872 - _165) : _1872)))) ? (1u + _1876) : _1876;
         uint _1884 = _1883 * _165;
         uint _1905 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_1865 - _1884)) + _1748, (_1883 << 3u) + _1786), 0u)).x);
-        uint _1908 = (_1905 >> 6u) & 3u;
-        float _1910 = float((63u & _1905) & 255u);
+        uint _1908 = _1905 & 3u;
+        float _1910 = float((_1905 >> 2u) & 255u);
         precise float _1914 = 0.01587301678955554962158203125f * _1910;
         float _1916 = (_1910 == 0.0f) ? 0.0f : _1914;
-        precise float _1918 = _1916 * _1916;
+        precise float _1918 = _1916; // the atlas holds the value itself: no square (the head's departure)
         _1922 = _1908;
         _1923 = asuint(_1916);
         _1924 = asuint(float(_1908 & 255u));
@@ -761,11 +780,11 @@ void comp_main()
         uint _2345 = (_2268 && (_2323 && (_165 <= (_2337 ? (_2334 - _165) : _2334)))) ? (1u + _2338) : _2338;
         uint _2346 = _2345 * _165;
         uint _2367 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_2327 - _2346)) + _2210, (_2345 << 3u) + _2248), 0u)).x);
-        uint _2370 = (_2367 >> 6u) & 3u;
-        float _2372 = float((63u & _2367) & 255u);
+        uint _2370 = _2367 & 3u;
+        float _2372 = float((_2367 >> 2u) & 255u);
         precise float _2376 = 0.01587301678955554962158203125f * _2372;
         float _2378 = (_2372 == 0.0f) ? 0.0f : _2376;
-        precise float _2380 = _2378 * _2378;
+        precise float _2380 = _2378; // the atlas holds the value itself: no square (the head's departure)
         _2384 = _2370;
         _2385 = asuint(_2378);
         _2386 = asuint(float(_2370 & 255u));
@@ -887,11 +906,11 @@ void comp_main()
         uint _2807 = (_2730 && (_2785 && (_165 <= (_2799 ? (_2796 - _165) : _2796)))) ? (1u + _2800) : _2800;
         uint _2808 = _2807 * _165;
         uint _2829 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_2789 - _2808)) + _2672, (_2807 << 3u) + _2710), 0u)).x);
-        uint _2832 = (_2829 >> 6u) & 3u;
-        float _2834 = float((63u & _2829) & 255u);
+        uint _2832 = _2829 & 3u;
+        float _2834 = float((_2829 >> 2u) & 255u);
         precise float _2838 = 0.01587301678955554962158203125f * _2834;
         float _2840 = (_2834 == 0.0f) ? 0.0f : _2838;
-        precise float _2842 = _2840 * _2840;
+        precise float _2842 = _2840; // the atlas holds the value itself: no square (the head's departure)
         _2846 = _2832;
         _2847 = asuint(_2840);
         _2848 = asuint(float(_2832 & 255u));
@@ -1013,11 +1032,11 @@ void comp_main()
         uint _3270 = (_3193 && (_3248 && (_165 <= (_3262 ? (_3259 - _165) : _3259)))) ? (1u + _3263) : _3263;
         uint _3271 = _3270 * _165;
         uint _3292 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_3252 - _3271)) + _3135, (_3270 << 3u) + _3173), 0u)).x);
-        uint _3295 = (_3292 >> 6u) & 3u;
-        float _3297 = float((63u & _3292) & 255u);
+        uint _3295 = _3292 & 3u;
+        float _3297 = float((_3292 >> 2u) & 255u);
         precise float _3301 = 0.01587301678955554962158203125f * _3297;
         float _3303 = (_3297 == 0.0f) ? 0.0f : _3301;
-        precise float _3305 = _3303 * _3303;
+        precise float _3305 = _3303; // the atlas holds the value itself: no square (the head's departure)
         _3309 = _3295;
         _3310 = asuint(_3303);
         _3311 = asuint(float(_3295 & 255u));
@@ -1141,11 +1160,11 @@ void comp_main()
         uint _3734 = (_3657 && (_3712 && (_165 <= (_3726 ? (_3723 - _165) : _3723)))) ? (1u + _3727) : _3727;
         uint _3735 = _3734 * _165;
         uint _3756 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_3716 - _3735)) + _3599, (_3734 << 3u) + _3637), 0u)).x);
-        uint _3759 = (_3756 >> 6u) & 3u;
-        float _3761 = float((63u & _3756) & 255u);
+        uint _3759 = _3756 & 3u;
+        float _3761 = float((_3756 >> 2u) & 255u);
         precise float _3765 = 0.01587301678955554962158203125f * _3761;
         float _3767 = (_3761 == 0.0f) ? 0.0f : _3765;
-        precise float _3769 = _3767 * _3767;
+        precise float _3769 = _3767; // the atlas holds the value itself: no square (the head's departure)
         _3773 = _3759;
         _3774 = asuint(_3767);
         _3775 = asuint(float(_3759 & 255u));
@@ -1265,11 +1284,11 @@ void comp_main()
         uint _4189 = _4188 ? (1u + _4182) : _4182;
         uint _4196 = (_4119 && (_4174 && (_165 <= (_4188 ? (_4185 - _165) : _4185)))) ? (1u + _4189) : _4189;
         uint _4218 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_4178 - (_4196 * _165))) + _4061, (_4196 << 3u) + _4099), 0u)).x);
-        uint _4221 = (_4218 >> 6u) & 3u;
-        float _4223 = float((63u & _4218) & 255u);
+        uint _4221 = _4218 & 3u;
+        float _4223 = float((_4218 >> 2u) & 255u);
         precise float _4227 = 0.01587301678955554962158203125f * _4223;
         float _4229 = (_4223 == 0.0f) ? 0.0f : _4227;
-        precise float _4231 = _4229 * _4229;
+        precise float _4231 = _4229; // the atlas holds the value itself: no square (the head's departure)
         _4235 = _4221;
         _4236 = asuint(_4229);
         _4237 = asuint(float(_4221 & 255u));
@@ -1387,11 +1406,11 @@ void comp_main()
         uint _4637 = _4636 ? (1u + _4629) : _4629;
         uint _4643 = (_4590 && (_4621 && (_165 <= (_4636 ? (_4632 - _165) : _4632)))) ? (1u + _4637) : _4637;
         uint _4665 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2((_301 * (_4625 - (_4643 * _165))) + _4532, (_4643 << 3u) + (_4552 ? (7u + (_4552 ? (_4554 - _4562) : _4546)) : _4546)), 0u)).x);
-        uint _4668 = (_4665 >> 6u) & 3u;
-        float _4670 = float((63u & _4665) & 255u);
+        uint _4668 = _4665 & 3u;
+        float _4670 = float((_4665 >> 2u) & 255u);
         precise float _4674 = 0.01587301678955554962158203125f * _4670;
         float _4676 = (_4670 == 0.0f) ? 0.0f : _4674;
-        precise float _4677 = _4676 * _4676;
+        precise float _4677 = _4676; // the atlas holds the value itself: no square (the head's departure)
         _4681 = _4668;
         _4682 = asuint(float(_4668 & 255u));
         _4683 = asuint(_4677);
@@ -1441,7 +1460,9 @@ void comp_main()
     uint _4928 = (int(_4917) < int(0u)) ? _4917 : 0u;
     uint _4930 = (int(_4917) > int(0u)) ? _4917 : 0u;
     uint _4932 = (int(_4930) < int(7u)) ? _4930 : 7u;
-    uint _4935 = _4915 ? ((int(_4928) > int(_4932)) ? _4928 : _4932) : _4908;
+    // The column of dx = -2 stays in the lane's own tile: not below v0 & 4 (the head's departure).
+    uint _4933 = (int(_4928) > int(_4932)) ? _4928 : _4932;
+    uint _4935 = _4915 ? ((_4933 < (_73 & 4u)) ? (_73 & 4u) : _4933) : _4908;
     uint _4937 = _4915 ? ((_4915 ? ((int(_4919) > int(_4923)) ? _4919 : _4923) : _1077) << 3u) : _4780;
     uint _4939 = _4915 ? (_4937 + _4935) : _1077;
     // 0x220c-0x23e4: eight reads of v5 at a lane of the wave's 8 x 8
@@ -1460,7 +1481,9 @@ void comp_main()
     uint _4987 = (int(_4981) < int(0u)) ? _4981 : 0u;
     uint _4989 = (int(_4981) > int(0u)) ? _4981 : 0u;
     uint _4991 = (int(_4989) < int(7u)) ? _4989 : 7u;
-    uint _4994 = _4915 ? ((int(_4987) > int(_4991)) ? _4987 : _4991) : _1077;
+    // The column of dx = +2 stays in the lane's own tile: not above v0 | 3 (the head's departure).
+    uint _4992 = (int(_4987) > int(_4991)) ? _4987 : _4991;
+    uint _4994 = _4915 ? ((_4992 > (_73 | 3u)) ? (_73 | 3u) : _4992) : _1077;
     uint _4996 = _4915 ? (_4937 + _4994) : _4780;
     uint _5000 = _4943;
     if (_4915)
@@ -1526,10 +1549,12 @@ void comp_main()
         _5311 = xch[_5307];
     }
     precise float _5349 = asfloat(_5311) + asfloat(_5305);
-    uint _5351 = _4915 ? asuint(_5349) : _4854;
+    // The nine values' mean, where the console keeps their sum (the head's departure).
+    precise float _5350 = 0.111111111938953399658203125f * _5349;
+    uint _5351 = _4915 ? asuint(_5350) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
-    uint _5379 = ((_1103 ? ((3u < _5371) ? 3u : _5371) : _5351) << 6u) | (_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305);
+    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? _5351 : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
     if (_1103)
     {
         heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));
