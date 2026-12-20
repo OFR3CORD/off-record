@@ -50,11 +50,21 @@ from `bin/x64/` of the Streamline SDK, under its licence.
 From the NuGet package `Microsoft.Direct3D.D3D12`, `build/native/bin/x64` (redistributable). Without
 them Windows' own runtime is used.
 
+## SDL 3, beside the program
+
+| File | Role |
+|---|---|
+| `SDL3.dll` | DualShock 4 and DualSense pads (`crates/larp-hle/src/modules/gameinput/sdl.rs`; `LARP_SDL_PATH` overrides) |
+| `LICENSE-SDL3.txt` | Its zlib licence |
+
+The official `SDL3-3.4.22-win32-x64.zip` from the libsdl-org/SDL GitHub release. SDL does not code-sign it, so the
+packer checks the DLL against its SHA-256 (`6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1`).
+Without it, pads work only through XInput.
+
 ## Optional, not shipped by default
 
 - `fsr\amd_fidelityfx_loader_dx12.dll` (+ the FidelityFX DLLs it loads): AMD FSR (`LARP_FSR_PATH`).
 - `dittosr\amd_fidelityfx_dx12.dll` and `dittosr\dittosr.ini`: DittoSR (`LARP_DITTOSR_PATH`).
-- `SDL3.dll` beside the program: SDL3 controller reading (`LARP_SDL_PATH`).
 - The frame-generation unlocker's third-party `winmm.dll` / `MFGUnlocker.dll` (`LARP_MFG_UNLOCKER`, folders
   `mfg\` beside the program or `%LOCALAPPDATA%\OffRecord\mfg`): supplied by the user, never shipped.
 
