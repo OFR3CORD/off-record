@@ -2,10 +2,11 @@
 # Windows (no SDK, no download); the exe runs on any Windows 10/11 as it comes. Refuses while the game runs.
 #   build.ps1                     -> .\out\off-record-launcher.exe
 #   build.ps1 -Out <path\to.exe>
+#   build.ps1 -NoSelfTest         skips the start-up self-test (--selftest: every page built off-screen)
 #   build.ps1 -Version 2026.12.18-2200   the version it carries (default: now)
 # The exe carries full version information (Off Record, GPL-3.0-or-later) and an application manifest
-# (asInvoker, Windows 10/11, DPI aware). It makes no network connections.
-param([string]$Out = (Join-Path $PSScriptRoot 'out\off-record-launcher.exe'), [string]$Version = (Get-Date -Format 'yyyy.MM.dd-HHmm'))
+# (asInvoker, Windows 10/11, DPI aware). Its one network use is the update check (Updates.cs).
+param([string]$Out = (Join-Path $PSScriptRoot 'out\off-record-launcher.exe'), [string]$Version = (Get-Date -Format 'yyyy.MM.dd-HHmm'), [switch]$NoSelfTest)
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^(\d{4})\.(\d{2})\.(\d{2})-(\d{4})$') { throw "-Version is yyyy.MM.dd-HHmm, not $Version" }
 $fileVersion = '{0}.{1}.{2}.{3}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]
@@ -55,7 +56,7 @@ $refs = @(
     (Join-Path $wpf 'PresentationFramework.dll'), (Join-Path $wpf 'PresentationCore.dll'), (Join-Path $wpf 'WindowsBase.dll'),
     (Join-Path $fw 'System.Xaml.dll'), (Join-Path $fw 'System.dll'), (Join-Path $fw 'System.Core.dll'), (Join-Path $fw 'System.Xml.dll'),
     (Join-Path $fw 'System.Web.Extensions.dll'), (Join-Path $fw 'System.IO.Compression.dll'), (Join-Path $fw 'System.IO.Compression.FileSystem.dll'),
-    (Join-Path $fw 'System.Drawing.dll'), (Join-Path $fw 'System.Windows.Forms.dll')
+    (Join-Path $fw 'System.Drawing.dll'), (Join-Path $fw 'System.Windows.Forms.dll'), (Join-Path $fw 'System.Numerics.dll')
 ) | ForEach-Object { "/r:`"$_`"" }
 # The version information Windows shows (Properties > Details).
 $info = Join-Path $obj 'VersionInfo.cs'
@@ -68,6 +69,8 @@ using System.Reflection;
 [assembly: AssemblyDescription("Off Record launcher: settings, mods and Play")]
 [assembly: AssemblyCopyright("Copyright Off Record contributors. GPL-3.0-or-later.")]
 [assembly: AssemblyVersion("1.0.0.0")]
+// .NET 4.8 behaviour (per-monitor DPI scaling in WPF among it): without it the runtime keeps 4.0 quirks.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: AssemblyFileVersion("$fileVersion")]
 [assembly: AssemblyInformationalVersion("$Version")]
 "@, (New-Object Text.UTF8Encoding $false))
@@ -93,15 +96,32 @@ $manifest = Join-Path $obj 'app.manifest'
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
     </windowsSettings>
   </application>
 </assembly>
 "@, (New-Object Text.UTF8Encoding $false))
 
-$src = @('Launcher.cs', 'Ini.cs', 'Kbm.cs', 'Local.cs', 'Runs.cs', 'Saves.cs', 'Extras.cs', 'Home.cs', 'Mods.cs', 'Steam.cs', 'Start.cs', 'Builds.cs', 'Switches.cs' | ForEach-Object { "`"$(Join-Path $PSScriptRoot $_)`"" }) + "`"$info`""
+$src = @('Launcher.cs', 'Ini.cs', 'Kbm.cs', 'Local.cs', 'Runs.cs', 'Saves.cs', 'Extras.cs', 'Home.cs', 'Mods.cs', 'Steam.cs', 'Start.cs', 'Builds.cs', 'Switches.cs', 'Pad.cs', 'Bench.cs', 'Fix.cs', 'TopNav.cs', 'Looks.cs', 'UpdateCore.cs', 'Updates.cs' | ForEach-Object { "`"$(Join-Path $PSScriptRoot $_)`"" }) + "`"$info`""
 $cscArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/langversion:5', "/out:`"$Out`"", "/win32icon:`"$ico`"", "/win32manifest:`"$manifest`"",
     "/resource:`"$(Join-Path $PSScriptRoot 'Theme.xaml')`",Theme.xaml", "/resource:`"$ico`",app.ico", "/resource:`"$logo`",logo.png", "/resource:`"$(Join-Path $PSScriptRoot 'assets\default-bindings.ini')`",default-bindings.ini") + $refs + $src
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE)" }
 Write-Host "built $Out"
+
+# The self-test: the new exe opens its window and every page off-screen on a throwaway package (a stand-in
+# layer, never run; no network) and exits 0, or 1 with the exception. A launcher that cannot open fails the build.
+if (-not $NoSelfTest) {
+    $st = Join-Path $env:TEMP ('launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force (Join-Path $st 'bin') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $st 'bin\off-record.exe'), 'stand-in, never run')
+    $res = Join-Path $st 'selftest.txt'
+    try {
+        $p = Start-Process -FilePath $Out -ArgumentList @('--root', "`"$st`"", '--selftest', "`"$res`"") -PassThru
+        if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'self-test: the launcher did not finish within 90 s' }
+        $report = if (Test-Path $res) { (Get-Content $res -Raw).Trim() } else { 'no report' }
+        if ($p.ExitCode -ne 0 -or $report -ne 'ok') { throw "self-test failed (exit $($p.ExitCode)):`n$report" }
+        Write-Host 'self-test ok: the window and every page open'
+    } finally { Remove-Item -LiteralPath $st -Recurse -Force -ErrorAction SilentlyContinue }
+}

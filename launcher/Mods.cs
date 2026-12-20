@@ -583,16 +583,16 @@ namespace LarpLauncher
             var dash = new Rectangle { RadiusX = 14, RadiusY = 14, Stroke = Brush("Dim"), StrokeThickness = 1.4, StrokeDashArray = new DoubleCollection { 5, 4 }, Fill = Brush("Glass") };
             dz.Children.Add(dash);
             var dzBody = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20, 18, 20, 18) };
-            var up = Glyph("", 24, Brush("Muted"));
+            var up = Glyph("", Fs("IconLarge"), Brush("Muted"));
             up.HorizontalAlignment = HorizontalAlignment.Center;
             dzBody.Children.Add(up);
             var dzLine = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 0) };
-            dzLine.Children.Add(new TextBlock { Text = "Drop a mod's .zip here, or", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+            dzLine.Children.Add(new TextBlock { Text = "Drop a mod's .zip here, or", FontSize = Fs("TypeBody"), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
             var browse = new Button { Content = IconLabel("", "Browse…", 7), Margin = new Thickness(10, 0, 0, 0) };
             browse.Click += delegate { BrowseMod(); };
             dzLine.Children.Add(browse);
             dzBody.Children.Add(dzLine);
-            dzBody.Children.Add(new TextBlock { Text = "Checked before anything is unpacked: no file may point outside the mod, at most " + ModFileCap.ToString("N0", CultureInfo.InvariantCulture) + " files and " + Size(ModSizeCap) + ", and a mod.json at its top. A new mod comes in turned off.", FontSize = 11.5, Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 560, Margin = new Thickness(0, 9, 0, 0) });
+            dzBody.Children.Add(new TextBlock { Text = "Checked before anything is unpacked: no file may point outside the mod, at most " + ModFileCap.ToString("N0", CultureInfo.InvariantCulture) + " files and " + Size(ModSizeCap) + ", and a mod.json at its top. A new mod comes in turned off.", FontSize = Fs("TypeLabel"), Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 560, Margin = new Thickness(0, 9, 0, 0) });
             dz.Children.Add(dzBody);
             dz.DragEnter += (s, e) => { e.Effects = ZipsIn(e) != null ? DragDropEffects.Copy : DragDropEffects.None; dash.Stroke = e.Effects == DragDropEffects.Copy ? Brush("Accent") : Brush("Dim"); e.Handled = true; };
             dz.DragOver += (s, e) => { e.Effects = ZipsIn(e) != null ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
@@ -611,7 +611,7 @@ namespace LarpLauncher
             var bar = new Grid { Margin = new Thickness(0, 14, 0, 0) };
             bar.ColumnDefinitions.Add(new ColumnDefinition());
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            modsCount = Text("", 12.5, Brush("Muted"));
+            modsCount = Text("", Fs("TypeCaption"), Brush("Muted"));
             modsCount.VerticalAlignment = VerticalAlignment.Center;
             bar.Children.Add(modsCount);
             var tools = new StackPanel { Orientation = Orientation.Horizontal };
@@ -635,7 +635,7 @@ namespace LarpLauncher
             page.Children.Add(GroupTitle("Making a mod"));
             var how = Card();
             var hb = new StackPanel { Margin = new Thickness(20, 16, 20, 16) };
-            hb.Children.Add(Text("A mod is a .zip with a mod.json at its top (or in its one top folder) and its files. What each kind does:", 12.5, Brush("Muted")));
+            hb.Children.Add(Text("A mod is a .zip with a mod.json at its top (or in its one top folder) and its files. What each kind does:", Fs("TypeCaption"), Brush("Muted")));
             foreach (var line in new[]
             {
                 new[] { "Shader pack", "Files for the layer's shader-replace folder. At Play, the launcher puts bin\\shader-replace and the packs that are on (in load order) in its own mods-active\\shader-replace and points the layer there; bin\\ is never changed." },
@@ -649,7 +649,7 @@ namespace LarpLauncher
                 r.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
                 r.ColumnDefinitions.Add(new ColumnDefinition());
                 r.Children.Add(Text(line[0], 12.5, null, FontWeights.SemiBold));
-                var t = Text(line[1], 12.5, Brush("Muted"));
+                var t = Text(line[1], Fs("TypeCaption"), Brush("Muted"));
                 Grid.SetColumn(t, 1);
                 r.Children.Add(t);
                 hb.Children.Add(r);
@@ -657,11 +657,11 @@ namespace LarpLauncher
             var sample = new TextBlock
             {
                 Text = "{\n  \"id\": \"sunset-grade\",            lower case, the folder's name\n  \"name\": \"Sunset grade\",  \"version\": \"1.0\",  \"author\": \"you\",\n  \"description\": \"Warmer evenings.\",\n  \"kind\": \"shader-pack\",           shader-pack | bindings | settings | game-files | plugin\n  \"larp_min\": \"2026.12.07-0351\",    the oldest the layer release it works with (optional)\n  \"files\": [\"0873f80dd84a3c5c.compute.dxil\"],\n  \"values\": { \"upscaler_mode\": \"quality\" }     settings presets only\n  \"dll\": \"input.dll\",  \"input\": \"owns\"     plug-ins only\n}",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 11.5, Foreground = Brush("Muted"), Margin = new Thickness(0, 14, 0, 0),
+                FontFamily = Family("FontMono"), FontSize = Fs("TypeLabel"), Foreground = Brush("Muted"), Margin = new Thickness(0, 14, 0, 0),
             };
-            var sb = new Border { Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(14, 2, 14, 14), Margin = new Thickness(0, 12, 0, 0), Child = sample };
+            var sb = new Border { Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1), CornerRadius = Rad("RadiusControl"), Padding = new Thickness(14, 2, 14, 14), Margin = new Thickness(0, 12, 0, 0), Child = sample };
             hb.Children.Add(sb);
-            hb.Children.Add(Text("Mods stay on this PC: the launcher never sends them anywhere. Zip logs names the ones you had on.", 12, Brush("Dim")));
+            hb.Children.Add(Text("Mods stay on this PC: the launcher never sends them anywhere. Zip logs names the ones you had on.", Fs("TypeCaption"), Brush("Dim")));
             ((TextBlock)hb.Children[hb.Children.Count - 1]).Margin = new Thickness(0, 12, 0, 0);
             ((StackPanel)how.Child).Children.Add(hb);
             page.Children.Add(how);
@@ -721,7 +721,7 @@ namespace LarpLauncher
             row.ColumnDefinitions.Add(new ColumnDefinition());
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var grip = Glyph("", 14, Brush("Dim"));
+            var grip = Glyph("", Fs("IconBody"), Brush("Dim"));
             grip.Cursor = Cursors.SizeNS;
             grip.Background = Brushes.Transparent;
             grip.HorizontalAlignment = HorizontalAlignment.Center;
@@ -742,30 +742,30 @@ namespace LarpLauncher
                 FillMods();
             };
 
-            var tile = new Border { Width = 40, Height = 40, CornerRadius = new CornerRadius(10), Background = Brush("Sunset"), Opacity = m.Usable ? 1 : 0.45, Margin = new Thickness(4, 0, 14, 0), VerticalAlignment = VerticalAlignment.Top };
+            var tile = new Border { Width = 40, Height = 40, CornerRadius = Rad("RadiusCard"), Background = Brush("Brand"), Opacity = m.Usable ? 1 : 0.45, Margin = new Thickness(4, 0, 14, 0), VerticalAlignment = VerticalAlignment.Top };
             string glyph = m.Kind == "shader-pack" ? "" : m.Kind == "bindings" ? "" : m.Kind == "settings" ? "" : "";
-            tile.Child = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 17, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            tile.Child = new TextBlock { Text = glyph, FontFamily = Family("FontIcons"), FontSize = Fs("TypeTitle"), Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(tile, 1);
             row.Children.Add(tile);
 
             var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 18, 0) };
             var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new TextBlock { Text = (index + 1) + ".  " + m.Name, FontSize = 13.5, FontWeight = FontWeights.SemiBold });
+            head.Children.Add(new TextBlock { Text = (index + 1) + ".  " + m.Name, FontSize = Fs("TypeBody"), FontWeight = FontWeights.SemiBold });
             string pillText = m.Status == "works" ? "works" : m.Status == "conflict" ? "conflict" : m.Status == "newer" ? "needs a newer version" : m.Status == "later" ? "later" : "broken";
             var pill = Pill(pillText, m.Status == "works" ? "ok" : m.Status == "conflict" || m.Status == "newer" ? "warn" : m.Status == "later" ? "info" : "bad");
             pill.Margin = new Thickness(10, 0, 0, 0);
             head.Children.Add(pill);
             text.Children.Add(head);
-            text.Children.Add(new TextBlock { Text = m.KindName + "  ·  v" + m.Version + "  ·  by " + m.Author + (m.LarpMin != null ? "  ·  for " + m.LarpMin + "+" : ""), FontSize = 12, Foreground = Brush("Muted"), Margin = new Thickness(0, 3, 0, 0) });
-            if (!string.IsNullOrEmpty(m.Description)) text.Children.Add(new TextBlock { Text = m.Description, FontSize = 12, Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), LineHeight = 17 });
-            if (m.Note != null) text.Children.Add(new TextBlock { Text = m.Note, FontSize = 12, Foreground = m.Status == "broken" ? Brush("Bad") : m.Status == "later" || m.Status == "works" ? Brush("Muted") : Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0), LineHeight = 17 });
+            text.Children.Add(new TextBlock { Text = m.KindName + "  ·  v" + m.Version + "  ·  by " + m.Author + (m.LarpMin != null ? "  ·  for " + m.LarpMin + "+" : ""), FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), Margin = new Thickness(0, 3, 0, 0) });
+            if (!string.IsNullOrEmpty(m.Description)) text.Children.Add(new TextBlock { Text = m.Description, FontSize = Fs("TypeCaption"), Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), LineHeight = 17 });
+            if (m.Note != null) text.Children.Add(new TextBlock { Text = m.Note, FontSize = Fs("TypeCaption"), Foreground = m.Status == "broken" ? Brush("Bad") : m.Status == "later" || m.Status == "works" ? Brush("Muted") : Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0), LineHeight = 17 });
             Grid.SetColumn(text, 2);
             row.Children.Add(text);
 
             var ctl = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var upB = new Button { Style = StyleOf("Link"), Content = Glyph("", 11), IsEnabled = index > 0, ToolTip = "Earlier in the order" };
+            var upB = new Button { Style = StyleOf("Link"), Content = Glyph("", Fs("IconSmall")), IsEnabled = index > 0, ToolTip = "Earlier in the order" };
             upB.Click += delegate { if (ModsLocked()) return; MoveMod(id, index - 1); FillMods(); };
-            var downB = new Button { Style = StyleOf("Link"), Content = Glyph("", 11), IsEnabled = index < mods.Count - 1, ToolTip = "Later in the order (wins a shared file)" };
+            var downB = new Button { Style = StyleOf("Link"), Content = Glyph("", Fs("IconSmall")), IsEnabled = index < mods.Count - 1, ToolTip = "Later in the order (wins a shared file)" };
             downB.Click += delegate { if (ModsLocked()) return; MoveMod(id, index + 1); FillMods(); };
             ctl.Children.Add(upB);
             ctl.Children.Add(downB);
@@ -787,7 +787,7 @@ namespace LarpLauncher
                 };
                 ctl.Children.Add(sw);
             }
-            var rm = new Button { Style = StyleOf("Link"), Content = Glyph("", 13), Margin = new Thickness(8, 0, 0, 0), ToolTip = "Remove: moved to backups\\removed-mods\\, not deleted" };
+            var rm = new Button { Style = StyleOf("Link"), Content = Glyph("", Fs("IconSmall")), Margin = new Thickness(8, 0, 0, 0), ToolTip = "Remove: moved to backups\\removed-mods\\, not deleted" };
             rm.Click += delegate { if (ModsLocked()) return; string r = RemoveMod(id, true); SetStatus(r + ".", r.StartsWith("removed") ? "ok" : "info"); FillMods(); };
             ctl.Children.Add(rm);
             Grid.SetColumn(ctl, 3);

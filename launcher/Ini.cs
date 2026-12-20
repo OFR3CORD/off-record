@@ -51,6 +51,15 @@ namespace LarpLauncher
             return v.Trim();
         }
 
+        /// Takes a key's line out (a key at its default is left out of the file, as F10 does).
+        public bool Remove(string key)
+        {
+            int i = Find(key);
+            if (i < 0) return false;
+            lines.RemoveAt(i);
+            return true;
+        }
+
         int Find(string key)
         {
             for (int i = 0; i < lines.Count; i++)

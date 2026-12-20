@@ -1,6 +1,6 @@
 // Off Record launcher: the package's settings (options.ini, the layer's settings.ini, game-dir.txt) in one
 // window, the pipeline pre-compile, and Play, which starts off-record.exe from the same folder (Start.cs).
-// Every path is relative to the folder the exe is in (the package's folder). It makes no network connections.
+// Every path is relative to the folder the exe is in (the package's folder). Its one network use is the update check (Updates.cs).
 // SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
@@ -35,10 +35,13 @@ namespace LarpLauncher
         static int Main(string[] args)
         {
             var opts = Options.Parse(args);
+            // The update helper (a copy of this exe in updates\helper\): no window, swaps the files, exits.
+            if (opts.ApplyUpdate != null) return UpdateHelper.Run(opts);
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
             using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Theme.xaml"))
                 app.Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Load(s));
+            if (opts.SelfTest != null) return SelfTest(app, opts);   // build.ps1 runs it after every build
             var w = new MainWindow(opts);
             if (opts.DirectPlay)
             {
@@ -48,6 +51,36 @@ namespace LarpLauncher
             }
             return app.Run(w);
         }
+
+        /// --selftest <file>: builds the window and every page off-screen, then writes "ok" or the exception to file
+        /// and exits 0 or 1. The window's first-render work (update checks, pre-compile, sessions) is skipped: no
+        /// network, no game, nothing started. build.ps1 runs it on every build, so a launcher that cannot open is caught.
+        static int SelfTest(Application app, Options opts)
+        {
+            string report = null;
+            app.DispatcherUnhandledException += (s, e) => { if (report == null) report = e.Exception.ToString(); e.Handled = true; app.Shutdown(1); };
+            try
+            {
+                var w = new MainWindow(opts);
+                w.ShowActivated = false;
+                w.ShowInTaskbar = false;
+                w.WindowStartupLocation = WindowStartupLocation.Manual;
+                w.Left = -32000; w.Top = -32000;
+                w.ContentRendered += delegate
+                {
+                    w.Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        try { w.SelfTestPages(); if (report == null) report = "ok"; }
+                        catch (Exception e) { if (report == null) report = e.ToString(); }
+                        app.Shutdown();
+                    }), DispatcherPriority.ApplicationIdle);
+                };
+                app.Run(w);
+            }
+            catch (Exception e) { if (report == null) report = e.ToString(); }
+            try { File.WriteAllText(opts.SelfTest, report ?? "no result"); } catch { }
+            return report == "ok" ? 0 : 1;
+        }
     }
 
     /// Command line: for testing and the screenshot, never needed to play.
@@ -56,7 +89,18 @@ namespace LarpLauncher
         public string Root;
         public readonly List<KeyValuePair<string, string>> Sets = new List<KeyValuePair<string, string>>();
         public bool SaveAndExit, PlayAndExit;
+        public string SelfTest;      // --selftest <file>: the window and every page built off-screen, then exit (build.ps1)
         public string Screenshot, PrecompileResult;
+        public string Size, Look;
+        public int Hour = -1;          // --hour H: the time-of-day grade as at that hour (tests)
+        public bool DemoLaunch;        // --demo-launch: the cinema launch sequence shown, nothing started (tests)
+        // Updates (Updates.cs). Tests: --update-feed <http://127.0.0.1:port/...> (loopback only), --update-pubkey <base64>
+        // (only with that feed), --update-now-and-exit. The helper: --apply-update <staged> --root --update-from
+        // --update-to --wait-pid [--update-test]. The new launcher: --update-check-in <file> [--exit-after-check-in].
+        public string UpdateFeed, UpdatePubKey, ApplyUpdate, UpdateFrom, UpdateTo, CheckIn;
+        public bool UpdateNowAndExit, UpdateTest, ExitAfterCheckIn;
+        public int WaitPid;
+        public string BenchResult;   // --bench-and-exit <file>: run the benchmark, copy its result.txt there, close
         public int Page;
         public string PageId;
         public double Scroll;
@@ -89,6 +133,17 @@ namespace LarpLauncher
                 switch (a[i])
                 {
                     case "--root": o.Root = a[++i]; break;
+                    case "--selftest": o.SelfTest = a[++i]; break;
+                    case "--update-feed": o.UpdateFeed = a[++i]; break;
+                    case "--update-pubkey": o.UpdatePubKey = a[++i]; break;
+                    case "--update-now-and-exit": o.UpdateNowAndExit = true; break;
+                    case "--apply-update": o.ApplyUpdate = a[++i]; break;
+                    case "--update-from": o.UpdateFrom = a[++i]; break;
+                    case "--update-to": o.UpdateTo = a[++i]; break;
+                    case "--wait-pid": o.WaitPid = int.Parse(a[++i], CultureInfo.InvariantCulture); break;
+                    case "--update-test": o.UpdateTest = true; break;
+                    case "--update-check-in": o.CheckIn = a[++i]; break;
+                    case "--exit-after-check-in": o.ExitAfterCheckIn = true; break;
                     case "--set":
                         string kv = a[++i];
                         int eq = kv.IndexOf('=');
@@ -97,6 +152,11 @@ namespace LarpLauncher
                     case "--save-and-exit": o.SaveAndExit = true; break;
                     case "--play-and-exit": o.PlayAndExit = true; break;
                     case "--screenshot": o.Screenshot = a[++i]; break;
+                    case "--size": o.Size = a[++i]; break;
+                    case "--look": o.Look = a[++i]; break;
+                    case "--hour": o.Hour = int.Parse(a[++i], CultureInfo.InvariantCulture); break;
+                    case "--demo-launch": o.DemoLaunch = true; break;
+                    case "--bench-and-exit": o.BenchResult = a[++i]; break;
                     case "--precompile-and-exit": o.PrecompileResult = a[++i]; break;
                     case "--page":
                         {
@@ -133,7 +193,8 @@ namespace LarpLauncher
         }
     }
 
-    enum Src { Options, Settings }
+    /// Where a key lives: options.ini, the layer's settings.ini, F10's menu_style.ini, the controls.ini the layer reads.
+    enum Src { Options, Settings, Menu, Controls }
 
     /// A key shown in the window: where it lives, what it allows, what is saved and what is chosen.
     sealed class Item
@@ -184,6 +245,7 @@ namespace LarpLauncher
             new[] { "advanced", "Advanced", "", "Every other setting of the layer. Settings marked untested have no known effect on PC.", "Settings" },
             new[] { "kbm", "Keyboard and mouse", "", "Keys and mouse as a controller (the kbm add-on): its parts, what they need on this PC, and the keys.", "Controls" },
             new[] { "keys", "In-game keys", "", "Off Record's keys in the game: F10 settings, F9 performance panel, Alt+Enter, and the keyboard as a controller.", "Controls" },
+            new[] { "bench", "Benchmark", "\uEC4A", "A fixed flight over the city, measured: your average and lows with these settings, kept to compare.", "" },
             new[] { "help", "Help and logs", "", "The last session, the kept runs, a zip of the logs for a bug report, the folders, and about Off Record.", "" },
         };
         static readonly Dictionary<string, string> GroupGlyph = new Dictionary<string, string> { { "Settings", "" }, { "Controls", "" } };
@@ -230,18 +292,30 @@ namespace LarpLauncher
 
             Title = AppName;
             Icon = AppIcon(256);
-            Width = 1240; Height = 840; MinWidth = 1000; MinHeight = 660;
+            // The window fits the screen's work area at any scale (100-200 %): at 200 % on a 1080p screen there
+            // are only about 960 x 520 units, so the size and the minimum both give way to the work area.
+            var work = SystemParameters.WorkArea;
+            Width = Math.Min(1240, work.Width - 32); Height = Math.Min(840, work.Height - 32);
+            MinWidth = Math.Min(880, work.Width - 32); MinHeight = Math.Min(560, work.Height - 32);
+            if (o.Size != null)
+            {
+                // --size WxH (tests): the window at that size whatever the screen, as at another scale.
+                var wh = o.Size.Split('x');
+                MinWidth = 0; MinHeight = 0;
+                Width = double.Parse(wh[0], CultureInfo.InvariantCulture); Height = double.Parse(wh[1], CultureInfo.InvariantCulture);
+            }
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             mica = MicaPossible() && o.Screenshot == null;
             Background = mica ? (Brush)Brushes.Transparent : Brush("Bg");
             Foreground = Brush("Text");
-            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
-            FontSize = 13;
+            FontFamily = Family("FontText");
+            FontSize = Fs("TypeBody");
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
 
             Content = BuildShell();
+            if (look == "bigscreen") ApplyBigScreen();   // Looks.cs
             LoadAll();
             BuildPages();
             ApplyValues();
@@ -265,6 +339,8 @@ namespace LarpLauncher
             };
             poll.Start();
             Closing += OnClosing;
+            // Whatever closed the window (a test mode, an update, the player), a pre-compile it started stops with it.
+            Closed += delegate { if (warmProc != null) try { warmProc.Kill(); } catch { } };
             ContentRendered += OnFirstRender;
         }
 
@@ -285,12 +361,39 @@ namespace LarpLauncher
             return p;
         }
 
-        IniFile optionsIni, settingsIni;
+        IniFile optionsIni, settingsIni, menuIni, controlsIni;
+
+        /// F10's own file, beside the layer's settings.ini: the launcher writes the same keys F10 does, so both show one value.
+        string MenuPath { get { return Path.Combine(Path.GetDirectoryName(settingsPath), "menu_style.ini"); } }
+
+        /// The controls.ini the layer reads (extra.rs controls_path): the package's, then the one under data\, else beside larp.exe.
+        string ControlsPath
+        {
+            get
+            {
+                foreach (string p in new[] { Path.Combine(root, "controls.ini"), Path.Combine(Path.GetDirectoryName(settingsPath), "controls.ini") })
+                    if (File.Exists(p)) return p;
+                return Path.Combine(root, "bin", "controls.ini");
+            }
+        }
+
+        IniFile IniOf(Src s)
+        {
+            switch (s)
+            {
+                case Src.Options: return optionsIni;
+                case Src.Menu: return menuIni;
+                case Src.Controls: return controlsIni;
+                default: return settingsIni;
+            }
+        }
 
         void LoadAll()
         {
             optionsIni = IniFile.Load(OptionsPath);
             settingsIni = IniFile.Load(settingsPath);
+            menuIni = IniFile.Load(MenuPath);
+            controlsIni = IniFile.Load(ControlsPath);
             gameDirSaved = ReadGameDir();
             gameDirCurrent = gameDirSaved;
             if (items.Count == 0) CreateItems();
@@ -298,8 +401,7 @@ namespace LarpLauncher
             {
                 foreach (var it in items)
                 {
-                    var ini = it.File == Src.Options ? optionsIni : settingsIni;
-                    it.Saved = ini.Get(it.Spec.Key) ?? OptionDefault(it);
+                    it.Saved = IniOf(it.File).Get(it.Spec.Key) ?? OptionDefault(it);
                     it.Current = it.Saved;
                 }
             }
@@ -353,6 +455,7 @@ namespace LarpLauncher
                 "How bright menus and the HUD are with HDR on, in nits (80 to 500). Raise it in a bright room. No effect with HDR off.",
                 whites.ToArray());
             CreateKbmItems(optComments);
+            CreatePlayerItems();
 
             foreach (var spec in SpecParser.Parse(settingsIni))
             {
@@ -378,6 +481,37 @@ namespace LarpLauncher
             it.Current = it.Saved;
             items.Add(it);
             byKey["@" + key] = it;
+        }
+
+        /// The rows F10 keeps in its own files (menu_style.ini, controls.ini), from the options audit: what players asked
+        /// for most that had no row. "default" is the key left out, which is the game's own value.
+        void CreatePlayerItems()
+        {
+            AddFileOption(Src.Menu, "display_mode", "Window mode", "Windowed or borderless full screen. Alt+Enter in the game switches it too.", new[] { "default", "windowed", "borderless" });
+            AddFileOption(Src.Menu, "stretch", "Stretch to the window", "Fills a window that is not 16:9 instead of showing black bars.", new[] { "default", "1" });
+            AddFileOption(Src.Menu, "perf_overlay", "Performance panel at start", "The F9 panel shown from the start. F9 still shows and hides it in the game.", new[] { "default", "mini", "1" });
+            AddFileOption(Src.Menu, "card_budget", "Graphics card memory budget", "Caps the card memory the layer uses. Lower it when other programs (a stream, a browser) share the card.", new[] { "default", "4096", "6144", "8192", "10240", "12288" });
+            AddFileOption(Src.Menu, "controls", "Play with", "Auto uses keys and mouse until you touch a controller, and back.", new[] { "default", "mnk", "pad" });
+            AddFileOption(Src.Menu, "prompts", "Button prompts", "Which button pictures the game shows.", new[] { "default", "xbox", "playstation", "keys" });
+            AddFileOption(Src.Controls, "sensitivity", "Mouse sensitivity", "How fast the camera turns with the mouse. 1 is the game's own.", new[] { "default", "0.25", "0.5", "0.75", "1.25", "1.5", "2", "2.5", "3" });
+            AddFileOption(Src.Controls, "invert_y", "Invert mouse up and down", "Mouse forward looks down.", new[] { "default", "1" });
+            AddFileOption(Src.Controls, "wheel_invert", "Invert the scroll wheel", "Turns the wheel's direction round (weapon wheel, zoom).", new[] { "default", "1" });
+            AddFileOption(Src.Controls, "vibration_strength", "Vibration", "How strong the controller's motors are.", new[] { "default", "75", "50", "25", "0" });
+            AddFileOption(Src.Controls, "trigger_vibration_strength", "Trigger vibration", "How strong the Xbox controller's trigger motors are.", new[] { "default", "75", "50", "25", "0" });
+            AddFileOption(Src.Controls, "vehicle_auto_center", "Vehicle camera centres itself", "On, Auto (waits 1.5 s after you move the mouse) or Off.", new[] { "default", "auto", "0" });
+        }
+
+        void AddFileOption(Src src, string key, string label, string about, string[] values)
+        {
+            var spec = new Spec { Key = key, Section = src == Src.Menu ? "menu_style.ini" : "controls.ini", Label = label, About = about };
+            spec.Values.AddRange(values);
+            var it = new Item { File = src, Spec = spec };
+            string v = IniOf(src).Get(key);
+            // A value written by F10 or by hand that the list lacks is still shown and kept (the row says "not listed").
+            it.Saved = string.IsNullOrEmpty(v) ? "default" : v;
+            it.Current = it.Saved;
+            items.Add(it);
+            byKey[(src == Src.Menu ? "menu:" : "ctl:") + key] = it;
         }
 
         static void Backup(string path)
@@ -415,12 +549,25 @@ namespace LarpLauncher
                     foreach (var it in setDirty) ini.Set(it.Spec.Key, it.Current);
                     ini.Save();
                 }
+                int fileDirty = 0;
+                foreach (var src in new[] { Src.Menu, Src.Controls })
+                {
+                    var dirty = items.Where(i => i.File == src && i.Dirty).ToList();
+                    if (dirty.Count == 0) continue;
+                    string path = src == Src.Menu ? MenuPath : ControlsPath;
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    var ini = IniFile.Load(path);
+                    Backup(path);
+                    foreach (var it in dirty) { if (it.Current == "default") ini.Remove(it.Spec.Key); else ini.Set(it.Spec.Key, it.Current); }
+                    ini.Save();
+                    fileDirty += dirty.Count;
+                }
                 if (gameDirCurrent != gameDirSaved)
                 {
                     Backup(GameDirPath);
                     File.WriteAllText(GameDirPath, gameDirCurrent + "\r\n", new UTF8Encoding(true));
                 }
-                int n = optDirty.Count + setDirty.Count + (ownedDirty ? 1 : 0) + (gameDirCurrent != gameDirSaved ? 1 : 0);
+                int n = optDirty.Count + setDirty.Count + fileDirty + (ownedDirty ? 1 : 0) + (gameDirCurrent != gameDirSaved ? 1 : 0);
                 foreach (var it in items) it.Saved = it.Current;
                 ownedSaved = owned;
                 gameDirSaved = gameDirCurrent;
@@ -491,17 +638,23 @@ namespace LarpLauncher
 
         static Brush Brush(string key) { return (Brush)Application.Current.Resources[key]; }
         static Style StyleOf(string key) { return (Style)Application.Current.Resources[key]; }
+        // Theme.xaml's tokens by key: a type size or length, a corner radius, a font family, a motion time.
+        internal static double Fs(string key) { return (double)Application.Current.Resources[key]; }
+        internal static CornerRadius Rad(string key) { return (CornerRadius)Application.Current.Resources[key]; }
+        internal static FontFamily Family(string key) { return (FontFamily)Application.Current.Resources[key]; }
+        internal static Color Col(string key, byte alpha = 0xFF) { var c = (Color)Application.Current.Resources[key]; return Color.FromArgb(alpha, c.R, c.G, c.B); }
+        internal static TimeSpan Ms(string key) { return TimeSpan.FromMilliseconds((double)Application.Current.Resources[key]); }
 
         static TextBlock Glyph(string g, double size, Brush fg = null)
         {
-            var t = new TextBlock { Text = g, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = size, VerticalAlignment = VerticalAlignment.Center };
+            var t = new TextBlock { Text = g, FontFamily = Family("FontIcons"), FontSize = size, VerticalAlignment = VerticalAlignment.Center };
             if (fg != null) t.Foreground = fg;
             return t;
         }
 
-        static TextBlock Text(string s, double size = 13, Brush fg = null, FontWeight? weight = null)
+        static TextBlock Text(string s, double size = 0, Brush fg = null, FontWeight? weight = null)
         {
-            var t = new TextBlock { Text = s, FontSize = size, TextWrapping = TextWrapping.Wrap };
+            var t = new TextBlock { Text = s, FontSize = size > 0 ? size : Fs("TypeBody"), TextWrapping = TextWrapping.Wrap };
             if (fg != null) t.Foreground = fg;
             if (weight.HasValue) t.FontWeight = weight.Value;
             return t;
@@ -517,9 +670,9 @@ namespace LarpLauncher
         }
 
         Grid shellContent, header;
-        Border sideBorder, footerBorder, consoleSeg, navIndicator;
-        StackPanel navStack;
+        Border footerBorder, consoleSeg;
         Button sidePlay;
+        StackPanel heroBody;
         TextBlock sidePlayLabel;
         bool mica;
 
@@ -527,7 +680,7 @@ namespace LarpLauncher
         /// Home's hero (Home.cs).
         void BuildLaunchControls()
         {
-            consoleSeg = new Border { Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(3) };
+            consoleSeg = new Border { Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1), CornerRadius = Rad("RadiusControl"), Padding = new Thickness(3) };
             var segGrid = new UniformGrid { Columns = 2 };
             seriesX = new RadioButton { Content = "Series X", GroupName = "console", Style = StyleOf("Seg"), IsChecked = true, ToolTip = Tip("The game sees an Xbox Series X: its memory, its 3840×2160 output and budgets.") };
             seriesS = new RadioButton { Content = "Series S", GroupName = "console", Style = StyleOf("Seg"), ToolTip = Tip("The game sees an Xbox Series S: less memory and lower budgets. For a card with less memory.") };
@@ -537,7 +690,7 @@ namespace LarpLauncher
             consoleSeg.Child = segGrid;
             lockable.Add(consoleSeg);
 
-            introSwitch = new CheckBox { Style = StyleOf("Switch"), Margin = new Thickness(0, 0, 0, 0), Content = new TextBlock { Text = "Play the intro video", FontSize = 12.5 }, ToolTip = Tip("Keeps the game's intro video (-Intro). Off: the game skips to its title screen (-skipToIIS).") };
+            introSwitch = new CheckBox { Style = StyleOf("Switch"), Margin = new Thickness(0, 0, 0, 0), Content = new TextBlock { Text = "Play the intro video", FontSize = Fs("TypeCaption") }, ToolTip = Tip("Keeps the game's intro video (-Intro). Off: the game skips to its title screen (-skipToIIS).") };
             introSwitch.Checked += delegate { SavePrefs(); };
             introSwitch.Unchecked += delegate { SavePrefs(); };
             lockable.Add(introSwitch);
@@ -546,17 +699,18 @@ namespace LarpLauncher
             precompileButton = new Button { Padding = new Thickness(14, 10, 14, 10) };
             precompileButton.Content = PrecompileLabel();
             precompileButton.ToolTip = Tip("Compiles every pipeline the game created in earlier runs into the pipeline cache before you start (warm), so the game's menu passes them over instead of compiling them. Worth it after a new build; when nothing changed it only checks and is quick. The game also does this at its menu if you skip it.");
-            precompileButton.Click += delegate { TogglePrecompile(); };
+            // Stopping a pre-compile by its own button also drops a Play or benchmark waiting for it.
+            precompileButton.Click += delegate { if (warmProc != null) playAfterWarm = 0; TogglePrecompile(); };
             precompileBar = new ProgressBar { Margin = new Thickness(2, 10, 2, 0), Minimum = 0, Maximum = 1, Value = 0, Visibility = Visibility.Collapsed };
-            precompileText = new TextBlock { FontSize = 11.5, Foreground = Brush("Muted"), Margin = new Thickness(4, 7, 4, 0), TextWrapping = TextWrapping.Wrap, Text = "Reading the cache…" };
+            precompileText = new TextBlock { FontSize = Fs("TypeLabel"), Foreground = Brush("Muted"), Margin = new Thickness(4, 7, 4, 0), TextWrapping = TextWrapping.Wrap, Text = "Reading the cache…" };
 
             // The pre-Play checks: warnings only, never a block.
-            checksText = new TextBlock { FontSize = 11.5, Foreground = Brush("Warn"), Margin = new Thickness(4, 14, 4, 0), TextWrapping = TextWrapping.Wrap, LineHeight = 16, Visibility = Visibility.Collapsed };
+            checksText = new TextBlock { FontSize = Fs("TypeLabel"), Foreground = Brush("Warn"), Margin = new Thickness(4, 14, 4, 0), TextWrapping = TextWrapping.Wrap, LineHeight = 16, Visibility = Visibility.Collapsed };
 
             playButton = new Button { Style = StyleOf("Primary"), Width = 230, Padding = new Thickness(0) };
             var playContent = new StackPanel { Orientation = Orientation.Horizontal };
-            playContent.Children.Add(Glyph("", 16, Brushes.White));
-            playLabel = new TextBlock { Text = "PLAY", Margin = new Thickness(12, 0, 0, 1), VerticalAlignment = VerticalAlignment.Center, FontSize = 17, FontWeight = FontWeights.Bold };
+            playContent.Children.Add(Glyph("", Fs("IconBody"), Brush("OnAccent")));
+            playLabel = new TextBlock { Text = "PLAY", Margin = new Thickness(12, 0, 0, 1), VerticalAlignment = VerticalAlignment.Center, FontSize = Fs("TypeTitle"), FontWeight = FontWeights.Bold };
             playContent.Children.Add(playLabel);
             playButton.Content = playContent;
             playButton.Click += delegate { Play(false); };
@@ -565,145 +719,72 @@ namespace LarpLauncher
 
         UIElement BuildShell()
         {
+            PickLook();   // Looks.cs
             BuildLaunchControls();
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(282) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition());
-
-            // ---------- side bar ----------
-            sideBorder = new Border { Background = mica ? Brush("SideMica") : Brush("Side"), BorderBrush = Brush("Line"), BorderThickness = new Thickness(0, 0, 1, 0) };
-            var dock = new DockPanel { LastChildFill = true };
-            sideBorder.Child = dock;
-
-            // brand: the Off Record logo and name
-            var brand = new Grid { Margin = new Thickness(22, 22, 22, 16) };
-            brand.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            brand.ColumnDefinitions.Add(new ColumnDefinition());
-            var logo = new Image { Width = 44, Height = 44, Source = AppIcon(256) };
-            RenderOptions.SetBitmapScalingMode(logo, BitmapScalingMode.HighQuality);
-            brand.Children.Add(logo);
-            var names = new StackPanel { Margin = new Thickness(13, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-            names.Children.Add(new TextBlock { Text = "Off Record", FontSize = 22, FontWeight = FontWeights.Black, Margin = new Thickness(0, -3, 0, 0) });
-            names.Children.Add(new TextBlock { Text = "launcher", FontSize = 11.5, Foreground = Brush("Muted") });
-            Grid.SetColumn(names, 1);
-            brand.Children.Add(names);
-            DockPanel.SetDock(brand, Dock.Top);
-            dock.Children.Add(brand);
-
-            // bottom: a compact Play (the console is chosen on Home) and the three links
-            var launch = new StackPanel { Margin = new Thickness(18, 0, 18, 14) };
-            DockPanel.SetDock(launch, Dock.Bottom);
-            sidePlay = new Button { Style = StyleOf("Primary"), Height = 46, ToolTip = Tip("Saves, then starts the game with the console chosen on Home.") };
-            var spc = new StackPanel { Orientation = Orientation.Horizontal };
-            spc.Children.Add(Glyph("\uE768", 14, Brushes.White));
-            sidePlayLabel = new TextBlock { Text = "PLAY", Margin = new Thickness(10, 0, 0, 1), VerticalAlignment = VerticalAlignment.Center, FontSize = 15, FontWeight = FontWeights.Bold };
-            spc.Children.Add(sidePlayLabel);
-            sidePlay.Content = spc;
-            sidePlay.Click += delegate { Play(false); };
-            launch.Children.Add(sidePlay);
-            var links = new UniformGrid { Columns = 3, Margin = new Thickness(0, 12, 0, 0) };
-            var openLog = new Button { Style = StyleOf("Link"), Content = IconLabel("", "Log", 7), ToolTip = Tip("Opens logs\\play.log: written anew at each launch (the four runs before it are kept in logs\\runs\\). Hand it on with a problem.") };
-            openLog.Click += delegate { OpenPath(LogPath, true); };
-            var openFolder = new Button { Style = StyleOf("Link"), Content = IconLabel("", "Folder", 7), ToolTip = Tip("Opens the package's folder.") };
-            openFolder.Click += delegate { OpenPath(root, false); };
-            var zipLogs = new Button { Style = StyleOf("Link"), Content = IconLabel("", "Zip logs", 7), ToolTip = Tip("Packs the last run's log, the crash notes and your settings files into one zip on this PC, for a bug report. Nothing is sent anywhere.") };
-            zipLogs.Click += delegate { ZipLogs(null); };
-            links.Children.Add(openLog); links.Children.Add(zipLogs); links.Children.Add(openFolder);
-            launch.Children.Add(links);
-            dock.Children.Add(launch);
-
-            // navigation: Home, Mods, Settings and Controls with their pages under them, Help and logs;
-            // one indicator slides to the chosen page (MoveIndicator, Home.cs)
-            var navHost = new Grid { Margin = new Thickness(12, 0, 12, 6) };
-            navStack = new StackPanel();
-            string group = "";
-            foreach (var p in Pages)
-            {
-                string id = p[0];
-                if (p[4] != group)
-                {
-                    group = p[4];
-                    if (group.Length > 0)
-                    {
-                        var gh = IconLabel(GroupGlyph[group], group.ToUpperInvariant(), 12);
-                        gh.Margin = new Thickness(14, 12, 0, 5);
-                        foreach (TextBlock t in gh.Children) { t.Foreground = Brush("Dim"); t.FontSize = t == gh.Children[0] ? 12 : 10.5; t.FontWeight = FontWeights.SemiBold; }
-                        navStack.Children.Add(gh);
-                    }
-                }
-                bool sub = p[4].Length > 0;
-                var navContent = IconLabel(p[2], p[1], 12);
-                if (sub) { navContent.Margin = new Thickness(14, -2, 0, -2); ((TextBlock)navContent.Children[0]).FontSize = 12.5; ((TextBlock)navContent.Children[1]).FontSize = 13; }
-                if (id == "kbm" || id == "mods")
-                {
-                    // A dot after the name: a missing tool (kbm), a mod conflict (mods).
-                    var badge = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), Margin = new Thickness(9, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, Background = Brush("Warn") };
-                    navContent.Children.Add(badge);
-                    if (id == "kbm") kbmBadge = badge; else modsBadge = badge;
-                }
-                var rb = new RadioButton { Style = StyleOf("Nav"), GroupName = "nav", Content = navContent, Margin = new Thickness(0, 1, 0, 1) };
-                rb.Checked += delegate { SelectPage(id); };
-                navButtons[id] = rb;
-                navStack.Children.Add(rb);
-            }
-            navStack.SizeChanged += delegate { if (currentPage != null) MoveIndicator(currentPage); };
-            navHost.Children.Add(navStack);
-            navIndicator = new Border { Width = 3, Height = 18, CornerRadius = new CornerRadius(2), Background = Brush("AccentGrad"), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(2, 0, 0, 0), IsHitTestVisible = false, RenderTransform = new TranslateTransform(), Opacity = 0 };
-            navHost.Children.Add(navIndicator);
-            var navScroll = new ScrollViewer { Content = navHost, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-            dock.Children.Add(navScroll);
-            grid.Children.Add(sideBorder);
+            // ---------- the frame, the panel and the notches (TopNav.cs) ----------
+            var grid = new Grid { Background = Brush("Frame") };
+            grid.RowDefinitions.Add(new RowDefinition());
+            var panel = new Border { Background = Brush("Panel"), CornerRadius = Rad("RadiusFrame"), Margin = new Thickness(8) };
+            var panelGrid = new Grid();
+            panel.Child = panelGrid;
+            var notches = BuildNotches();   // first: the page strips below look up its section tabs
+            // Rounded like its Border, so the notches' corners show the frame through.
+            panelGrid.SizeChanged += delegate { double r = Rad("RadiusFrame").TopLeft; panelGrid.Clip = new RectangleGeometry(new Rect(panelGrid.RenderSize), r, r); FitNotches(panelGrid.ActualWidth); };
+            grid.Children.Add(panel);
 
             // ---------- content ----------
             var content = new Grid { Background = mica ? Brush("ContentMica") : Brushes.Transparent };
             shellContent = content;
-            Grid.SetColumn(content, 1);
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.Margin = new Thickness(0, NotchHeight, 0, 0);
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // a section's page tabs
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // the page's title
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // the game-running banner
             content.RowDefinitions.Add(new RowDefinition());
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // status, Revert, Save
 
-            var wash = new Border { Background = Brush("SunsetWash"), Height = 160, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false, Opacity = 0.55 };
-            Grid.SetRowSpan(wash, 3);
-            content.Children.Add(wash);
+            var wash = new Border { Background = Brush("BrandWash"), Height = 160 + NotchHeight, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false, Opacity = 0.55 };
+            // On the panel, under the notches: the wash runs up between them, with no seam where the content starts.
+            panelGrid.Children.Add(wash);
+            content.Children.Add(BuildSubStrips());
 
-            header = new Grid { Margin = new Thickness(40, 30, 40, 14) };
+            header = new Grid { Margin = new Thickness(40, 22, 40, 14) };
             header.ColumnDefinitions.Add(new ColumnDefinition());
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var titles = new StackPanel();
-            pageTitle = new TextBlock { FontSize = 26, FontWeight = FontWeights.SemiBold };
-            pageSub = new TextBlock { FontSize = 13, Foreground = Brush("Muted"), Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
+            pageTitle = new TextBlock { FontSize = Fs("TypeHeading"), FontWeight = FontWeights.SemiBold };
+            pageSub = new TextBlock { FontSize = Fs("TypeBody"), Foreground = Brush("Muted"), Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
             titles.Children.Add(pageTitle); titles.Children.Add(pageSub);
             header.Children.Add(titles);
-            var chip = new Border { Background = Brush("Card"), BorderBrush = Brush("Line"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 5, 12, 5), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(16, 4, 0, 0) };
-            buildText = new TextBlock { FontSize = 11.5, Foreground = Brush("Muted") };
+            var chip = new Border { Background = Brush("Card"), BorderBrush = Brush("Line"), BorderThickness = new Thickness(1), CornerRadius = Rad("RadiusCard"), Padding = new Thickness(12, 5, 12, 5), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(16, 4, 0, 0) };
+            buildText = new TextBlock { FontSize = Fs("TypeLabel"), Foreground = Brush("Muted") };
             chip.Child = buildText;
             Grid.SetColumn(chip, 1);
             header.Children.Add(chip);
+            Grid.SetRow(header, 1);
             content.Children.Add(header);
 
-            runningBanner = new Border { Margin = new Thickness(40, 0, 40, 12), Padding = new Thickness(14, 10, 14, 10), CornerRadius = new CornerRadius(9), Background = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xB5, 0x47)), BorderBrush = new SolidColorBrush(Color.FromArgb(0x55, 0xFF, 0xB5, 0x47)), BorderThickness = new Thickness(1), Visibility = Visibility.Collapsed };
+            runningBanner = new Border { Margin = new Thickness(40, 0, 40, 12), Padding = new Thickness(14, 10, 14, 10), CornerRadius = Rad("RadiusPill"), Background = Brush("WarnBg"), BorderBrush = Brush("WarnLine"), BorderThickness = new Thickness(1), Visibility = Visibility.Collapsed };
             var bannerRow = new StackPanel { Orientation = Orientation.Horizontal };
-            bannerRow.Children.Add(Glyph("", 14, Brush("Warn")));
-            runningText = new TextBlock { Margin = new Thickness(10, 0, 0, 0), Foreground = Brush("Warn"), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+            bannerRow.Children.Add(Glyph("", Fs("IconBody"), Brush("Warn")));
+            runningText = new TextBlock { Margin = new Thickness(10, 0, 0, 0), Foreground = Brush("Warn"), FontSize = Fs("TypeCaption"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
             bannerRow.Children.Add(runningText);
             runningBanner.Child = bannerRow;
-            Grid.SetRow(runningBanner, 1);
+            Grid.SetRow(runningBanner, 2);
             content.Children.Add(runningBanner);
 
             scroller.Padding = new Thickness(40, 2, 32, 24);
-            Grid.SetRow(scroller, 2);
+            Grid.SetRow(scroller, 3);
             content.Children.Add(scroller);
 
             // footer
             var footer = footerBorder = new Border { Background = mica ? Brush("SideMica") : Brush("Side"), BorderBrush = Brush("Line"), BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(40, 12, 32, 12) };
-            Grid.SetRow(footer, 3);
+            Grid.SetRow(footer, 4);
             var fg = new Grid();
             fg.ColumnDefinitions.Add(new ColumnDefinition());
             fg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var status = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             statusDot = new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, Fill = Brush("Good"), VerticalAlignment = VerticalAlignment.Center };
-            statusText = new TextBlock { Margin = new Thickness(10, 0, 0, 0), FontSize = 12.5, Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            statusText = new TextBlock { Margin = new Thickness(10, 0, 0, 0), FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
             status.Children.Add(statusDot); status.Children.Add(statusText);
             fg.Children.Add(status);
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
@@ -717,13 +798,14 @@ namespace LarpLauncher
             footer.Child = fg;
             content.Children.Add(footer);
 
-            grid.Children.Add(content);
+            panelGrid.Children.Add(content);
+            panelGrid.Children.Add(notches);
             return grid;
         }
 
         static TextBlock Caption(string s, Thickness m)
         {
-            return new TextBlock { Text = s, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = Brush("Dim"), Margin = m, Opacity = 1 };
+            return new TextBlock { Text = s, FontSize = Fs("TypeLabel"), FontWeight = FontWeights.SemiBold, Foreground = Brush("Dim"), Margin = m, Opacity = 1 };
         }
 
         static object Tip(string s)
@@ -746,10 +828,10 @@ namespace LarpLauncher
             gdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var gdLeft = new StackPanel();
             gdLeft.Children.Add(Text("Folder of the game", 13.5, null, FontWeights.SemiBold));
-            gdLeft.Children.Add(Text("Your game folder: the one that holds the game's MicrosoftGame.config and its exe (kept in game-dir.txt).", 12, Brush("Muted")));
+            gdLeft.Children.Add(Text("Your game folder: the one that holds the game's MicrosoftGame.config and its exe (kept in game-dir.txt).", Fs("TypeCaption"), Brush("Muted")));
             gameDirBox = new TextBox { IsReadOnly = true, Margin = new Thickness(0, 10, 0, 0) };
             gdLeft.Children.Add(gameDirBox);
-            gameDirState = new TextBlock { FontSize = 12, Margin = new Thickness(2, 7, 0, 0) };
+            gameDirState = new TextBlock { FontSize = Fs("TypeCaption"), Margin = new Thickness(2, 7, 0, 0) };
             gdLeft.Children.Add(gameDirState);
             gdRow.Children.Add(gdLeft);
             var browse = new Button { Content = IconLabel("", "Browse…", 7), VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(14, 50, 0, 0) };
@@ -789,14 +871,15 @@ namespace LarpLauncher
             pageViews["game"] = game;
 
             // Display, Upscaling, Performance
-            var display = KeysPage(new[] { "Output", "Picture" }, new[] { new[] { "@resolution", "@frame_rate", "sync_interval" }, new[] { "scaling_mode", "taa", "gamma", "@hdr", "@hdr_paper_white", "motion_blur", "motion_blur_limit", "motion_blur_scale" } });
+            var display = KeysPage(new[] { "Output", "Window", "Picture" }, new[] { new[] { "@resolution", "@frame_rate", "sync_interval" }, new[] { "menu:display_mode", "menu:stretch", "menu:perf_overlay" }, new[] { "scaling_mode", "taa", "gamma", "@hdr", "@hdr_paper_white", "motion_blur", "motion_blur_limit", "motion_blur_scale" } });
             AddPictureSwitchCards(display);   // Switches.cs: screen effects, supersampling, the F9 panel's GPU temperature
             pageViews["display"] = display;
             var upscale = KeysPage(new[] { "Upscaler", "Frame generation" }, new[] { new[] { "upscaler", "upscaler_mode", "upscaler_sharpening" }, new[] { "frame_generation", "frame_generator", "reflex" } });
             AddRrCard(upscale);   // Switches.cs: DLSS Ray Reconstruction
             AddPresetsCard(upscale);
             pageViews["upscale"] = upscale;
-            var perf = KeysPage(new[] { "Memory" }, new[] { PerfKeys });
+            var perf = KeysPage(new[] { "Memory" }, new[] { PerfKeys.Concat(new[] { "menu:card_budget" }).ToArray() });
+            AddCompileSpeedCard(perf);   // Switches.cs: the layer's shader compile speed
             perf.Children.Add(GroupTitle("Shader and pipeline cache"));
             var cacheCard = Card();
             var cc = new Grid { Margin = new Thickness(20, 16, 20, 16) };
@@ -804,10 +887,10 @@ namespace LarpLauncher
             cc.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var ccLeft = new StackPanel();
             cacheLine = Text("Reading the cache…", 13.5, null, FontWeights.SemiBold);
-            cacheDetail = Text("", 12, Brush("Muted"));
+            cacheDetail = Text("", Fs("TypeCaption"), Brush("Muted"));
             cacheDetail.Margin = new Thickness(0, 3, 0, 0);
             ccLeft.Children.Add(cacheLine); ccLeft.Children.Add(cacheDetail);
-            ccLeft.Children.Add(Text("cache\\ holds the translated shaders and the compiled pipelines the game made; the first runs fill it and are slow to load. It is kept between packages: never delete it by hand. The clean-up below removes only compiled pipelines no recent run used.", 12, Brush("Dim")));
+            ccLeft.Children.Add(Text("cache\\ holds the translated shaders and the compiled pipelines the game made; the first runs fill it and are slow to load. It is kept between packages: never delete it by hand. The clean-up below removes only compiled pipelines no recent run used.", Fs("TypeCaption"), Brush("Dim")));
             ((TextBlock)ccLeft.Children[2]).Margin = new Thickness(0, 8, 0, 0);
             // Builds.cs: old compiled pipelines from earlier larp builds, freed after a confirm.
             var cleanRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
@@ -815,7 +898,7 @@ namespace LarpLauncher
             cleanButton.Click += delegate { CleanCache(); };
             lockable.Add(cleanButton);
             cleanRow.Children.Add(cleanButton);
-            cleanText = Text("Looking for old pipelines…", 12, Brush("Muted"));
+            cleanText = Text("Looking for old pipelines…", Fs("TypeCaption"), Brush("Muted"));
             cleanText.MaxWidth = 620;
             cleanText.VerticalAlignment = VerticalAlignment.Center;
             cleanRow.Children.Add(cleanText);
@@ -837,10 +920,10 @@ namespace LarpLauncher
             var fb = new Grid();
             filterBox = new TextBox { Padding = new Thickness(32, 0, 9, 0) };
             fb.Children.Add(filterBox);
-            var mag = Glyph("", 12, Brush("Dim"));
+            var mag = Glyph("", Fs("IconSmall"), Brush("Dim"));
             mag.Margin = new Thickness(12, 0, 0, 0); mag.IsHitTestVisible = false;
             fb.Children.Add(mag);
-            var hint = new TextBlock { Text = "Filter settings", Foreground = Brush("Dim"), FontSize = 12.5, Margin = new Thickness(35, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+            var hint = new TextBlock { Text = "Filter settings", Foreground = Brush("Dim"), FontSize = Fs("TypeCaption"), Margin = new Thickness(35, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
             fb.Children.Add(hint);
             filterBox.TextChanged += delegate { hint.Visibility = filterBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; ApplyFilter(); };
             filterRow.Children.Add(fb);
@@ -873,6 +956,7 @@ namespace LarpLauncher
             pageViews["kbm"] = BuildKbmPage();
             pageViews["keys"] = BuildKeysPage();
             pageViews["mods"] = BuildModsPage();
+            pageViews["bench"] = BuildBenchPage();   // Bench.cs
             pageViews["help"] = BuildHelpPage();
             pageViews["home"] = BuildHomePage();
         }
@@ -900,12 +984,12 @@ namespace LarpLauncher
 
         static TextBlock GroupTitle(string s)
         {
-            return new TextBlock { Text = s.ToUpperInvariant(), FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Brush("Dim"), Margin = new Thickness(4, 18, 0, 9) };
+            return new TextBlock { Text = s.ToUpperInvariant(), FontSize = Fs("TypeLabel"), FontWeight = FontWeights.SemiBold, Foreground = Brush("Dim"), Margin = new Thickness(4, 18, 0, 9) };
         }
 
         static Border Card()
         {
-            return new Border { Background = Brush("Card"), BorderBrush = Brush("CardLine"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Child = new StackPanel() };
+            return new Border { Background = Brush("Card"), BorderBrush = Brush("CardLine"), BorderThickness = new Thickness(1), CornerRadius = Rad("RadiusCard"), Child = new StackPanel() };
         }
 
         void AddItemRow(Border card, Item it)
@@ -923,7 +1007,7 @@ namespace LarpLauncher
             };
             it.Combo = combo;
             lockable.Add(combo);
-            string file = it.File == Src.Options ? "options.ini" : "the layer's settings.ini";
+            string file = it.File == Src.Options ? "options.ini" : it.File == Src.Menu ? "menu_style.ini (the file F10 writes)" : it.File == Src.Controls ? "controls.ini" : "the layer's settings.ini";
             var tip = new StringBuilder();
             if (it.Spec.Comment.Count > 0) tip.Append(string.Join("\n", it.Spec.Comment));
             if (it.File == Src.Options && Shadowed.Contains(it.Spec.Key))
@@ -948,12 +1032,12 @@ namespace LarpLauncher
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var left = new StackPanel { Margin = new Thickness(0, 0, 24, 0), VerticalAlignment = VerticalAlignment.Center };
             var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new TextBlock { Text = label, FontSize = 13.5, FontWeight = FontWeights.SemiBold });
-            var dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), Background = Brush("AccentGrad"), Margin = new Thickness(8, 2, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, ToolTip = "Changed, not saved yet" };
+            head.Children.Add(new TextBlock { Text = label, FontSize = Fs("TypeBody"), FontWeight = FontWeights.SemiBold });
+            var dot = new Border { Width = 7, Height = 7, CornerRadius = Rad("RadiusSmall"), Background = Brush("AccentGrad"), Margin = new Thickness(8, 2, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, ToolTip = "Changed, not saved yet" };
             head.Children.Add(dot);
             left.Children.Add(head);
             if (!string.IsNullOrEmpty(about))
-                left.Children.Add(new TextBlock { Text = about, FontSize = 12, Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), LineHeight = 17 });
+                left.Children.Add(new TextBlock { Text = about, FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), LineHeight = 17 });
             row.Children.Add(left);
             control.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(control, 1);
@@ -971,6 +1055,36 @@ namespace LarpLauncher
         static string Pretty(Item it, string v)
         {
             string key = it.Spec.Key;
+            if (it.File == Src.Menu || it.File == Src.Controls)
+            {
+                switch (key + "=" + v)
+                {
+                    case "display_mode=default": return "Game's own (windowed)";
+                    case "display_mode=borderless": return "Borderless full screen";
+                    case "stretch=default": case "invert_y=default": case "wheel_invert=default": return "Off";
+                    case "stretch=1": case "invert_y=1": case "wheel_invert=1": return "On";
+                    case "perf_overlay=default": return "Off";
+                    case "perf_overlay=mini": return "Small";
+                    case "perf_overlay=1": return "Full";
+                    case "controls=default": return "Auto";
+                    case "controls=mnk": return "Keyboard and mouse";
+                    case "controls=pad": return "Controller";
+                    case "prompts=default": return "Auto";
+                    case "prompts=xbox": return "Xbox";
+                    case "prompts=playstation": return "PlayStation";
+                    case "prompts=keys": return "Keyboard keys";
+                    case "sensitivity=default": return "1 (the game's own)";
+                    case "vibration_strength=default": case "trigger_vibration_strength=default": return "100%";
+                    case "vehicle_auto_center=default": return "On";
+                    case "vehicle_auto_center=auto": return "Auto";
+                    case "vehicle_auto_center=0": return "Off";
+                    case "card_budget=default": return "Game's own";
+                }
+                if (key == "card_budget") return v + " MB";
+                if (key.EndsWith("vibration_strength")) return v + "%";
+                if (v == "default") return "Default";
+                return char.ToUpperInvariant(v[0]) + v.Substring(1);
+            }
             if (it.File == Src.Options)
             {
                 if (key == "frame_rate") return v + " fps";
@@ -1080,6 +1194,14 @@ namespace LarpLauncher
 
         string currentPage;
 
+        /// The self-test (Program.SelfTest): every page opened and laid out, then Home again.
+        internal void SelfTestPages()
+        {
+            foreach (var p in Pages) { SelectPage(p[0]); UpdateLayout(); }
+            SelectPage("home");
+            UpdateLayout();
+        }
+
         void SelectPage(string id)
         {
             var p = Pages.First(x => x[0] == id);
@@ -1095,7 +1217,9 @@ namespace LarpLauncher
             if (id == "kbm") { FillKeys(); UpdateKbmRows(); }
             if (id == "mods") FillMods();
             if (id == "help") FillRuns();
+            if (id == "bench") FillBench();
             if (id == "home") FillHome();
+            SyncNav(id);   // TopNav.cs
             MoveIndicator(id);
             FadeIn(pageViews[id] as Panel);
         }
@@ -1184,6 +1308,7 @@ namespace LarpLauncher
             if (playNoMods != null) playNoMods.IsEnabled = !busy;
             if (cleanButton != null) cleanButton.IsEnabled = !busy && !warming;
             if (opts.DirectPlay && gameRunning) HideSplash();
+            if (gameRunning) HideLaunchSequence();
             precompileButton.IsEnabled = !busy;
             if (busy && checksText != null) checksText.Visibility = Visibility.Collapsed;
             if (was && !gameRunning && !launching)
@@ -1207,11 +1332,26 @@ namespace LarpLauncher
             if (launching || IsGameRunning()) return;
             if (warmProc != null)
             {
-                // Play is open during a pre-compile: it stops it, then starts the game once larp warm has ended.
+                // One click: Play during a pre-compile waits for it and then starts the game by itself. A second
+                // Play (or Play during the benchmark's pre-compile) stops the pre-compile and starts at once.
+                if (playAfterWarm == 0 && benchRun == null)
+                {
+                    playAfterWarm = noMods ? 2 : 1;
+                    SetStatus("Pre-compiling first: the game starts by itself when it is done. Press Play again to start now.", "info");
+                    return;
+                }
                 playAfterWarm = noMods ? 2 : 1;
                 TogglePrecompile();
                 SetStatus("Stopping the pre-compile to start the game…", "info");
                 return;
+            }
+            if (benchRun == null && AutoWarmDue() != null && !warmUnsupported && GameFolderOk(gameDirCurrent))
+            {
+                // A new build not pre-compiled yet: the pre-compile, then the game, from this one press.
+                playAfterWarm = noMods ? 2 : 1;
+                TogglePrecompile();
+                if (warmProc != null) { SetStatus("First the shaders for this build (a few minutes, once); the game starts by itself after. Press Play again to start now.", "info"); return; }
+                playAfterWarm = 0;
             }
             if (!GameFolderOk(gameDirCurrent))
             {
@@ -1235,6 +1375,7 @@ namespace LarpLauncher
             lock (launchOutput) launchOutput.Add("launcher: " + AppName + " " + AppVersion + "; " + modsNote);
             ChecksAtPlay();
             launching = true;
+            if (look == "cinema" && benchRun == null) ShowLaunchSequence(LaunchSteps, 3);   // Looks.cs
             StartRunWatch();
             FillSaveBackups();
             SetStatus("Starting the game as an Xbox Series " + (s ? "S" : "X") + "…", "info");
@@ -1262,6 +1403,8 @@ namespace LarpLauncher
             string upscaler = byKey.TryGetValue("upscaler", out upscalerItem) ? upscalerItem.Current : null;
             Item resolutionItem;
             string resolution = byKey.TryGetValue("@resolution", out resolutionItem) ? resolutionItem.Current : null;
+            var bench = benchRun;   // Bench.cs: a benchmark run
+            bool mayAsk = opts.BenchResult == null && !opts.PlayAndExit;   // unattended runs: no administrator prompt
             System.Threading.Tasks.Task.Run(() =>
             {
                 int code = 1;
@@ -1273,9 +1416,10 @@ namespace LarpLauncher
                     else
                     {
                         LarpStart.KeepRuns(plan);
-                        LarpStart.NvShaderHeap(plan, prefsPath, owner);
+                        LarpStart.NvShaderHeap(plan, prefsPath, owner, mayAsk);
                         string switchWarn = LarpSwitches.Apply(plan, switches, false, gpus, upscaler, resolution);
                         if (switchWarn != null) Dispatcher.BeginInvoke(new Action(() => SetStatus(switchWarn, "warn")));
+                        if (bench != null) BenchEnv(bench, plan);
                         if (crashData)
                         {
                             plan.Env["LARP_D3D12_DRED"] = "1";
@@ -1336,6 +1480,7 @@ namespace LarpLauncher
         {
             int code = opts.FakeExit != int.MinValue ? opts.FakeExit : realCode;
             launching = false;
+            HideLaunchSequence();
             StopRunWatch();
             bool hung = hangNoticed;
             string crash = CrashNote(code);
@@ -1349,6 +1494,7 @@ namespace LarpLauncher
                 try { Directory.CreateDirectory(Path.Combine(root, "logs")); File.WriteAllLines(Path.Combine(root, "logs", "launcher.log"), launchOutput); } catch { }
             }
             RefreshRunning();
+            if (benchRun != null) { var b = benchRun; benchRun = null; FinishBench(b, code); FillSaveBackups(); return; }
             if (opts.DirectPlay) { FinishDirectPlay(code, crash); return; }
             if (opts.PlayAndExit)
             {
@@ -1540,9 +1686,20 @@ namespace LarpLauncher
             else if (opts.AutoWarmResult != null) Close();
             else if (playAfterWarm != 0)
             {
-                bool nm = playAfterWarm == 2;
+                int then = playAfterWarm;
                 playAfterWarm = 0;
-                Play(nm);
+                if (then != 3) Play(then == 2);
+                // The benchmark follows a finished pre-compile only: another start would pre-compile again, forever.
+                else if (!warmCancelled && code == 0 && doneLine != null) StartBench(true);
+                else
+                {
+                    SetStatus("The benchmark did not start: the pre-compile before it " + (warmCancelled ? "was cancelled." : "did not finish (logs\\warm.log)."), "warn");
+                    if (opts.BenchResult != null)
+                    {
+                        try { File.WriteAllText(opts.BenchResult, "status = refused\r\nwhy = " + statusText.Text + "\r\n"); } catch { }
+                        Close();
+                    }
+                }
             }
         }
 
@@ -1589,7 +1746,7 @@ namespace LarpLauncher
                     {
                         cacheLine.Text = "The cache is empty";
                         cacheDetail.Text = "The first start translates the shaders and compiles the pipelines: its loading takes minutes.";
-                        precompileText.Text = "First start: building shaders for your PC. This takes several minutes, once.";
+                        precompileText.Text = "First start: building shaders for your PC. This can take 15-30 minutes, once.";
                         precompileButton.Content = PrecompileLabel();
                         return;
                     }
@@ -1668,7 +1825,9 @@ namespace LarpLauncher
 
         void OnClosing(object sender, CancelEventArgs e)
         {
-            if (opts.SaveAndExit || opts.PlayAndExit || opts.Screenshot != null || opts.PrecompileResult != null || opts.AutoWarmResult != null) return;
+            if (opts.SelfTest != null) return;
+            if (closingForUpdate || opts.ExitAfterCheckIn) return;   // Updates.cs: saved already, or a test
+            if (opts.SaveAndExit || opts.PlayAndExit || opts.Screenshot != null || opts.PrecompileResult != null || opts.AutoWarmResult != null || opts.BenchResult != null) return;
             if (opts.PresetResult != null || opts.RestoreResult != null || opts.ChecksResult != null || opts.SummaryResult != null || opts.ZipLogsResult != null) return;
             if (opts.ModsResult != null || opts.SteamResult != null || opts.ScreenShot != null || opts.DirectPlay) return;
             if (opts.CleanResult != null || opts.BuildFactsResult != null || opts.SwitchResult != null) return;
@@ -1685,6 +1844,8 @@ namespace LarpLauncher
         void OnFirstRender(object sender, EventArgs e)
         {
             ContentRendered -= OnFirstRender;
+            if (opts.SelfTest != null) return;   // the self-test builds the pages only
+            StartUpdates();   // Updates.cs
             string exe = LarpExePath;
             buildText.Text = File.Exists(exe) ? ExeName + "  ·  built " + File.GetLastWriteTime(exe).ToString("d MMM yyyy, HH:mm", CultureInfo.InvariantCulture) : ExeName + " missing";
             if (!File.Exists(OptionsPath)) SetStatus("First run: pick your settings and press Save or Play.", "info");
@@ -1707,6 +1868,9 @@ namespace LarpLauncher
             }
             // Builds.cs: the exe this launcher meets (larp_seen).
             SeedBuildState();
+            StartPad();   // Pad.cs: a controller drives the window
+            SizeChanged += delegate { Compact(ActualHeight < 640); };   // Home.cs
+            Compact(Height < 640);
             if (opts.SaveAndExit) { Save(); Close(); return; }
             if (opts.BuildFactsResult != null) { WriteBuildFacts(opts.BuildFactsResult); Close(); return; }
             if (opts.CleanResult != null) { CacheCleanAndExit(); return; }
@@ -1772,6 +1936,18 @@ namespace LarpLauncher
                     var st = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
                     st.Tick += delegate { st.Stop(); Snap(this, opts.Screenshot); };
                     st.Start();
+                }
+                return;
+            }
+            if (opts.Screenshot == null) RecoverBench();   // Bench.cs
+            if (opts.DemoLaunch) ShowLaunchSequence(LaunchSteps, 2);   // Looks.cs, tests
+            if (opts.BenchResult != null)
+            {
+                StartBench(true);
+                if (benchRun == null && playAfterWarm != 3)
+                {
+                    try { File.WriteAllText(opts.BenchResult, "status = refused\r\nwhy = " + statusText.Text + "\r\n"); } catch { }
+                    Close();
                 }
                 return;
             }

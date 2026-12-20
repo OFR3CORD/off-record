@@ -194,7 +194,7 @@ namespace LarpLauncher
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var left = new StackPanel();
             left.Children.Add(Text("Copies of your saves", 13.5, null, FontWeights.SemiBold));
-            saveNote = Text("The layer keeps only the newest save, so the launcher copies the saves folder before each Play, and keeps the last " + SaveBackupsKept + " (backups\\saves\\). Restore puts one back while the game is closed.", 12, Brush("Muted"));
+            saveNote = Text("The layer keeps only the newest save, so the launcher copies the saves folder before each Play, and keeps the last " + SaveBackupsKept + " (backups\\saves\\). Restore puts one back while the game is closed.", Fs("TypeCaption"), Brush("Muted"));
             saveNote.Margin = new Thickness(0, 3, 0, 0);
             saveNote.LineHeight = 17;
             left.Children.Add(saveNote);
@@ -231,7 +231,7 @@ namespace LarpLauncher
             var all = SaveBackups();
             if (all.Count == 0)
             {
-                saveList.Children.Add(Text(Directory.Exists(SavesDir) ? "No backups yet: the first is made at the next Play." : "No saves yet: the game makes them as you play.", 12, Brush("Dim")));
+                saveList.Children.Add(Text(Directory.Exists(SavesDir) ? "No backups yet: the first is made at the next Play." : "No saves yet: the game makes them as you play.", Fs("TypeCaption"), Brush("Dim")));
                 return;
             }
             var ci = CultureInfo.InvariantCulture;
@@ -240,7 +240,7 @@ namespace LarpLauncher
                 var row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
                 row.ColumnDefinitions.Add(new ColumnDefinition());
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.Children.Add(new TextBlock { Text = b.When.ToString("d MMM yyyy, HH:mm", ci) + "   " + WhyText(b.Why) + "  ·  " + b.Files + " files, " + Size(b.Size), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(new TextBlock { Text = b.When.ToString("d MMM yyyy, HH:mm", ci) + "   " + WhyText(b.Why) + "  ·  " + b.Files + " files, " + Size(b.Size), FontSize = Fs("TypeCaption"), VerticalAlignment = VerticalAlignment.Center });
                 var restore = new Button { Content = IconLabel("", "Restore", 6), Padding = new Thickness(10, 4, 10, 4) };
                 var bb = b;
                 restore.Click += delegate { RestoreSaves(bb); };

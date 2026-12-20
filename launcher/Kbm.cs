@@ -80,8 +80,16 @@ namespace LarpLauncher
         StackPanel BuildKbmPage()
         {
             var page = new StackPanel();
-            kbmModNote = new TextBlock { FontSize = 12.5, Foreground = Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 4), Visibility = Visibility.Collapsed };
+            kbmModNote = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 4), Visibility = Visibility.Collapsed };
             page.Children.Add(kbmModNote);
+            // For everyone, add-on or not: F10's own input settings (menu_style.ini, controls.ini).
+            foreach (var g in new[] { new[] { "Input", "menu:controls", "menu:prompts" }, new[] { "Mouse", "ctl:sensitivity", "ctl:invert_y", "ctl:wheel_invert" }, new[] { "Controller", "ctl:vibration_strength", "ctl:trigger_vibration_strength", "ctl:vehicle_auto_center" } })
+            {
+                var card = Card();
+                for (int i = 1; i < g.Length; i++) { Item it; if (byKey.TryGetValue(g[i], out it)) AddItemRow(card, it); }
+                page.Children.Add(GroupTitle(g[0]));
+                page.Children.Add(card);
+            }
             if (!HasKbm)
             {
                 var none = Card();
@@ -117,7 +125,7 @@ namespace LarpLauncher
 
         static TextBlock StateText()
         {
-            return new TextBlock { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = Brush("Muted"), Text = "Checking…", TextAlignment = TextAlignment.Right, MaxWidth = 260, TextWrapping = TextWrapping.Wrap };
+            return new TextBlock { FontSize = Fs("TypeCaption"), VerticalAlignment = VerticalAlignment.Center, Foreground = Brush("Muted"), Text = "Checking…", TextAlignment = TextAlignment.Right, MaxWidth = 260, TextWrapping = TextWrapping.Wrap };
         }
 
         Button InstallButton(string what, RoutedEventHandler click)
@@ -325,7 +333,7 @@ namespace LarpLauncher
             var head = new Grid { Margin = new Thickness(20, 14, 20, 4) };
             head.ColumnDefinitions.Add(new ColumnDefinition());
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            keyNotes = new TextBlock { FontSize = 12, Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+            keyNotes = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
             head.Children.Add(keyNotes);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal };
             var edit = new Button { Content = IconLabel("", "Edit bindings", 7), ToolTip = Tip("Opens bindings.ini. Save it while the game is closed; the keys are read at each start.") };
@@ -413,11 +421,11 @@ namespace LarpLauncher
                 if (keys.Count == 0 && !strength) continue;
                 var row = new DockPanel { Margin = new Thickness(0, 4, 18, 4), Background = Brushes.Transparent };
                 if (strength) row.ToolTip = Tip(StrengthTip + "\n\nbindings.ini · " + a[1]);
-                var label = new TextBlock { Text = a[0], Width = 160, FontSize = 12.5, Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center };
+                var label = new TextBlock { Text = a[0], Width = 160, FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center };
                 row.Children.Add(label);
                 var caps = new WrapPanel();
                 foreach (string k in keys) caps.Children.Add(KeyCap(k));
-                if (keys.Count == 0) caps.Children.Add(new TextBlock { Text = "Unbound", FontSize = 12, Foreground = Brush("Dim"), VerticalAlignment = VerticalAlignment.Center });
+                if (keys.Count == 0) caps.Children.Add(new TextBlock { Text = "Unbound", FontSize = Fs("TypeCaption"), Foreground = Brush("Dim"), VerticalAlignment = VerticalAlignment.Center });
                 row.Children.Add(caps);
                 if (n / 2 >= grid.RowDefinitions.Count) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 Grid.SetRow(row, n / 2);
@@ -448,23 +456,23 @@ namespace LarpLauncher
         {
             return new Border
             {
-                Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1, 1, 1, 2), CornerRadius = new CornerRadius(5),
+                Background = Brush("Field"), BorderBrush = Brush("FieldLine"), BorderThickness = new Thickness(1, 1, 1, 2), CornerRadius = Rad("RadiusSmall"),
                 Padding = new Thickness(7, 1, 7, 2), Margin = new Thickness(0, 1, 5, 1),
-                Child = new TextBlock { Text = k, FontSize = 11.5, FontWeight = FontWeights.SemiBold },
+                Child = new TextBlock { Text = k, FontSize = Fs("TypeLabel"), FontWeight = FontWeights.SemiBold },
             };
         }
 
         static FrameworkElement KeyLine(string label, string[] parts)
         {
             var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
-            row.Children.Add(new TextBlock { Text = label, Width = 160, FontSize = 12.5, Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(new TextBlock { Text = label, Width = 160, FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center });
             var caps = new WrapPanel();
             foreach (string p in parts)
             {
                 int sp = p.IndexOf(' ');
                 var sp2 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 12, 0) };
                 sp2.Children.Add(KeyCap(p.Substring(0, sp)));
-                sp2.Children.Add(new TextBlock { Text = p.Substring(sp + 1), FontSize = 12, Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center });
+                sp2.Children.Add(new TextBlock { Text = p.Substring(sp + 1), FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), VerticalAlignment = VerticalAlignment.Center });
                 caps.Children.Add(sp2);
             }
             row.Children.Add(caps);

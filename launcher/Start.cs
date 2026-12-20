@@ -169,7 +169,8 @@ namespace LarpLauncher
             p.Log = Path.Combine(p.Here, "logs", "play.log");
             if (warm) { p.Arguments = "warm"; return p; }
             var a = new List<string> { "run", "\"" + p.Title + "\"", "--execute" };
-            if (seriesS) { a.Add("--console"); a.Add("series-s"); }
+            // Always said, so a console chosen in F10 never overrides the launcher's choice.
+            a.Add("--console"); a.Add(seriesS ? "series-s" : "series-x");
             if (opt["stream_budget"] != "default") { a.Add("--stream-budget"); a.Add(opt["stream_budget"]); }
             a.Add("--");
             if (!intro) a.Add("-skipToIIS");
@@ -275,7 +276,7 @@ namespace LarpLauncher
         /// again (launcher.ini nv_shader_heap = declined; = ask asks again, = off never checks). Every outcome is one
         /// "NVIDIA shader heap:" line in the start's output (launcher.log). owner: the launcher's window, so the prompt
         /// comes up in front of it rather than as a taskbar button.
-        public static void NvShaderHeap(StartPlan p, string prefsPath, IntPtr owner)
+        public static void NvShaderHeap(StartPlan p, string prefsPath, IntPtr owner, bool mayAsk)
         {
             string mode = "";
             try { mode = (IniFile.Load(prefsPath).Get("nv_shader_heap") ?? "").Trim().ToLowerInvariant(); } catch { }
@@ -285,6 +286,9 @@ namespace LarpLauncher
             if (heap == 0) { p.Said.Add("NVIDIA shader heap: not checked (" + why + ")"); return; }
             if (heap >= 1024) { p.Said.Add("NVIDIA shader heap: " + heap + " MiB, nothing to change"); return; }
             if (mode == "declined") { p.Said.Add("NVIDIA shader heap: the driver's 512 MiB (setting it was declined; nv_shader_heap = ask in launcher.ini asks again)"); return; }
+            // The administrator prompt waits for an answer however long it takes (Process.Start does not return
+            // until then), so a run with nobody at the PC (the benchmark's unattended mode) never asks.
+            if (!mayAsk) { p.Said.Add("NVIDIA shader heap: the driver's 512 MiB (not asked: an unattended run never asks for administrator permission)"); return; }
             p.Said.Add("NVIDIA shader heap: the driver's 512 MiB; asking Windows for administrator permission to set 2048 MiB");
             try
             {
@@ -314,7 +318,7 @@ namespace LarpLauncher
 
         /// nv-profile's answer for the layer's exe: the heap in MiB, 512 when it is the driver's default, 0 when it gave
         /// no answer (no NVIDIA driver, or the exe failed: why says which, from its own output).
-        static int NvHeapMb(StartPlan p, out string why)
+        internal static int NvHeapMb(StartPlan p, out string why)
         {
             why = "";
             try

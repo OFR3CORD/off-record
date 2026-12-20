@@ -130,6 +130,7 @@ namespace LarpLauncher
             if (opts.PresetResult != null || opts.RestoreResult != null || opts.ChecksResult != null || opts.SummaryResult != null) return;
             if (opts.Screenshot != null && opts.AutoWarmResult == null) return;
             if (opts.DirectPlay || opts.CleanResult != null || opts.BuildFactsResult != null) return;
+            if (opts.BenchResult != null || benchRun != null) return;   // the benchmark runs its own pre-compile (Bench.cs)
             // Builds.cs: an exe not pre-compiled yet (auto_precompile, on unless 0).
             string v = AutoWarmDue();
             if (v == null || !File.Exists(LarpExePath)) return;

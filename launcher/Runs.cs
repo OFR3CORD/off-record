@@ -482,7 +482,7 @@ namespace LarpLauncher
             top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             sessionTitle = Text("Reading the last log…", 13.5, null, FontWeights.SemiBold);
             top.Children.Add(sessionTitle);
-            sessionEnding = new TextBlock { FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            sessionEnding = new TextBlock { FontSize = Fs("TypeCaption"), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(sessionEnding, 1);
             top.Children.Add(sessionEnding);
             body.Children.Add(top);
@@ -490,7 +490,7 @@ namespace LarpLauncher
             body.Children.Add(sessionStats);
             sessionHints = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
             body.Children.Add(sessionHints);
-            sessionFrom = Text("", 11.5, Brush("Dim"));
+            sessionFrom = Text("", Fs("TypeLabel"), Brush("Dim"));
             sessionFrom.Margin = new Thickness(0, 10, 0, 0);
             body.Children.Add(sessionFrom);
             ((StackPanel)sessionCard.Child).Children.Add(body);
@@ -502,8 +502,8 @@ namespace LarpLauncher
         static FrameworkElement Stat(string value, string label)
         {
             var sp = new StackPanel { Margin = new Thickness(0, 0, 30, 8), MinWidth = 96 };
-            sp.Children.Add(new TextBlock { Text = value, FontSize = 18, FontWeight = FontWeights.SemiBold });
-            sp.Children.Add(new TextBlock { Text = label, FontSize = 11.5, Foreground = Brush("Muted") });
+            sp.Children.Add(new TextBlock { Text = value, FontSize = Fs("TypeTitle"), FontWeight = FontWeights.SemiBold });
+            sp.Children.Add(new TextBlock { Text = label, FontSize = Fs("TypeLabel"), Foreground = Brush("Muted") });
             return sp;
         }
 
@@ -567,11 +567,11 @@ namespace LarpLauncher
             foreach (string h in s.Hints)
             {
                 var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-                var g = Glyph("\uE82F", 13, Brush("Warn"));
+                var g = Glyph("\uE82F", Fs("IconSmall"), Brush("Warn"));
                 g.VerticalAlignment = VerticalAlignment.Top;
                 g.Margin = new Thickness(0, 2, 9, 0);
                 row.Children.Add(g);
-                row.Children.Add(new TextBlock { Text = h, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, MaxWidth = 700, LineHeight = 18 });
+                row.Children.Add(new TextBlock { Text = h, FontSize = Fs("TypeCaption"), TextWrapping = TextWrapping.Wrap, MaxWidth = 700, LineHeight = 18 });
                 sessionHints.Children.Add(row);
             }
             sessionFrom.Text = "From " + (s.LogPath == LogPath ? "logs\\play.log" : s.LogPath) + ". 1% lows: the slowest hundredth of frames, as a rate. Read after the game closed.";

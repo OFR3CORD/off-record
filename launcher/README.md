@@ -4,11 +4,19 @@ A Windows launcher for Off Record: settings, mods, pre-compile and Play in one w
 `off-record-launcher.exe` at the top of the package and starts `bin\off-record.exe` (the translation layer). It does not include any game files: the player picks their own game
 folder.
 
-**It makes no network connections.** It has no updater, no downloads and no uploads. Home and the About box
-have a "Check GitHub releases" link that opens
-[github.com/OFR3CORD/off-record/releases](https://github.com/OFR3CORD/off-record/releases) in your browser;
-the launcher never fetches anything itself. The one thing that can reach the internet is the keyboard-and-mouse
-page's tool install (Python, AutoHotkey), which runs `winget` in its own window after you confirm it.
+**Updates.** At start (at most every three hours) and every three hours while it is open, never while the game
+runs, the launcher asks GitHub's API for the latest release of
+[OFR3CORD/off-record](https://github.com/OFR3CORD/off-record/releases): one unauthenticated request, with the
+last answer's ETag, within GitHub's rate limit. A newer release shows a dot on Home and its notes on the Updates
+card, with **Update now** and **Later**. Nothing is downloaded until you press Update now. Then the launcher
+downloads `OffRecord-<version>.zip` and its `.sig`, and installs it only when all of these hold: the signature
+matches the Off Record release key built into the launcher (Ed25519), the zip's size and SHA-256 match the signed
+statement, the statement names this release's version, and that version is newer than yours. It replaces only its
+own files (the launcher, `bin\` and the notices), keeps the previous version in `updates\previous\`, and puts it
+back if the new launcher does not start. Your settings, keys, saves, mods, logs and shader cache are never
+touched. Turn the check off on the Updates card ("Check when the launcher starts"). Nothing is uploaded.
+
+The keyboard-and-mouse page's tool install (Python, AutoHotkey) runs `winget` in its own window after you confirm it.
 
 ## What it does
 
@@ -40,6 +48,8 @@ options.ini               the start options (defaults when missing; written when
 bindings.ini              your keyboard and mouse keys (made with the default keys on first run)
 game-dir.txt              your game folder (written by the launcher)
 launcher.ini              the launcher's own choices
+release.txt               the installed release's version (the updater compares it)
+updates\                  the update check's last answer, downloads, the previous version (previous\)
 data\                     saves and the layer's settings.ini
 cache\                    the shader and pipeline cache
 logs\                     play.log, the kept runs, reports\

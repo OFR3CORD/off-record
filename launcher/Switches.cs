@@ -11,6 +11,7 @@
 //   supersampling = off|1.25|1.5|2 (off)     -> LARP_SUPERSAMPLING
 //   panel_gpu_temp = on|off (off)            -> LARP_PANEL_GPU_TEMP=1
 //   impulse_triggers = on|off (on)           -> off: LARP_IMPULSE_TRIGGERS=0
+//   compile_speed = normal|fast|max (normal) -> LARP_COMPILE_SPEED=fast|max (normal: unset, so the layer's F10 choice holds)
 // LARP_RR and the first five screen effects change larp's shader translations (they are in its pipeline cache's
 // identity), so the pre-compile gets them too, and the first start after a change translates those shaders again.
 // The others are runtime-only in larp and go to Play only.
@@ -48,6 +49,8 @@ namespace LarpLauncher
         };
 
         public const string RrKey = "rr", RrPresetKey = "rr_preset", SupersamplingKey = "supersampling", GpuTempKey = "panel_gpu_temp", ImpulseKey = "impulse_triggers";
+        public const string CompileSpeedKey = "compile_speed";
+        public static readonly string[] Speeds = { "normal", "fast", "max" };
         public static readonly string[] RrPresets = { "auto", "d", "e" };
         public static readonly string[] Factors = { "off", "1.25", "1.5", "2" };
 
@@ -56,12 +59,13 @@ namespace LarpLauncher
         {
             "LARP_RR", "LARP_RR_PRESET", "LARP_NO_DOF", "LARP_NO_VIGNETTE", "LARP_NO_SCREEN_OVERLAY", "LARP_NO_SCREEN_GRADIENT",
             "LARP_NO_HEAT_HAZE", "LARP_NO_AIM_VIGNETTE", "LARP_NO_LENS_FLARE", "LARP_SUPERSAMPLING", "LARP_PANEL_GPU_TEMP", "LARP_IMPULSE_TRIGGERS",
+            "LARP_COMPILE_SPEED",
         };
 
         /// The launcher.ini keys of these switches.
         public static IEnumerable<string> Keys
         {
-            get { return new[] { RrKey, RrPresetKey }.Concat(Effects.Select(f => f.Key)).Concat(new[] { SupersamplingKey, GpuTempKey, ImpulseKey }); }
+            get { return new[] { RrKey, RrPresetKey }.Concat(Effects.Select(f => f.Key)).Concat(new[] { SupersamplingKey, GpuTempKey, ImpulseKey, CompileSpeedKey }); }
         }
 
         public static bool Default(string key)
@@ -89,6 +93,13 @@ namespace LarpLauncher
             return "off";
         }
 
+        /// The layer's shader compile speed (normal, fast, max): anything else is normal.
+        public static string CompileSpeed(string value)
+        {
+            string v = (value ?? "").Trim().ToLowerInvariant();
+            return v == "fast" || v == "max" ? v : "normal";
+        }
+
         public static string RrPreset(string value)
         {
             string v = (value ?? "").Trim().ToLowerInvariant();
@@ -100,6 +111,7 @@ namespace LarpLauncher
         {
             if (key == SupersamplingKey) return Factor(value);
             if (key == RrPresetKey) return RrPreset(value);
+            if (key == CompileSpeedKey) return CompileSpeed(value);
             return On(value, Default(key)) ? "on" : "off";
         }
 
@@ -176,6 +188,9 @@ namespace LarpLauncher
             }
             if (On(Get(prefs, GpuTempKey), false)) { p.Env["LARP_PANEL_GPU_TEMP"] = "1"; p.Said.Add("F9 panel: GPU temperature on (launcher.ini panel_gpu_temp)"); }
             if (!On(Get(prefs, ImpulseKey), true)) { p.Env["LARP_IMPULSE_TRIGGERS"] = "0"; p.Said.Add("impulse triggers: off (launcher.ini impulse_triggers)"); }
+            // Play only: `warm` (the pre-compile) already uses every thread.
+            string speed = CompileSpeed(Get(prefs, CompileSpeedKey));
+            if (speed != "normal") { p.Env["LARP_COMPILE_SPEED"] = speed; p.Said.Add("shader compile speed: " + speed + " (launcher.ini compile_speed)"); }
             return warning;
         }
 
@@ -253,7 +268,7 @@ namespace LarpLauncher
                 v => v == "auto" ? "Auto (recommended)" : v == "d" ? "D" : "E (leaves trails)", "Ray Reconstruction's model is set for the next Play.");
             if (!nvidia) { model.IsEnabled = false; lockable.Remove(model); }
             rrSwitch = sw;
-            rrState = new TextBlock { FontSize = 12, Foreground = Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(20, 0, 20, 14), Visibility = Visibility.Collapsed };
+            rrState = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Warn"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(20, 0, 20, 14), Visibility = Visibility.Collapsed };
             sw.Checked += delegate { FillRr(); };
             sw.Unchecked += delegate { FillRr(); };
             AddRow(card, "Ray Reconstruction model", "Auto lets NGX pick (recommended). D and E are NVIDIA's two models; E leaves trails behind moving things. Changing it does not translate shaders again.", null, model, null, "launcher.ini · rr_preset → LARP_RR_PRESET (auto: unset)");
@@ -312,6 +327,20 @@ namespace LarpLauncher
             var card = Card();
             var sw = SwitchBox(LarpSwitches.ImpulseKey, now, "Impulse triggers on from the next Play.", "Impulse triggers off from the next Play.");
             AddRow(card, "Impulse triggers (Xbox)", "The rumble in the triggers of Xbox One and Series controllers, as the title asks for it. Off: the triggers stay still (the body's rumble stays).", null, sw, null, "launcher.ini · impulse_triggers (off → LARP_IMPULSE_TRIGGERS=0)");
+            page.Children.Add(card);
+        }
+
+        /// Performance page: the layer's shader compile speed (the F10 menu has the same row).
+        void AddCompileSpeedCard(StackPanel page)
+        {
+            var now = SwitchPrefs();
+            page.Children.Add(GroupTitle("Shader compiling"));
+            var card = Card();
+            var speed = SwitchCombo(LarpSwitches.CompileSpeedKey, now, LarpSwitches.Speeds,
+                v => v == "fast" ? "Fast" : v == "max" ? "Max" : "Normal", "Shader compile speed is set for the next Play.");
+            AddRow(card, "Shader compile speed",
+                "How many processor threads compile the game's shaders. Fast and Max keep more of them compiling while you play, so new places and effects are ready sooner, and use more while loading where the PC's memory allows. Max may cost fps while new things compile in the world. Normal leaves it to the F10 menu (Memory > Shader compiling); Fast or Max here wins over it.",
+                null, speed, null, "launcher.ini · compile_speed → LARP_COMPILE_SPEED (normal: unset)");
             page.Children.Add(card);
         }
 

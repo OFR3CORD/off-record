@@ -491,7 +491,7 @@ namespace LarpLauncher
                 tg.Children.Add(new ScaleTransform(k, k));
                 tg.Children.Add(new TranslateTransform(w / 2.0, h / 2.0));
                 geo.Transform = tg;
-                dc.DrawGeometry(null, new Pen(new SolidColorBrush(Color.FromRgb(0x1A, 0x0B, 0x2E)), h * 0.06) { LineJoin = PenLineJoin.Round }, geo);
+                dc.DrawGeometry(null, new Pen(new SolidColorBrush(Col("C.Ink")), h * 0.06) { LineJoin = PenLineJoin.Round }, geo);
                 dc.DrawGeometry(Brushes.White, null, geo);
             }
             var bmp = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
@@ -505,7 +505,7 @@ namespace LarpLauncher
             var all = new Rect(0, 0, w, h);
             using (var dc = dv.RenderOpen())
             {
-                dc.DrawRectangle(Brush("Sunset"), null, all);
+                dc.DrawRectangle(Brush("Brand"), null, all);
                 if (splash != null)
                 {
                     double s = Math.Max(w / (double)splash.PixelWidth, h / (double)splash.PixelHeight);
@@ -515,8 +515,8 @@ namespace LarpLauncher
                 if (withLogo)
                 {
                     var shade = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-                    shade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.66));
-                    shade.GradientStops.Add(new GradientStop(Color.FromArgb(0xD0, 0x0B, 0x0D, 0x12), 1));
+                    shade.GradientStops.Add(new GradientStop(Col("C.Surface", 0), 0.66));
+                    shade.GradientStops.Add(new GradientStop(Col("C.Surface", 0xD0), 1));
                     dc.DrawRectangle(shade, null, all);
                     if (logo != null)
                     {
@@ -561,7 +561,7 @@ namespace LarpLauncher
             page.Children.Add(GroupTitle("Steam and streaming"));
             var card = Card();
             var p = (StackPanel)card.Child;
-            steamStateText = new TextBlock { FontSize = 12, Foreground = Brush("Muted"), Margin = new Thickness(20, 14, 20, 0), TextWrapping = TextWrapping.Wrap };
+            steamStateText = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Muted"), Margin = new Thickness(20, 14, 20, 0), TextWrapping = TextWrapping.Wrap };
             p.Children.Add(steamStateText);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal };
             steamAdd = new Button { Content = IconLabel("\uE710", "Add to Steam", 7), Margin = new Thickness(0, 0, 8, 0) };
@@ -585,7 +585,7 @@ namespace LarpLauncher
             presets.Children.Add(p720);
             presets.Children.Add(p1080);
             AddRow(card, "Streaming preset", "Sets only the output size for streaming; the window stays borderless full screen and the controller stays on. Lists the change before it is saved. Back to your own size on the Display page.", null, presets, null, "options.ini · resolution");
-            var notes = new TextBlock { FontSize = 12, Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, LineHeight = 18, Margin = new Thickness(20, 4, 20, 16) };
+            var notes = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, LineHeight = 18, Margin = new Thickness(20, 4, 20, 16) };
             notes.Text = "Remote Play needs Steam on both ends, signed in to the same account, and this PC awake and unlocked while you play. It works for non-Steam games like Off Record on your own devices (Steam Link app on a phone, TV or Mac; the Deck's Library > Remote Play). Remote Play Together, for friends, is for Steam games only and does not apply.";
             p.Children.Add(notes);
             page.Children.Add(card);
@@ -629,7 +629,7 @@ namespace LarpLauncher
             {
                 Title = AppName, Icon = AppIcon(256), Width = 480, Height = 156, WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
                 WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = Brush("Bg"), Foreground = Brush("Text"),
-                FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"), ShowInTaskbar = true,
+                FontFamily = Family("FontText"), ShowInTaskbar = true,
             };
             var frame = new Border { BorderBrush = Brush("AccentGrad"), BorderThickness = new Thickness(1.5), Padding = new Thickness(24, 20, 24, 18) };
             var g = new Grid();
@@ -639,8 +639,8 @@ namespace LarpLauncher
             RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.HighQuality);
             g.Children.Add(icon);
             var right = new StackPanel { Margin = new Thickness(18, 0, 0, 0) };
-            right.Children.Add(new TextBlock { Text = "Off Record", FontSize = 22, FontWeight = FontWeights.Black });
-            splashText = new TextBlock { Text = "Starting the game as an Xbox Series " + (opts.ForceSeriesS || seriesS.IsChecked == true ? "S" : "X") + "…", FontSize = 13, Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) };
+            right.Children.Add(new TextBlock { Text = "Off Record", FontSize = Fs("TypeBrand"), FontWeight = FontWeights.Black });
+            splashText = new TextBlock { Text = "Starting the game as an Xbox Series " + (opts.ForceSeriesS || seriesS.IsChecked == true ? "S" : "X") + "…", FontSize = Fs("TypeBody"), Foreground = Brush("Muted"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) };
             right.Children.Add(splashText);
             right.Children.Add(new ProgressBar { IsIndeterminate = true, Height = 4 });
             Grid.SetColumn(right, 1);
