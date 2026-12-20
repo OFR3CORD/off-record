@@ -11,8 +11,10 @@
 //! connected), one step after another:
 //! 1. Boot: A pressed for 200 ms every 2 s from 4 s on (the title's start
 //!    screens) until the world is shown (`larp_gpu::route::world_since`: the
-//!    first second of 500 draws a frame or more); the run ends after 5 minutes
-//!    without it.
+//!    first second of 500 draws a frame or more). The run ends when 5 minutes
+//!    without it pass with no host pipeline queued (time spent making the
+//!    world's pipelines on a cold cache does not count), or after 30 minutes
+//!    in all.
 //! 2. Stand: the bench save loads with the character seated. The left stick is
 //!    pushed forward for 2 s at 46 s after the first poll but never sooner
 //!    than 10 s after the world is shown, and once more 6 s later.
@@ -32,7 +34,10 @@ use std::time::{Duration, Instant};
 
 use larp_gpu::route;
 
+/// Boot time with no host pipeline queued before the run gives up.
 const WORLD_WAIT: Duration = Duration::from_secs(300);
+/// Boot time in all, pipelines or not, before the run gives up.
+const BOOT_MOST: Duration = Duration::from_secs(1800);
 const STAND_AFTER_START: Duration = Duration::from_secs(46);
 const STAND_AFTER_WORLD: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_secs(5);
@@ -68,7 +73,9 @@ pub(super) struct Push {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
-    Boot,
+    /// `idle`: boot time so far with no host pipeline queued; `last`: the
+    /// previous poll.
+    Boot { idle: Duration, last: Instant },
     Stand { at: Instant },
     Settle { from: Instant, quiet: Option<Instant> },
     Fly { since: Instant },
@@ -93,14 +100,27 @@ pub(super) fn tick() -> Push {
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let live = live.get_or_insert_with(|| {
         tracing::info!("BENCH START: the city route, once the world is shown");
-        Live { first: now, step: Step::Boot }
+        Live { first: now, step: Step::Boot { idle: Duration::ZERO, last: now } }
     });
-    advance(live, now)
+    advance(live, now, route::pipelines_busy())
 }
 
-fn advance(live: &mut Live, now: Instant) -> Push {
+/// Why the boot gives up, if it does: `idle` is the boot time with no host
+/// pipeline queued, `since` the boot time in all.
+fn boot_gives_up(idle: Duration, since: Duration) -> Option<&'static str> {
+    if since > BOOT_MOST {
+        Some("the world was not shown within 30 minutes")
+    } else if idle > WORLD_WAIT {
+        Some("the world was not shown within 5 minutes (not counting pipelines being made)")
+    } else {
+        None
+    }
+}
+
+/// `busy`: a host pipeline is queued (being made) at this poll.
+fn advance(live: &mut Live, now: Instant, busy: bool) -> Push {
     match live.step {
-        Step::Boot => {
+        Step::Boot { idle, last } => {
             if let Some(world) = route::world_since() {
                 let at = (live.first + STAND_AFTER_START).max(world + STAND_AFTER_WORLD);
                 tracing::info!(after_s = now.duration_since(live.first).as_secs_f64(), "BENCH: the world is shown");
@@ -108,8 +128,10 @@ fn advance(live: &mut Live, now: Instant) -> Push {
                 return Push::default();
             }
             let since = now.duration_since(live.first);
-            if since > WORLD_WAIT {
-                leave(live, 4, "the world was not shown within 5 minutes", &[]);
+            let idle = if busy { idle } else { idle + now.saturating_duration_since(last) };
+            live.step = Step::Boot { idle, last: now };
+            if let Some(why) = boot_gives_up(idle, since) {
+                leave(live, 4, why, &[]);
                 return Push::default();
             }
             let a = since >= Duration::from_secs(4) && since.as_millis() % 2000 < 200;
@@ -129,7 +151,7 @@ fn advance(live: &mut Live, now: Instant) -> Push {
             Push { a: false, left_stick: push.then_some((0.0, 1.0)) }
         }
         Step::Settle { from, quiet } => {
-            let quiet = if route::pipelines_busy() { None } else { Some(quiet.unwrap_or(now)) };
+            let quiet = if busy { None } else { Some(quiet.unwrap_or(now)) };
             live.step = Step::Settle { from, quiet };
             let settled = quiet.is_some_and(|q| now.duration_since(q) >= QUIET);
             if settled || now.duration_since(from) >= SETTLE_MOST {
@@ -235,19 +257,36 @@ mod tests {
     #[test]
     fn boot_presses_a_then_stands_up_after_the_world() {
         let t0 = Instant::now();
-        let mut live = Live { first: t0, step: Step::Boot };
+        let mut live = Live { first: t0, step: Step::Boot { idle: Duration::ZERO, last: t0 } };
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
-        assert_eq!(advance(&mut live, t0 + ms(2_100)), Push::default(), "no presses before 4 s");
-        assert!(advance(&mut live, t0 + ms(6_100)).a);
-        assert!(!advance(&mut live, t0 + ms(6_300)).a);
+        assert_eq!(advance(&mut live, t0 + ms(2_100), false), Push::default(), "no presses before 4 s");
+        assert!(advance(&mut live, t0 + ms(6_100), false).a);
+        assert!(!advance(&mut live, t0 + ms(6_300), false).a);
         // Stand: never before 46 s after the first poll.
         live.step = Step::Stand { at: t0 + s(46) };
-        assert_eq!(advance(&mut live, t0 + s(40)), Push::default());
-        assert_eq!(advance(&mut live, t0 + s(47)).left_stick, Some((0.0, 1.0)));
-        assert_eq!(advance(&mut live, t0 + s(50)).left_stick, None);
-        assert_eq!(advance(&mut live, t0 + s(53)).left_stick, Some((0.0, 1.0)));
-        advance(&mut live, t0 + s(56));
+        assert_eq!(advance(&mut live, t0 + s(40), false), Push::default());
+        assert_eq!(advance(&mut live, t0 + s(47), false).left_stick, Some((0.0, 1.0)));
+        assert_eq!(advance(&mut live, t0 + s(50), false).left_stick, None);
+        assert_eq!(advance(&mut live, t0 + s(53), false).left_stick, Some((0.0, 1.0)));
+        advance(&mut live, t0 + s(56), false);
         assert!(matches!(live.step, Step::Settle { .. }));
+    }
+
+    #[test]
+    fn boot_does_not_count_time_spent_making_pipelines() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut live = Live { first: t0, step: Step::Boot { idle: Duration::ZERO, last: t0 } };
+        // 20 minutes of pipelines being made, then 4 idle minutes, polled every second.
+        for i in 1..=1440 {
+            advance(&mut live, t0 + s(i), i <= 1200);
+        }
+        assert_eq!(live.step, Step::Boot { idle: s(240), last: t0 + s(1440) });
+
+        assert_eq!(boot_gives_up(s(240), s(1440)), None);
+        assert!(boot_gives_up(s(301), s(301)).is_some_and(|w| w.contains("5 minutes")));
+        assert_eq!(boot_gives_up(s(0), s(1799)), None, "pipelines all along: still waiting");
+        assert!(boot_gives_up(s(0), s(1801)).is_some_and(|w| w.contains("30 minutes")));
     }
 }
