@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 150] = [
+const RUNTIME_ONLY: [&str; 151] = [
     "LARP_COMPACT_TEXTURES",
     "LARP_TEX_BLOCK_128",
     "LARP_OVERBUDGET_RECLAIM",
@@ -150,6 +150,8 @@ const RUNTIME_ONLY: [&str; 150] = [
     "LARP_OWNED_SLAB",
     // How many pipeline workers an AMD host runs by default (`super::make`).
     "LARP_AMD_WORKER_CAP",
+    // How many pipeline workers run (the Shader compile speed, `super::make`).
+    "LARP_COMPILE_SPEED",
     // Water set A zeroed on the card at the title's clear (apps/larp copyback.rs).
     "LARP_WATER_CLEAR",
     // Indirect mesh records rewritten by our clamp, not the title's pipelines (indirect.rs).
@@ -955,6 +957,7 @@ mod tests {
             "LARP_PROMPTS",
             "LARP_OWNED",
             "LARP_D3D12_DRED",
+            "LARP_COMPILE_SPEED",
         ] {
             assert!(RUNTIME_ONLY.contains(&knob), "{knob}");
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");

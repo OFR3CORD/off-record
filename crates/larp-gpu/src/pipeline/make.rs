@@ -2642,17 +2642,67 @@ fn in_play_workers_for(steady: usize) -> usize {
     steady.min(2)
 }
 
+/// The player's Shader compile speed (F10 > Memory, `shader_compile_speed`
+/// in the menu's file, handed over as `LARP_COMPILE_SPEED` by `larp run`):
+/// how many workers make pipelines, after Kelvaroq's preparation modes
+/// (GPL-3.0-or-later, `Precompile.Workers`: quiet p - 2, fast every thread,
+/// at most 24, memory permitting). `LARP_PRELOAD_THREADS` goes first.
+/// Every speed stays under [`memory_cap`]: on a 32 GB PC with 16 threads
+/// loading keeps Normal's 12 and only play changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileSpeed {
+    /// Today's counts ([`default_workers_for`], [`hold_workers_for`],
+    /// [`in_play_workers_for`]).
+    Normal,
+    /// All but two logical processors while loading (memory permitting),
+    /// four in play.
+    Fast,
+    /// Every logical processor while loading (memory permitting), half of
+    /// them in play (at least four).
+    Max,
+}
+
+impl CompileSpeed {
+    /// `LARP_COMPILE_SPEED`: `fast` or `max`; anything else (unset,
+    /// `normal`, a typo) is Normal.
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("fast") => Self::Fast,
+            Some("max") => Self::Max,
+            _ => Self::Normal,
+        }
+    }
+
+    /// `(steady, while_held, in_play)` for `logical` processors and
+    /// `ram_gib`. Every speed stays within [`memory_cap`] (the measured
+    /// ~0.5-1 GB a driver compile holds; Kelvaroq's Maximum is memory-capped
+    /// too) and never gives fewer than Normal. In play, workers past the
+    /// in-play count leave for good, so it is at most the steady count.
+    fn counts(self, logical: usize, ram_gib: Option<u64>) -> (usize, usize, usize) {
+        let normal = default_workers_for(logical, ram_gib);
+        let hold = hold_workers_for(logical, ram_gib);
+        let within = |n: usize| n.clamp(2, 24).min(memory_cap(ram_gib)).max(normal);
+        let (steady, in_play) = match self {
+            Self::Normal => return (normal, hold, in_play_workers_for(normal)),
+            Self::Fast => (within(logical.saturating_sub(2)), 4),
+            Self::Max => (within(logical), (logical / 2).max(4)),
+        };
+        (steady, hold.max(steady), in_play.min(steady))
+    }
+}
+
 /// How many workers make pipelines: `(steady, while_held, in_play)`.
 ///
 /// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` set the startup/hold worker
 /// count with `low`, `medium`, `high`, `max` or a number; the in-play count is
 /// independently capped to at most 2 so bundled launchers with
 /// `LARP_PRELOAD_THREADS=high` also retire excess compiler workers in play.
-/// Unset, on AMD the default is capped at 8 ([`amd_worker_cap`]).
+/// Unset, the player's Shader compile speed ([`CompileSpeed`]) picks the counts;
+/// on AMD they are capped at 8 at every speed ([`amd_worker_cap`]).
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let speed = CompileSpeed::parse(std::env::var("LARP_COMPILE_SPEED").ok().as_deref());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -2668,7 +2718,8 @@ fn worker_count() -> (usize, usize, usize) {
         // `off-record warm` ([`warm`]): its own count, with no title to share them.
         (jobs @ 1.., _) => (jobs, jobs, jobs),
         (0, Some(n)) => (n, n, in_play_workers_for(n)),
-        (0, None) => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
+        // The player's Shader compile speed ([`CompileSpeed`]).
+        (0, None) => speed.counts(logical, ram_gib),
     };
     // Unset, on AMD: capped ([`amd_worker_cap`]).
     let (workers, while_held, in_play) = match (WARM_JOBS.load(Ordering::Relaxed), asked) {
@@ -2685,7 +2736,17 @@ fn worker_count() -> (usize, usize, usize) {
         }
         _ => (workers, while_held, in_play),
     };
-    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    // (The speed is not used when LARP_PRELOAD_THREADS or `larp warm` sets the count.)
+    tracing::info!(
+        workers,
+        while_held,
+        in_play,
+        logical,
+        ram_gib = ?ram_gib,
+        speed = ?speed,
+        preload_threads = asked.is_some(),
+        "host pipeline workers: started (speed: Shader compile speed, LARP_COMPILE_SPEED)"
+    );
     (workers, while_held, in_play)
 }
 
@@ -3547,6 +3608,62 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    #[test]
+    fn compile_speed_reads_fast_and_max_and_anything_else_is_normal() {
+        use CompileSpeed::*;
+        assert_eq!(CompileSpeed::parse(None), Normal);
+        for v in ["", "normal", "Normal", "quick", "2", "maximum"] {
+            assert_eq!(CompileSpeed::parse(Some(v)), Normal, "{v:?}");
+        }
+        assert_eq!(CompileSpeed::parse(Some("fast")), Fast);
+        assert_eq!(CompileSpeed::parse(Some(" FAST ")), Fast);
+        assert_eq!(CompileSpeed::parse(Some("max")), Max);
+        assert_eq!(CompileSpeed::parse(Some("Max\t")), Max);
+    }
+
+    #[test]
+    fn compile_speed_counts_for_the_testers_pcs() {
+        use CompileSpeed::*;
+        // Normal is today's counts exactly (literals: a change to them fails here).
+        assert_eq!(Normal.counts(16, Some(31)), (12, 12, 2));
+        assert_eq!(Normal.counts(8, Some(15)), (4, 4, 2));
+        // 9800X3D, 32 GB: the memory keeps loading at 12; play gets 4 or 8.
+        assert_eq!(Fast.counts(16, Some(31)), (12, 12, 4));
+        assert_eq!(Max.counts(16, Some(31)), (12, 12, 8));
+        // 8 threads, 16 GB: 4 workers is all the memory lets, in play too.
+        assert_eq!(Fast.counts(8, Some(15)), (4, 4, 4));
+        assert_eq!(Max.counts(8, Some(15)), (4, 4, 4));
+        // 16 threads, 64 GB: loading rises past Normal's 12.
+        assert_eq!(Normal.counts(16, Some(63)), (12, 16, 2));
+        assert_eq!(Fast.counts(16, Some(63)), (14, 16, 4));
+        assert_eq!(Max.counts(16, Some(63)), (16, 16, 8));
+        // 32 threads, 128 GB: at most 24.
+        assert_eq!(Max.counts(32, Some(127)), (24, 24, 16));
+        assert_eq!(Normal.counts(4, Some(15)), (3, 4, 2));
+        assert_eq!(Fast.counts(4, Some(15)), (3, 4, 3));
+    }
+
+    #[test]
+    fn compile_speed_never_lowers_a_count_and_keeps_workers_able_to_leave() {
+        use CompileSpeed::*;
+        let rams = [None, Some(7), Some(15), Some(23), Some(31), Some(63), Some(127), Some(255)];
+        for logical in 1..=128 {
+            for ram in rams {
+                let [n, f, m] = [Normal, Fast, Max].map(|s| s.counts(logical, ram));
+                for (lo, hi) in [(n, f), (f, m)] {
+                    assert!(lo.0 <= hi.0 && lo.1 <= hi.1 && lo.2 <= hi.2, "{logical} {ram:?} {lo:?} {hi:?}");
+                }
+                for (steady, held, in_play) in [n, f, m] {
+                    // Workers only leave: in play <= steady <= while held.
+                    assert!(in_play <= steady && steady <= held, "{logical} {ram:?}");
+                    assert!(in_play >= 1 && held <= 24, "{logical} {ram:?}");
+                    // The memory's cap holds at every speed (Normal's floor of 2 aside).
+                    assert!(steady <= memory_cap(ram).max(2) && held <= memory_cap(ram).max(2));
+                }
+            }
+        }
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {

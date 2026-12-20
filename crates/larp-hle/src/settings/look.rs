@@ -174,7 +174,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[
+            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            ("look.section.shaders", &["+shader_compile_speed"]),
+        ],
     ),
     (
         "look.tab.upscaling",

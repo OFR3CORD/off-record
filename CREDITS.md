@@ -121,6 +121,13 @@ shows "worldsmith by worldsmithh".
   PR 3362 by moistman7).
 - **VIscosity** by FrancescoGelosoEterea (author marquezini, commit `d8db7a0`), GPL-3.0: DualShock 4 reading,
   rumble reports and their tests.
+- **Fidelity** by 808squigg (808squigg/Fidelity), GPL-3.0-or-later, commits `4495467`..`fd1500e`: the ray-traced
+  local shadows' atlas layout and denoise passes (carrying larp #2806 by eipastel), the test
+  `crates/larp-shader/tests/shadow_atlas.rs`, and the ray-traced sun shadows' cut-out alpha test, four rays a
+  pixel and full-rate leaf blocks (`shaders/replace/sun_*.hlsli`). The local shadows' whole-wave rules match
+  Fidelity's, which credits Affluentlizard via Frontier; their first sources are opex `bf038897` (ParkerMcI)
+  and Pyiner `fa3870da` (larp PR #3854). The tile reductions over both host waves match Hyperport (mr-zetra,
+  crediting sov87).
 - **XCL** by ivall ([ivall/xcl](https://github.com/ivall/xcl)), GPL-2.0-only: a behavioural reference only.
   No XCL code is copied. Its PR #1053 gave the idea for the Bink handling.
 - The PS5 frame generator shader (`mvfg.comp` of a "ps5-mvfg" fork) is the base of

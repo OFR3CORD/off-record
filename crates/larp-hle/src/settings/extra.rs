@@ -251,6 +251,18 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
+    // Shader compile speed (`larp_gpu` `make::CompileSpeed`): how many workers make
+    // pipelines while loading and in play. Normal (today's counts) first.
+    Start {
+        key: "shader_compile_speed",
+        store: Store::Menu,
+        values: &[
+            ("normal", "look.compile_speed.normal"),
+            ("fast", "look.compile_speed.fast"),
+            ("max", "look.compile_speed.max"),
+        ],
+        first: Some("LARP_COMPILE_SPEED"),
+    },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -966,5 +978,23 @@ mod tests {
         let i = start("stream_budget").expect("stream_budget");
         let vals: Vec<&str> = STARTS[i].values.iter().map(|&(v, _)| v).collect();
         assert_eq!(vals, ["", "2000", "2200", "2500", "3000", "4000", "5000", "6000"]);
+    }
+
+    /// Shader compile speed: Normal first (today's counts), then the words
+    /// `larp run` hands over as `LARP_COMPILE_SPEED` and `make::CompileSpeed`
+    /// reads; every value has a name, the row a label, help and a section.
+    #[test]
+    fn shader_compile_speed_offers_normal_first_then_fast_and_max() {
+        let i = start("shader_compile_speed").expect("shader_compile_speed");
+        let o = &STARTS[i];
+        let vals: Vec<&str> = o.values.iter().map(|&(v, _)| v).collect();
+        assert_eq!(vals, ["normal", "fast", "max"]);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_COMPILE_SPEED"), 0));
+        for &(_, text) in o.values {
+            assert!(larp_core::i18n::lookup(text).is_some(), "{text}");
+        }
+        for key in ["look.start.shader_compile_speed.label", "look.start.shader_compile_speed.about", "look.section.shaders"] {
+            assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
+        }
     }
 }

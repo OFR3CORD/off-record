@@ -1123,7 +1123,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1179,6 +1179,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+        // Shader compile speed (`larp_gpu` `make::CompileSpeed`); normal hands nothing over.
+        ("shader_compile_speed", "LARP_COMPILE_SPEED", |v| match v {
+            "fast" => Some("fast"),
+            "max" => Some("max"),
+            _ => None,
+        }),
         // Supersampling (`larp_core::supersample`, Darner 3054daf6).
         ("supersampling", "LARP_SUPERSAMPLING", |v| match v {
             "1.25" => Some("1.25"),
