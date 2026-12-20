@@ -171,6 +171,8 @@ The licence files next to them govern them.
   Agility SDK licence.
 - **Microsoft Visual C++ runtime** (`bin\msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), under the
   Visual C++ Redistributable licence.
+- **SDL 3.4.22** (`bin\SDL3.dll`, the official win32-x64 build from libsdl-org/SDL): DualShock 4 and DualSense
+  pads. zlib licence: `bin\LICENSE-SDL3.txt`.
 
 NVIDIA, DLSS and Reflex are trademarks of NVIDIA Corporation. Microsoft and DirectX are trademarks of the
 Microsoft group of companies. The driver's own files (`_nvngx.dll`, `nvapi64.dll`, `nvml.dll`) are loaded
