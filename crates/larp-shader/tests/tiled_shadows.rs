@@ -51,3 +51,22 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
         );
     }
 }
+
+/// The two 64-lane programs of the ray-traced local shadows that decide for a whole tile from
+/// the console wave's lanes: on a host of 32-lane waves each half-wave on its own would decide
+/// for the tile (8 x 4 and 16 x 16-pixel blocks in local lights' shadows above Low), so each
+/// has a whole-wave rule. Neither is in `STRIPPED_GONE`: a WHOLE rule is tried before the
+/// stripped forms, and these have no stripped form to keep.
+#[test]
+fn local_light_shadow_tile_programs_run_whole_console_waves() {
+    let programs: [(u64, Rule, &str); 2] = [
+        (0xeb9a057a81d18c42, Rule::WaveWide, "RT local shadows trace (64 lanes, per-light grid)"),
+        (0x2620618869072a85, Rule::LanePairs, "CS_RTConstantCostShadowsTileClassificationNormalCones"),
+    ];
+    for (hash, want, name) in programs {
+        let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert_eq!(rule, Some(want), "{name} ({hash:016x})");
+        assert_eq!(WHOLE.iter().filter(|e| e.0 == hash).count(), 1, "{name} ({hash:016x}): one entry");
+        assert!(!STRIPPED_GONE.contains(&hash), "{name} ({hash:016x})");
+    }
+}

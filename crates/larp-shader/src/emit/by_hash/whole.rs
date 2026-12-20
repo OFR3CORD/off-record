@@ -63,6 +63,26 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // The ray-traced local shadows' 64-lane trace pass (64 x 1 x 1, indirect over a tile list:
+    // one console wave an 8 x 8-pixel tile). Its lanes' ballots, reductions and first-lane
+    // reads decide for the tile, and it writes the tile's word of the per-light grid (11520 x
+    // 136, R32) that the light passes read to take a flat value or an atlas slot. Its siblings
+    // (07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
+    // dbdbf36298727135) have replacements. Without a rule it is taken last of all, each host
+    // wave on its own: each 8 x 4 half decides for the whole tile, and the half that writes
+    // last leaves the other half's pixels flat: 8 x 4 blocks in local lights' shadows with
+    // ray-traced local shadows above Low (public report 12-19, RTX 5080: player shadows at a
+    // night gas station pixelated and unstable). From opex bf038897 (ParkerMcI, a community
+    // patch, author not known).
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the 120 x 68
+    // grid of 16 x 16-pixel tiles; one 64-lane console wave an 8 x 8 block of tiles; no LDS
+    // and no console barrier). Without a rule it falls through to approximate local waves on
+    // 32-lane hosts, each half-wave classifying for itself, which leaves 16 x 16-pixel blocks
+    // in local-light shadows. As lane pairs one 32-lane host wave carries the whole console
+    // wave (no exchange barriers, no LDS). From Pyiner fa3870da (larp PR #3854; BenjaminEmag
+    // #2941 found the program, Hoernchen the barrier count of the WaveWide form on NVIDIA).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
