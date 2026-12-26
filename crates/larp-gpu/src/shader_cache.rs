@@ -366,8 +366,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
-        // `direct_constants`.
-        3
+        // `direct_constants`; 3 had no `waves`.
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -529,6 +529,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for n in s.lds_meetings {
         word(&mut out, n);
     }
+    for n in s.waves {
+        word(&mut out, n);
+    }
     word(&mut out, s.constant_reads.len() as u32);
     for &(slot, dword, end, computed) in &s.constant_reads {
         for value in [u32::from(slot), dword, end, computed] {
@@ -621,6 +624,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let half_accesses = r.word()?;
     let lds_meetings = [r.word()?, r.word()?];
+    let waves = [r.word()?, r.word()?];
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -655,6 +659,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_views,
         half_accesses,
         lds_meetings,
+        waves,
         constant_reads,
         slot_views,
         direct_constants,
@@ -799,6 +804,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0, 0],
+            waves: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
         }

@@ -355,6 +355,7 @@ pub(super) mod gpu {
             half_views: l.half_views,
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
+            waves: [0; 2],
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
@@ -433,6 +434,128 @@ pub(super) mod gpu {
                 );
             });
         }
+    }
+
+    /// The shadow tile list (an `R32_UINT` view at table 0 dword 480) through the float
+    /// handle most of its 30 programs use and through the unsigned one
+    /// ([`super::super::by_hash::Lowering::uint_buffer`]): on each device there is, every
+    /// packed word comes through both handles bit for bit, stored typed and read raw, stored
+    /// raw and read typed, and read, ORed and stored typed (`CS_ShadowRenderTiledCascadesAlpha`'s
+    /// tile mark). Small words (denormals as floats), large ones, both zeros, infinities and
+    /// quiet and signalling NaN patterns of both signs.
+    ///
+    /// Each step is a program of its own, a UAV barrier between them ([`Bound::then`]): the
+    /// raw view the test plants and reads the words through and the typed view are two views
+    /// of the same memory, and within one program the card does not order accesses through
+    /// two views (in one program the RTX 4080 SUPER gave the last raw load the first raw
+    /// store's word in 7 of 25 runs, the OR missing from every word). The tile programs
+    /// read and write the list through one view each.
+    ///
+    /// So on a card that runs this test green the mixed state (some programs integers, some
+    /// floats) loses no bits; a card that flushes denormals or quiets NaNs through the float
+    /// handle fails here and says which words.
+    #[test]
+    fn tile_list_words_keep_their_bits_through_float_and_unsigned_handles() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        const OR: u32 = 0x8000_0000;
+        let mut words: Vec<u32> = vec![
+            0, 1, 2, 3, 0xF, 0x10, 0xFF, 0x1234, 0xFFFF, 0x0001_0000, 0x007F_FFFF, 0x0080_0000, 0x0080_0001,
+            0x3F80_0000, 0x4000_3C00, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FA0_0000, 0x7FBF_FFFF, 0x7FC0_0000,
+            0x7FC0_0001, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0x8000_FFFF, 0x807F_FFFF, 0xBF80_0000, 0xFF7F_FFFF,
+            0xFF80_0000, 0xFF80_0001, 0xFFA5_5AA5, 0xFFC0_0000, 0xFFFF_0000, 0xFFFF_FFFE, 0xFFFF_FFFF,
+        ];
+        // (and words of no pattern, fixed seed; the OR's bit clear in every second one)
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..220 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            words.push(if k % 2 == 0 { x as u32 & !OR } else { x as u32 });
+        }
+        let cases: Vec<[u32; 4]> = words.iter().map(|&w| [w, OR, 0, 0]).collect();
+        // s[12:15]: the descriptor at table dword 480; v5 = 0, the element.
+        let head = || {
+            let mut body = vec![vop1(0x001, 5, 128)];
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= 480 * 4;
+            body.extend(descriptor);
+            body
+        };
+        // (the harness's typed view lies at byte 32 of the buffer s[8:11] views raw)
+        let raw_store = buffer_store_dword(1, 8, 32).to_vec();
+        let raw_load = mubuf(0x0C, 0, 0, 8, false, 32).to_vec();
+        // buffer_store_format_xyzw v[1:4] / buffer_load_format_x v0 / v6, v5, s[12:15] idxen
+        let typed_store = mubuf(0x07, 1, 5, 12, true, 0);
+        let typed_load = |v: u8| mubuf(0x00, v, 5, 12, true, 0);
+        // v_or_b32 v1, v6, v2
+        let or = 0x1C << 25 | 1 << 17 | 2 << 9 | 256 + 6;
+        // (what it does, its programs in order, the bits ORed in)
+        let paths: [(&str, Vec<Vec<u32>>, u32); 3] = [
+            ("stored typed, read raw", vec![typed_store.to_vec(), raw_load.clone()], 0),
+            ("stored raw, read typed", vec![raw_store.clone(), typed_load(0).to_vec()], 0),
+            (
+                "read, ORed and stored typed",
+                vec![raw_store, [&typed_load(6)[..], &[or], &typed_store].concat(), raw_load],
+                OR,
+            ),
+        ];
+        let mut list = vec![0u32; 61];
+        list[60] = 1;
+        let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_UINT, stride: 4, view: TestView::Store };
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        for (handle, uint) in [("float", false), ("unsigned", true)] {
+            for (what, programs, ored) in &paths {
+                let ty = if uint { "i32" } else { "f32" };
+                let mut typed_accesses = 0;
+                let mut shaders: Vec<HostShader> = programs
+                    .iter()
+                    .map(|access| {
+                        let mut body = head();
+                        // (a typed load nothing reads, so that every program declares the same views)
+                        body.extend(typed_load(7));
+                        body.extend(access);
+                        let _lowering =
+                            enter_lowering(Lowering { uint_buffer: uint.then_some((4, 480)), ..Lowering::default() });
+                        build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                            // (the handle the test means: every typed access through it)
+                            for a in &lowered.typed_buffer_accesses {
+                                assert!(a.0.ends_with(ty), "{handle}, {what}: {a:?}");
+                            }
+                            typed_accesses += lowered.typed_buffer_accesses.len();
+                        })
+                    })
+                    .collect();
+                assert!(typed_accesses > 0, "{handle}, {what}: no typed access");
+                let first = shaders.remove(0);
+                let bound = Bound { list: list.clone(), then: shaders, ..Default::default() };
+                for (label, warp) in [("hardware", false), ("warp", true)] {
+                    let host = match device(warp) {
+                        Ok(host) => host,
+                        Err(e) => {
+                            eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                            continue;
+                        }
+                    };
+                    let got = run_bound(&host, &first, &cases, Some(typed), &bound).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let lost: Vec<String> = cases
+                        .iter()
+                        .zip(&got)
+                        .filter(|(case, got)| **got != case[0] | ored)
+                        .map(|(case, got)| format!("{:#010x} -> {got:#010x}", case[0]))
+                        .collect();
+                    ran.push(format!("{label}: {handle} handle, {what}: {} of {} words kept", cases.len() - lost.len(), cases.len()));
+                    if !lost.is_empty() {
+                        wrong.push(format!("{label}: {handle} handle, {what}: {}", lost.join(", ")));
+                    }
+                }
+            }
+        }
+        eprintln!("{}", ran.join("\n"));
+        assert!(!ran.is_empty(), "no SM 6.6 device");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// One GPU test at a time (several at once on WARP have hung or
@@ -549,12 +672,32 @@ pub(super) mod gpu {
 
     /// What [`run_bound`] binds besides [`run`]'s zeros: the table's list (t252) as
     /// these dwords, a raw view in the view heap (slot, bytes, the view's size in bytes),
-    /// and root SRVs at these slots on these bytes.
+    /// and root SRVs at these slots on these bytes. `then`: programs of the same interface
+    /// dispatched after the shader in each case, each behind a UAV barrier on the buffer (so
+    /// what one program stored through one view, the next reads through another: within one
+    /// program the card does not order accesses through two views of the same memory).
     #[derive(Default)]
     struct Bound {
         list: Vec<u32>,
         raw: Option<(usize, Vec<u8>, u32)>,
         root_srvs: Vec<(u8, Vec<u8>)>,
+        then: Vec<HostShader>,
+        /// The program's `USER_DIRECT_ROWS` dword 0 (`rooted_in_place`).
+        rows: u32,
+    }
+
+    /// A barrier between accesses of `r` through unordered views.
+    fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: a borrowed pointer the barrier never releases.
+                    pResource: unsafe { std::mem::transmute_copy(r) },
+                }),
+            },
+        }
     }
 
     /// An upload buffer holding `bytes` (at least 256).
@@ -573,6 +716,20 @@ pub(super) mod gpu {
     /// [`run`] with `bound`'s list, heap view and root SRVs.
     fn run_bound(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, bound: &Bound) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
+        // (the programs after it run under the first one's root signature and bindings)
+        let mut then = Vec::new();
+        for next in &bound.then {
+            let same = (&next.user_data, &next.root_cbvs, &next.root_srvs, &next.root_uavs, &next.static_samplers)
+                == (&shader.user_data, &shader.root_cbvs, &shader.root_srvs, &shader.root_uavs, &shader.static_samplers);
+            if !same {
+                return Err(format!(
+                    "a program after the first with another interface: {:?} {:?} {:?} {:?} against {:?} {:?} {:?} {:?}",
+                    next.user_data, next.root_cbvs, next.root_srvs, next.root_uavs, shader.user_data, shader.root_cbvs,
+                    shader.root_srvs, shader.root_uavs
+                ));
+            }
+            then.push(host.compute_pipeline_with(&root, &next.dxil)?);
+        }
         let device = &host.device;
         let n = cases.len() as u64;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the
@@ -752,6 +909,12 @@ pub(super) mod gpu {
             for (k, &(slot, kind)) in views.iter().enumerate() {
                 let param = 1 + k as u32;
                 match kind {
+                    // (a table's constant view as a root constant buffer: `rooted_constants`)
+                    0 if let Some((_, bytes)) = bound.root_srvs.iter().find(|r| r.0 == slot) => {
+                        let b = uploaded(device, bytes)?;
+                        list.SetComputeRootConstantBufferView(param, b.GetGPUVirtualAddress());
+                        kept.push(b);
+                    }
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
@@ -783,11 +946,20 @@ pub(super) mod gpu {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        (RootType::Other(crate::emit::USER_DIRECT_ROWS), 0) if u.dword == 0 => bound.rows,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
                 list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
                 list.Dispatch(1, 1, 1);
+                for next in &then {
+                    list.ResourceBarrier(&[uav_barrier(&target)]);
+                    list.SetPipelineState(next);
+                    list.Dispatch(1, 1, 1);
+                }
+                if !then.is_empty() {
+                    list.SetPipelineState(&pso);
+                }
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1075,6 +1247,61 @@ pub(super) mod gpu {
             });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn gather4_l_honors_border_address_mode_and_clamps_mip() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 2 },
+        };
+        // (address_xy_bits, border_type, dmask, lod, u, expected_v0_x)
+        let cases_spec = [
+            // BORDER transparent black (0.0) out-of-bounds left & right
+            (0x36u32, 0u32, 0x1u32, 0.0f32, -0.25f32, 0.0f32),
+            (0x36, 0, 0x1, 0.0, 1.25, 0.0),
+            // BORDER opaque white (1.0) out-of-bounds
+            (0x36, 2, 0x1, 0.0, 1.25, 1.0),
+            // BORDER opaque black: R=0.0, A(ch=3, dmask=0x8)=1.0
+            (0x36, 1, 0x1, 0.0, 1.25, 0.0),
+            (0x36, 1, 0x8, 0.0, 1.25, 1.0),
+            // CLAMP inversion: out-of-bounds right clamps to texel 7 (mip 0) or 3 (mip 1, lod=20.0 clamped)
+            (0x12, 0, 0x1, 0.0, 1.25, 7.0),
+            (0x12, 0, 0x1, 20.0, 1.25, 3.0),
+        ];
+        for (addr, border, dmask, lod, u, expected) in cases_spec {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [
+                (20, addr),
+                (21, 12u32 << 20), // min_lod=0, max_lod=12
+                (22, 1 << 26),     // mip point filter
+                (23, border << 30),
+            ];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
+            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
+            body.extend([
+                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
+                1 | (4 << 8) | (3 << 16) | (5 << 21),
+                0xBF8C_0F70, // s_waitcnt vmcnt(0)
+                0x7E00_0304, // v_mov_b32 v0, v4
+            ]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+            let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
+            run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
+                assert_eq!(
+                    got,
+                    expected.to_bits(),
+                    "{backend}: addr={addr:#x} border={border} dmask={dmask:#x} lod={lod} u={u}: got {}, expected {expected}",
+                    f32::from_bits(got)
+                );
+            });
+        }
     }
 
     mod host_float_tests {
@@ -1757,6 +1984,167 @@ pub(super) mod gpu {
         (shader, super::super::shader::HEAP_HANDLES.with(|h| h.take()).len())
     }
 
+    /// [`constants_cs`] with the views read through root views of their own bound as root
+    /// constant buffers (`LARP_ROOT_CONSTANTS=1`, [`super::super::rooted_constants`]).
+    fn rooted_constants_cs(body: &[u32]) -> (HostShader, usize) {
+        super::super::TEST_ROOTED_CONSTANTS.set(Some(true));
+        let r = constants_cs(body);
+        super::super::TEST_ROOTED_CONSTANTS.set(None);
+        r
+    }
+
+    /// [`rooted_constants_cs`] with the root constant buffers read where their views lie
+    /// (`LARP_ROOT_CONSTANTS_IN_PLACE=1`, [`super::super::rooted_in_place`]).
+    fn rooted_in_place_cs(body: &[u32]) -> (HostShader, usize) {
+        super::super::TEST_ROOTED_IN_PLACE.set(Some(true));
+        let r = rooted_constants_cs(body);
+        super::super::TEST_ROOTED_IN_PLACE.set(None);
+        r
+    }
+
+    /// `LARP_ROOT_CONSTANTS_IN_PLACE=1`: the root constant buffer of
+    /// [`a_constant_view_read_at_fixed_offsets_is_a_root_constant_buffer_when_asked`] stays
+    /// the same view at the same register, and the program asks the host for the rows its
+    /// buffer begins before the view (one dword for the first eight views); without the
+    /// switch, and through a root SRV, no such dword is asked for.
+    #[test]
+    fn a_root_constant_buffer_read_in_place_asks_for_its_rows() {
+        use super::super::{DirectConstant, SLOT_DIRECT_BASE, USER_DIRECT_ROWS};
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.extend(smem(0x09, 20, 12, 44, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let rows = |s: &HostShader| {
+            s.user_data.iter().filter(|u| u.root == RootType::Other(USER_DIRECT_ROWS)).map(|u| (u.slot, u.dword)).collect::<Vec<_>>()
+        };
+        let (in_place, _) = rooted_in_place_cs(&body);
+        assert_eq!(
+            in_place.direct_constants,
+            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 52 }]
+        );
+        assert!(in_place.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", in_place.root_cbvs);
+        assert_eq!(rows(&in_place), [(0, 0)], "{:?}", in_place.user_data);
+        // The controls: the copied form and the root SRV ask for none.
+        let (rooted, _) = rooted_constants_cs(&body);
+        assert!(rows(&rooted).is_empty(), "{:?}", rooted.user_data);
+        assert_eq!(rooted.direct_constants, in_place.direct_constants);
+        super::super::TEST_ROOTED_CONSTANTS.set(Some(false));
+        super::super::TEST_ROOTED_IN_PLACE.set(Some(true));
+        let (srv, _) = constants_cs(&body);
+        super::super::TEST_ROOTED_IN_PLACE.set(None);
+        super::super::TEST_ROOTED_CONSTANTS.set(None);
+        assert!(rows(&srv).is_empty() && srv.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", srv.user_data);
+        // Within the stage's budget, with the dword.
+        assert!(in_place.root_dwords_bound() <= super::super::DIRECT_BUDGET_COMPUTE);
+    }
+
+    /// A root constant buffer bound at the 256 bytes below a view that begins `rows` rows
+    /// into them, with the rows in the program's user data, reads on the hardware and on
+    /// WARP the dword a root SRV bound at the view itself reads: for every row count a view
+    /// on 16 bytes can have, and loads at the buffer's first rows and far into it. With the
+    /// rows left at 0 the same binding reads other bytes: the test can fail.
+    #[test]
+    fn a_root_constant_buffer_below_its_view_reads_the_view_where_it_lies() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The buffer the view lies in, no dword zero and no two rows alike (fixed seed).
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let bytes: Vec<u8> = (0..1 << 16)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as u8) | 1
+            })
+            .collect();
+        let dword = |at: u32| u32::from_le_bytes(bytes[at as usize..at as usize + 4].try_into().unwrap());
+        let (mut ran, mut compared, mut wrong_without_rows) = (0, 0, 0);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            ran += 1;
+            for offset in [0u32, 16, 240, 4080] {
+                // s[12:15] = entry 1's descriptor; s[16:19] = its 16 bytes at `offset`; v0 = s19.
+                let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+                body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, offset, NO_SOFFSET));
+                body.push(vop1(0x001, 0, sgpr(19)));
+                let (srv, _) = constants_cs(&body);
+                let d = *srv.direct_constants.first().expect("read through a root SRV of its own");
+                let (in_place, _) = rooted_in_place_cs(&body);
+                assert_eq!(in_place.direct_constants, srv.direct_constants);
+                assert!(in_place.root_cbvs.contains(&d.root_slot));
+                let k = u32::from(d.root_slot - super::super::SLOT_DIRECT_BASE);
+                for rows in [0u32, 1, 7, 15] {
+                    // The view begins `rows` rows into the buffer.
+                    let view = 16 * rows;
+                    let want = dword(view + offset + 12);
+                    assert_eq!(super::super::direct_rows(0x7_0000_0000 + u64::from(view), d.end), Some(rows));
+                    // A root SRV at the view itself.
+                    let at_view = Bound { root_srvs: vec![(d.root_slot, bytes[view as usize..].to_vec())], ..Default::default() };
+                    let a = run_bound(&host, &srv, &[[0; 4]], None, &at_view).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    assert_eq!(a, want, "{label}: the root SRV, offset {offset}, {rows} rows");
+                    // The root constant buffer at the 256 bytes below, with the rows.
+                    let below = Bound { root_srvs: vec![(d.root_slot, bytes.clone())], rows: rows << (4 * k), ..Default::default() };
+                    let b = run_bound(&host, &in_place, &[[0; 4]], None, &below).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    assert_eq!(b, want, "{label}: the root constant buffer below its view, offset {offset}, {rows} rows");
+                    compared += 1;
+                    // The control: bound below with no rows told.
+                    let untold = Bound { root_srvs: vec![(d.root_slot, bytes.clone())], ..Default::default() };
+                    let c = run_bound(&host, &in_place, &[[0; 4]], None, &untold).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    wrong_without_rows += usize::from(c != want);
+                }
+            }
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+        assert!(compared >= 16, "{compared} compared");
+        assert!(wrong_without_rows > 0, "the test cannot tell a buffer bound below its view from one bound at it");
+    }
+
+    /// `LARP_ROOT_CONSTANTS=1`: the view of
+    /// [`a_constant_view_read_at_fixed_offsets_is_a_root_srv_of_its_own`] is a root constant
+    /// buffer at the same register, with the same place and end, and no heap handle; the
+    /// lists' and the quad mask's forms stay as they are; a view read otherwise too goes back
+    /// to the lists.
+    #[test]
+    fn a_constant_view_read_at_fixed_offsets_is_a_root_constant_buffer_when_asked() {
+        use super::super::{DirectConstant, SLOT_DIRECT_BASE, is_direct_constant_slot};
+        // Rows 1 and 2 of entry 1: bytes 16..32 with one load, 44..52 across two rows.
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.extend(smem(0x09, 20, 12, 44, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let (shader, handles) = rooted_constants_cs(&body);
+        assert_eq!(
+            shader.direct_constants,
+            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 52 }]
+        );
+        assert!(shader.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_cbvs);
+        assert!(!shader.root_srvs.iter().any(|&s| is_direct_constant_slot(s)), "{:?}", shader.root_srvs);
+        assert_eq!(handles, 1, "the stored-to view's heap handle alone");
+        assert!(shader.constant_reads.iter().any(|r| (r.0, r.1, r.2) == (1, 8, 52)), "{:?}", shader.constant_reads);
+        // As many root signature dwords as through a root SRV.
+        let (srv, _) = constants_cs(&body);
+        assert_eq!(root_dwords(&shader), root_dwords(&srv));
+        assert_eq!(srv.constant_reads, shader.constant_reads);
+        super::super::TEST_ROOTED_CONSTANTS.set(Some(true));
+        let (lists, _) = lower::with_lists(|| constants_cs(&body));
+        let (quad, _) = lower::with_quad_mask(|| constants_cs(&body));
+        // Read as a buffer too: back to the lists.
+        let mut other = body.clone();
+        other.extend(mubuf(0x0C, 0, 0, 12, false, 0));
+        lower::FORCED_DIRECT.set(Some(((1, 1), 52, 3)));
+        let (clash, _) = constants_cs(&other);
+        super::super::TEST_ROOTED_CONSTANTS.set(None);
+        for (what, s) in [("lists", lists), ("quad mask", quad), ("read otherwise", clash)] {
+            assert!(s.direct_constants.is_empty(), "{what}");
+            assert!(!s.root_cbvs.iter().chain(&s.root_srvs).any(|&x| is_direct_constant_slot(x)), "{what}");
+        }
+    }
+
     /// The root signature dwords of `s`'s bindings ([`HostShader::root_dwords_bound`]).
     fn root_dwords(s: &HostShader) -> u32 {
         s.root_dwords_bound()
@@ -1901,6 +2289,9 @@ pub(super) mod gpu {
                 body.push(vop1(0x001, 0, sgpr(19)));
                 let (direct, _) = constants_cs(&body);
                 let d = *direct.direct_constants.first().expect("read through a root SRV of its own");
+                let (rooted, _) = rooted_constants_cs(&body);
+                assert_eq!(rooted.direct_constants, direct.direct_constants);
+                assert!(rooted.root_cbvs.contains(&d.root_slot) && !rooted.root_srvs.contains(&d.root_slot));
                 let (lists, _) = lower::with_lists(|| constants_cs(&body));
                 assert!(lists.direct_constants.is_empty());
                 let read = offset + 12;
@@ -1928,6 +2319,9 @@ pub(super) mod gpu {
                     let through_root = Bound { root_srvs: vec![(d.root_slot, bound)], ..Default::default() };
                     let b = run_bound(&host, &direct, &[[0; 4]], None, &through_root).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
                     assert_eq!(b, a, "{label}: offset {offset}, size {size}, end {}", d.end);
+                    // The same bytes through a root constant buffer (`rooted_constants`).
+                    let c = run_bound(&host, &rooted, &[[0; 4]], None, &through_root).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    assert_eq!(c, a, "{label}: root constant buffer, offset {offset}, size {size}, end {}", d.end);
                     // #3458's head: in place on to the buffer's end.
                     let head = Bound { root_srvs: vec![(d.root_slot, bytes.clone())], ..Default::default() };
                     let h = run_bound(&host, &direct, &[[0; 4]], None, &head).unwrap_or_else(|e| panic!("{label}: {e}"))[0];

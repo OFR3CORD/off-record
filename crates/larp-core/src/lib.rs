@@ -7,11 +7,13 @@
 
 pub mod config;
 pub mod i18n;
+pub mod leaving;
 pub mod logging;
 pub mod pad;
 pub mod policy;
 pub mod supersample;
 pub mod switch;
+pub mod trimming;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

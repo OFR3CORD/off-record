@@ -166,6 +166,18 @@ fn sleep_then_spin_from(sampled: Instant, wait: Duration) {
     }
 }
 
+/// Sleeps a poll's whole time-out. A zero time-out (a pure poll) does not
+/// sleep: `std::thread::sleep(0)` is `Sleep(0)` on Windows, which gives the
+/// rest of the time slice to another ready thread on every poll.
+///
+/// Ported from Darner bb4df555 by andrewpozdnakov7 (adapting Darner PR #659
+/// by Nyutt and PR #538 by holoslicer), GPL-3.0-or-later.
+fn sleep_for_timeout(limit: Duration, sleep: impl FnOnce(Duration)) {
+    if !limit.is_zero() {
+        sleep(limit);
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -200,7 +212,7 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_for_timeout(limit, std::thread::sleep);
         TIMEOUT
     } else {
         if crate::perf_flags::hot_pacing() {
@@ -263,6 +275,16 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+#[test]
+fn a_zero_timeout_poll_does_not_sleep() {
+    sleep_for_timeout(Duration::ZERO, |_| panic!("a poll must not sleep"));
+    let limit = Duration::from_millis(5);
+    let mut slept = None;
+    sleep_for_timeout(limit, |duration| slept = Some(duration));
+    assert_eq!(slept, Some(limit));
 }
 
 #[cfg(test)]

@@ -1,240 +1,220 @@
-//! Issue #2806: the shadow-mask atlas of the constant-cost local shadows is
-//! written and read as `round(63 v) << 2 | min(class, 3)` by its seven
-//! replacements and by the rule of the translated FullRes writer, so that the
-//! tiled lighting's byte / 255 reads the visibility: the value above the class,
-//! and the value itself. With its square root there (`round(63 sqrt(v)) << 2`,
-//! as the console packs it and as the Checkerboard writer's rule still stores
-//! it: its shortcut in `code.rs`) the lighting shows sqrt(v), a pixel 5% lit as
-//! 22%. No replacement of the atlas keeps the console's `class << 6 | value`.
+//! Issue #2806: the two shadow-mask atlases of the constant-cost local shadows.
 //!
-//! The atlas's two denoise programs also store, in a lane of their eight lane
-//! reads, the mean of the nine values: the console stores their sum, up to 9
-//! where the byte's 6 bits hold 0..1.
+//! The title keeps two atlases of 8 x 8 tiles and writes one byte into both: round(63 sqrt(v))
+//! in bits 0-5 and a class (the frames gathered, 0 to 3) in bits 6-7. Its tracers and denoisers
+//! decode that; the lighting reads the second atlas as a plain visibility, byte / 255. So a
+//! settled pixel in full shadow (0xC0) is lit at 75 %, and only the tiles of one value, which
+//! have no place in the atlas, stay dark: blocks of 8 x 8 pixels around local lights.
 //!
-//! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
-//! a test added to it would change the key of every kept translation. The rules
-//! are read from the text of `emit/by_hash/code.rs`, whose table is the
-//! crate's own. That ties this test to the layout of `code.rs`: each rule
-//! starting at `Code {`, its `fnv: 0x..,` on one line and its `words: &[`
-//! list closed by `]` outside comments. A reflow of that file that breaks
-//! these can fail this test without any regression in the rules.
+//! The first atlas (the denoisers') keeps the title's byte. The second (the lighting's, which is
+//! also the tracers' history a frame on) holds `lit_byte` of it: v over 255 with the class in
+//! which bytes are used, black exactly 0 and white exactly 255, as a tile of one value reads.
+//! Every writer of the second atlas stores `lit_byte` and every reader of the history decodes
+//! with `packed_byte` (`shaders/replace/shadow_atlas_byte.hlsli`): the seven replacements, and
+//! the two translated writers by `by_hash::LIT_SHADOW_BYTES` (`Lower::lit_shadow_byte`).
+//! From Jaxe 6282ec2 by DexterZoo (GPL-3.0-or-later); the tests of the bytes are his.
+//!
+//! An earlier layout of ours (`round(63 v) << 2 | class` in both atlases, with three rules in
+//! `code.rs`) left a black pixel at 3/255 beside tiles at 0, a white one at 252/255 beside tiles
+//! at 1, and the Checkerboard writer (e6ac855a4cddb16d) on the square root: tiles in three
+//! layouts. These tests fail on it.
+//!
+//! The atlas's two denoise programs also store, in a lane of their eight lane reads, the mean
+//! of the nine values: the console stores their sum, up to 9 where the byte's 6 bits hold 0..1.
+//!
+//! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and a test added to
+//! it would change the key of every kept translation.
 
 use std::path::Path;
 
-/// The words of every rule of `code.rs` whose `fnv` is `fnv`, in table order.
-fn rule_words(fnv: &str) -> Vec<u32> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/code.rs");
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut words = Vec::new();
-    for rule in text.split("Code {").skip(1) {
-        if !rule.contains(&format!("fnv: {fnv},")) {
-            continue;
-        }
-        let list = rule.split("words: &[").nth(1).unwrap();
-        // Up to the list's `]`, past the comments (which name registers as `s[36:37]`).
-        for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
-            let (line, end) = match line.split_once(']') {
-                Some((line, _)) => (line, true),
-                None => (line, false),
-            };
-            for word in line.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-                let hex = word.trim_start_matches("0x").replace('_', "");
-                words.push(u32::from_str_radix(&hex, 16).unwrap());
-            }
-            if end {
-                break;
-            }
-        }
-    }
-    assert!(!words.is_empty(), "no rule with fnv {fnv}");
-    words
-}
-
-/// `words` in SP3 syntax.
-fn text(words: &[u32]) -> Vec<String> {
-    let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm, so the decoder ends there
-    let insts = larp_shader::gfx10::decode(&bytes).unwrap();
-    insts[..insts.len() - 1]
-        .iter()
-        .map(|i| i.text(false))
-        .collect()
-}
-
-#[test]
-fn translated_writers_keep_the_visibility_in_the_high_bits() {
-    // e6ac855a4cddb16d (ScreenSpaceOnlyCheckerboard) shifts the value it
-    // stores with class 0 and puts the value above the class in the one it
-    // encodes.
-    assert_eq!(
-        text(&rule_words("0x342a_9848_c7dc_1377")),
-        [
-            "s_and_b32 s39, s80, exec_lo",
-            "s_mov_b32 s36, exec_lo",
-            "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
-            "v_cvt_u32_f32 v5, v9",
-            "v_lshlrev_b32 v5, 2, v5",
-            "v_lshl_or_b32 v6, v6, 2, v7",
-        ]
-    );
-    // The Checkerboard rule merges two `s_and_b32`: the title's words it
-    // replaces decode as s0 = s80 & exec_lo, s36 = exec_lo, s39 = exec_lo & s0,
-    // so s39 (and SCC, s39 != 0) is s80 & exec_lo, what the merged one computes.
-    assert_eq!(
-        text(&[0x8700_7E50, 0xBEA4_037E, 0x8727_007E]),
-        [
-            "s_and_b32 s0, s80, exec_lo",
-            "s_mov_b32 s36, exec_lo",
-            "s_and_b32 s39, exec_lo, s0",
-        ]
-    );
-    // eb9a057a81d18c42 (ScreenSpaceOnlyFullRes) squares the square root it is
-    // given, rounds 63 times that and shifts it, class 0, with the exec save it
-    // drops read from the one it keeps.
-    assert_eq!(
-        text(&rule_words("0x40c3_10aa_bce1_82f4")),
-        [
-            "s_mov_b64 s[36:37], exec",
-            "v_mul_f32 v5, v5, v5",
-            "v_mul_f32 v5, lit(0x427c0000), v5",
-            "v_cvt_rpi_i32_f32 v5, v5",
-            "v_lshlrev_b32 v5, 2, v5",
-            "s_mov_b64 exec, s[36:37]",
-        ]
-    );
-}
-
-/// The FullRes writer's stored byte for a visibility `v`, as its rule computes it on the
-/// square root the title gives it: `floor(63 (sqrt v)^2 + 0.5) << 2`, in f32 as the card does.
-fn full_res_byte(v: f32) -> u32 {
-    let root = v.sqrt();
-    let x = 63.0f32 * (root * root);
-    // v_cvt_rpi_i32_f32: floor(x + 0.5), 0 for NaN.
-    let r = if x.is_nan() { 0 } else { (x + 0.5).floor() as i32 as u32 };
-    r << 2
-}
-
-#[test]
-fn full_res_writer_stores_the_value_itself() {
-    // The value above the two class bits is v rounded to 6 bits, as the replacements read it
-    // (times 1/63), and the lighting's byte / 255 is v to within 5/255 (that rounding, and 252
-    // for 1), not sqrt(v): 5% lit shows as 5%, not 22%.
-    for i in 0..=1000 {
-        let v = i as f32 / 1000.0;
-        let byte = full_res_byte(v);
-        assert_eq!(byte & 3, 0, "{v}: class bits");
-        let value = byte >> 2;
-        assert!(value <= 63, "{v}: {byte}");
-        assert!((value as f32 / 63.0 - v).abs() <= 0.5 / 63.0 + 1e-6, "{v}: read as {value}/63");
-        let shown = byte as f32 / 255.0;
-        assert!((shown - v).abs() <= 5.0 / 255.0, "{v}: shown as {shown}");
-    }
-    assert_eq!(full_res_byte(0.05) >> 2, 3);
-    assert_eq!(full_res_byte(1.0) >> 2, 63);
-    assert_eq!(full_res_byte(0.0), 0);
-    assert_eq!(full_res_byte(f32::NAN), 0);
-}
-
-#[test]
-fn replacements_keep_the_visibility_in_the_high_bits() {
+fn replacement(hash: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    for hash in [
-        "96ccb14ef981fd85",
-        "0e64f14fae060d04",
-        "002e93a6cc2aa355",
-        "07c93bfb77fecebb",
-        "dbdbf36298727135",
-        "b1eb5db361c10621",
-        "c07823591d4c66c0",
-    ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        let stores = code.iter().filter(|l| l.contains("mad(63.0f")).count();
-        let ours = code
-            .iter()
-            .filter(|l| l.contains("mad(63.0f") && l.contains("<< 2u) |"))
-            .count();
-        assert!(
-            stores > 0 && stores == ours,
-            "{hash}: {ours} of {stores} stores ours"
-        );
-        let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
-        assert!(!class_at_6, "{hash} reads the class at bit 6");
+    std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap()
+}
+
+/// The lines of `text` that are code, trimmed.
+fn code(text: &str) -> Vec<&str> {
+    text.lines().map(str::trim).filter(|l| !l.starts_with("//")).collect()
+}
+
+/// `lit_byte` of `shaders/replace/shadow_atlas_byte.hlsli`, which `Lower::lit_shadow_byte`
+/// emits too.
+fn lit_byte(p: u32) -> u32 {
+    const ONE: u32 = 63 * 63;
+    let (q, k) = (p & 63, p >> 6 & 3);
+    let n = q * q * 255;
+    match k {
+        0 => 4 * ((n + ONE) / (4 * ONE)).min(63) + 1,
+        1 if n >= 7 * ONE => 8 * ((n + ONE) / (8 * ONE)).min(31) + 3,
+        _ if q == 63 => 255,
+        _ => 2 * ((n + ONE) / (2 * ONE)),
     }
 }
 
-/// Whether `line` is `precise float _a = _b * _b;`: a value times itself. A comment
-/// after the statement does not hide it.
-fn squares(line: &str) -> bool {
-    let statement = line.split("//").next().unwrap_or(line).trim();
-    let Some(rest) = statement.strip_prefix("precise float _") else {
-        return false;
+/// `packed_byte` of the same file.
+fn packed_byte(b: u32) -> u32 {
+    let young = b & 1 != 0 && b != 255;
+    let k = match b {
+        _ if !young => 3,
+        _ if b & 3 == 1 => 0,
+        _ => 1,
     };
-    let Some((_, product)) = rest.split_once(" = ") else {
-        return false;
+    let q = match b {
+        _ if young && b == 1 => 0,
+        _ if young && b >= 247 => 63,
+        _ => nearest_q(b),
     };
-    let Some((a, b)) = product.strip_suffix(';').and_then(|p| p.split_once(" * ")) else {
-        return false;
-    };
-    a == b && a.starts_with('_')
+    // a settled byte: the least q that `lit_byte` stores as it
+    let q = if young || b == 255 { q } else { (0..=q).find(|&q| lit_byte(3 << 6 | q) == b).unwrap_or(q) };
+    k << 6 | q
+}
+
+/// The q nearest to a byte's value: what `packed_byte` read a settled byte as before 12-24.
+fn nearest_q(b: u32) -> u32 {
+    (63.0 * (b as f32 / 255.0).sqrt() + 0.5) as u32
+}
+
+/// A settled pixel's byte in the lighting's atlas after `frames` frames of black rays, as the
+/// tracers blend them: the history read by `read`, a third of the new ray, stored as
+/// `lit_byte` (002e93a6cc2aa355: `min(3.0f, 1 + class)`, `mad(1 / that, new - old, old)`).
+fn bytes_going_dark(read: impl Fn(u32) -> u32, q: u32, frames: usize) -> u32 {
+    let mut b = lit_byte(3 << 6 | q);
+    for _ in 0..frames {
+        let v = ((read(b) & 63) as f32 / 63.0).powi(2) * (2.0 / 3.0);
+        b = lit_byte(3 << 6 | (63.0 * v.sqrt() + 0.5) as u32);
+    }
+    b
+}
+
+/// A pixel that had light and goes into shadow ends black, whatever it held: the history's
+/// read gives the least q of a byte. Control: with the nearest q it stops at 4 of 255.
+#[test]
+fn a_settled_pixel_in_shadow_goes_black() {
+    for q in 0..64 {
+        assert_eq!(bytes_going_dark(packed_byte, q, 40), 0, "from q {q}");
+        // every settled byte reads back to a q that is stored as the same byte
+        let b = lit_byte(3 << 6 | q);
+        assert_eq!(lit_byte(packed_byte(b)), b, "byte {b}");
+        assert!(packed_byte(b) & 63 <= q, "byte {b}: not above what was stored");
+    }
+    let stuck = (0..64).filter(|&q| bytes_going_dark(|b| 3 << 6 | nearest_q(b), q, 40) == 4).count();
+    assert!(stuck > 50, "the control: the nearest q stops at byte 4 from most values ({stuck} of 64)");
 }
 
 #[test]
-fn replacements_store_the_value_itself() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    // Each program's reads and stores of the atlas.
-    for (hash, reads, stores) in [
-        ("96ccb14ef981fd85", 8, 4),
-        ("0e64f14fae060d04", 4, 4),
-        ("002e93a6cc2aa355", 2, 2),
-        ("07c93bfb77fecebb", 1, 1),
-        ("dbdbf36298727135", 2, 2),
-        ("b1eb5db361c10621", 9, 2),
-        ("c07823591d4c66c0", 9, 2),
-    ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        // A store rounds 63 times the value: no square root of it.
-        let stored: Vec<&&str> = code.iter().filter(|l| l.contains("mad(63.0f")).collect();
-        assert_eq!(stored.len(), stores, "{hash}: stores");
-        for line in stored {
-            assert!(
-                !line.contains("sqrt("),
-                "{hash} stores a square root: {}",
-                line.trim()
-            );
-        }
-        // A read takes the 6 bits times 1/63, 0 kept as 0, and that is the value: the
-        // statement after those two does not square it.
-        let read: Vec<usize> = (0..code.len())
-            .filter(|&i| code[i].contains("0.01587301678955554962158203125f * "))
-            .collect();
-        assert_eq!(read.len(), reads, "{hash}: reads");
-        for i in read {
-            assert!(
-                code[i + 1].contains("== 0.0f) ? 0.0f : "),
-                "{hash}: {}",
-                code[i + 1].trim()
-            );
-            assert!(
-                !squares(code[i + 2]),
-                "{hash} squares a read: {}",
-                code[i + 2].trim()
-            );
-        }
+fn a_shadow_byte_reads_right_both_ways() {
+    // by class: how far off the lighting and the tracers' history may be
+    let (lit, back) = ([0.008, 0.016, 0.004, 0.004], [0.014, 0.032, 0.007, 0.007]);
+    for p in 0..256u32 {
+        let (k, v) = ((p >> 6) as usize, ((p & 63) as f32 / 63.0).powi(2));
+        let b = lit_byte(p);
+        assert!(b < 256 && (b as f32 / 255.0 - v).abs() < lit[k], "{p}: {b}");
+        let again = packed_byte(b);
+        assert!((((again & 63) as f32 / 63.0).powi(2) - v).abs() < back[k], "{p}: {again}");
+        // what is new stays new (class 2 counts as 3 to the tracers, and a nearly black 1 too)
+        let want = match k {
+            0 => 0,
+            1 if v * 255.0 >= 7.0 => 1,
+            _ => 3,
+        };
+        assert_eq!(again >> 6, want, "{p}");
     }
-    assert!(squares("    precise float _15974 = _15970 * _15970;"));
-    assert!(squares(
-        "    precise float _15974 = _15970 * _15970; // squared"
-    ));
-    assert!(!squares("    precise float _15974 = _15970; // no square"));
-    assert!(!squares("    precise float _15967 = 0.5f * _15966;"));
+    // black and white come back whole
+    for k in 0..4 {
+        assert_eq!(packed_byte(lit_byte(k << 6)) & 63, 0);
+        assert_eq!(packed_byte(lit_byte(k << 6 | 63)) & 63, 63);
+    }
+    // A settled black pixel is what a tile of one value is, 0 (a new one 1), and a settled
+    // white one 255: no step at a tile's edge.
+    assert_eq!([0, 1, 2, 3].map(|k| lit_byte(k << 6)), [1, 0, 0, 0]);
+    assert_eq!(lit_byte(3 << 6 | 63), 255);
+    assert_eq!(lit_byte(2 << 6 | 63), 255);
+}
+
+/// The file the replacements include says the same arithmetic.
+#[test]
+fn the_shader_helper_is_the_tested_arithmetic() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let text = std::fs::read_to_string(dir.join("shadow_atlas_byte.hlsli")).unwrap();
+    for part in [
+        "const uint one = 3969u;",
+        "uint n = q * q * 255u;",
+        "return 4u * min((n + one) / (4u * one), 63u) + 1u;",
+        "if (k == 1u && n >= 7u * one)",
+        "return 8u * min((n + one) / (8u * one), 31u) + 3u;",
+        "return q == 63u ? 255u : 2u * ((n + one) / (2u * one));",
+        "bool young = (b & 1u) != 0u && b != 255u;",
+        "uint k = !young ? 3u : (b & 3u) == 1u ? 0u : 1u;",
+        "uint q = uint(63.0f * sqrt(float(b) / 255.0f) + 0.5f);",
+        "q = b == 1u ? 0u : b >= 247u ? 63u : q;",
+        "return (k << 6u) | q;",
+    ] {
+        assert!(text.contains(part), "{part}");
+    }
+}
+
+/// The two translated writers: the stores into the lighting's atlas are named, and no rule of
+/// `code.rs` rewrites their bytes any more.
+#[test]
+fn translated_writers_store_the_lighting_byte_at_the_store() {
+    const LIT_SHADOW_BYTES: &[(u64, &[usize])] = include!("../src/emit/by_hash/lit_shadow_bytes.rs");
+    let of = |h: u64| LIT_SHADOW_BYTES.iter().find(|e| e.0 == h).map(|e| e.1);
+    assert_eq!(of(0xe6ac_855a_4cdd_b16d), Some(&[0x70b0usize, 0x70c4][..]));
+    assert_eq!(of(0xeb9a_057a_81d1_8c42), Some(&[0x6410usize][..]));
+    assert_eq!(LIT_SHADOW_BYTES.len(), 2);
+    let rules = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/code.rs")).unwrap();
+    // (the code hashes of ScreenSpaceOnlyFullRes and ScreenSpaceOnlyCheckerboard)
+    for fnv in ["0x40c3_10aa_bce1_82f4", "0x342a_9848_c7dc_1377"] {
+        assert!(!rules.contains(&format!("fnv: {fnv},")), "a code rule of {fnv} is left");
+    }
+    let lower = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/lower.rs")).unwrap();
+    assert!(lower.contains("if super::by_hash::lit_shadow_byte(inst.machine.offset) {"));
+}
+
+/// The five tracers: every read of the history (table 1 +0xe0) goes through `packed_byte`,
+/// every packed byte is the title's (class above the value's square root), each is stored
+/// once as it is (the denoisers' atlas) and once as `lit_byte` (the lighting's).
+#[test]
+fn tracers_keep_the_title_byte_and_store_the_lighting_byte() {
+    for hash in ["96ccb14ef981fd85", "0e64f14fae060d04", "002e93a6cc2aa355", "dbdbf36298727135", "07c93bfb77fecebb"] {
+        let text = replacement(hash);
+        let code = code(&text);
+        assert!(code.contains(&"#include \"shadow_atlas_byte.hlsli\""), "{hash}: the include");
+        let reads: Vec<&&str> = code.iter().filter(|l| l.contains("+ 224u)") && l.contains(".Load(int3(")).collect();
+        assert!(!reads.is_empty(), "{hash}: history reads");
+        for l in &reads {
+            assert!(l.contains(" = packed_byte(asuint(heap_") && l.ends_with(".x));"), "{hash}: {l}");
+        }
+        assert_eq!(code.iter().filter(|l| l.contains("packed_byte(")).count(), reads.len(), "{hash}");
+        // the title's bytes
+        let packed: Vec<&&str> = code.iter().filter(|l| l.contains("uint(mad(63.0f, ")).collect();
+        assert!(!packed.is_empty(), "{hash}: packed bytes");
+        for l in &packed {
+            assert!(l.contains(" << 6u) | uint(mad(63.0f, sqrt("), "{hash}: {l}");
+        }
+        for l in &code {
+            assert!(!l.contains("<< 2u) | ((3u < "), "{hash}: the earlier layout: {l}");
+            assert!(!l.contains("no square"), "{hash}: the earlier layout: {l}");
+        }
+        let lit = code.iter().filter(|l| l.contains("] = asfloat(lit_byte(asuint(_")).count();
+        assert!(lit >= 1 && lit <= packed.len(), "{hash}: {lit} lit stores of {} bytes", packed.len());
+    }
+}
+
+/// The two denoisers read the title's byte and store `lit_byte` of theirs.
+#[test]
+fn denoisers_store_the_lighting_byte() {
+    for hash in ["b1eb5db361c10621", "c07823591d4c66c0"] {
+        let text = replacement(hash);
+        let code = code(&text);
+        assert!(code.contains(&"#include \"shadow_atlas_byte.hlsli\""), "{hash}: the include");
+        let packed: Vec<&&str> = code.iter().filter(|l| l.contains("uint(asfloat(") && l.contains("mad(63.0f, ")).collect();
+        assert_eq!(packed.len(), 2, "{hash}: the two stored bytes");
+        for l in packed {
+            assert!(l.contains(" = lit_byte(") && l.contains("<< 6u) | ") && l.contains("asuint(sqrt(asfloat("), "{hash}: {l}");
+        }
+        assert!(!code.iter().any(|l| l.contains("packed_byte(") || l.contains("no square")), "{hash}: its input is the title's byte");
+    }
 }
 
 /// The names in `precise float _m = <1/9> * _s;`: (`_m`, `_s`).

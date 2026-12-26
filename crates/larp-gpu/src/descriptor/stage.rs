@@ -146,6 +146,24 @@ const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = 4096;
+/// Changes kept for the pass over the heap's views alone ([`changes_in`]):
+/// past [`LOG`] of them between two passes the pass looked at every slot of
+/// the heap (tens of milliseconds on the recording thread), which a burst
+/// of streaming reaches in one frame. A single view's question
+/// ([`met_since`]) is still answered from the last [`LOG`], so no view's
+/// look grows. `LARP_HEAP_CHANGES=<n>` sets it; [`LOG`] is as before.
+/// (After Jaxe cee7825 by SovietBearz0r, GPL-3.0-or-later: its `BURST_LOG`.)
+const PASS_LOG: usize = 32768;
+
+/// [`PASS_LOG`], or what `LARP_HEAP_CHANGES` says (at least [`LOG`]).
+fn pass_log() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| pass_log_of(std::env::var("LARP_HEAP_CHANGES").ok().as_deref()))
+}
+
+fn pass_log_of(switch: Option<&str>) -> usize {
+    switch.and_then(|v| v.trim().parse::<usize>().ok()).map_or(PASS_LOG, |n| n.clamp(LOG, 1 << 20))
+}
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -584,7 +602,7 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`pass_log`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -603,7 +621,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        if log.len() >= pass_log() {
             log.pop_front();
         }
         log.push_back((seq, start, end));
@@ -737,7 +755,10 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    // More than [`LOG`] changes since the stamp: as when the log kept no
+    // more than that (the counts are consecutive), so the look below stays
+    // short whatever the pass's log keeps.
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > LOG as u64) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -1211,6 +1232,15 @@ const BYTES: u32 = 0xFFFF_FD00;
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
+}
+
+/// Tests: a record of view `i` at `generation` that carries the `len` bytes
+/// at `at` of the fed heap, as [`bytes_words`] writes it.
+#[cfg(test)]
+pub(crate) fn bytes_record_for_test(i: u32, generation: u32, at: u64, len: u32) -> Record {
+    let mut r = Record { i, generation, carried: [0; 5] };
+    r.carried = bytes_words(&r, at, len);
+    r
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
@@ -2620,6 +2650,32 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// A burst of more changes than a single view's question keeps is
+    /// still whole for the pass over the heap's views, which then looks at
+    /// the slots they name and not at every slot; a view's own question
+    /// past [`super::LOG`] changes is answered "changed", as before.
+    #[test]
+    fn a_burst_past_a_views_log_is_still_whole_for_the_heap_pass() {
+        use super::{LOG, PASS_LOG, changed, changes_in, met_since, pass_log_of, seq};
+        assert_eq!(pass_log_of(None), PASS_LOG);
+        assert_eq!(pass_log_of(Some(" 4096 ")), LOG);
+        assert_eq!(pass_log_of(Some("12")), LOG, "never under a view's log");
+        assert_eq!(pass_log_of(Some("many")), PASS_LOG);
+        // Addresses no other test's copies are at.
+        const AT: u64 = 0x7fee_0000_0000;
+        let before = seq();
+        for i in 0..(LOG as u64 + 900) {
+            changed(AT + 2 * i, AT + 2 * i + 1);
+        }
+        let after = seq();
+        let told = changes_in(before, after).expect("the pass has every change of the burst");
+        assert_eq!(told.iter().filter(|c| (AT..AT + (1 << 20)).contains(&c.0)).count(), LOG + 900);
+        // A view from before the burst: told changed, met or not.
+        assert!(met_since(before, (AT + 1, AT + 2)));
+        // One from after it: only what was told since.
+        assert!(!met_since(after, (AT + (1 << 30), AT + (1 << 30) + 8)));
+    }
+
     use super::*;
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {

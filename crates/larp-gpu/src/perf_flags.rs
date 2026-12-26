@@ -272,3 +272,104 @@ mod tests {
         }
     }
 }
+
+/// The sizes of an acceleration structure known by the shape of its inputs (`crate::rtsizes`;
+/// `LARP_PREBUILD_MEMO=0` turns it off; larp-more-better PR #517).
+#[inline]
+pub(crate) fn prebuild_memo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PREBUILD_MEMO", "acceleration structure sizes known by their shape")
+}
+
+/// The buffers the card writes compacted sizes into used again (`LARP_POST_BUILD_POOL=0` turns
+/// it off; larp-more-better PR #517).
+#[inline]
+pub(crate) fn post_build_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_POST_BUILD_POOL", "compacted-size buffers pooled")
+}
+
+/// A lock for each kind of heap of placed buffers (`LARP_HEAP_LOCKS=0`: one for all;
+/// larp-more-better PR #517).
+#[inline]
+pub(crate) fn heap_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_LOCKS", "placed buffers' heaps locked by kind")
+}
+
+/// The copies of any title buffer found again by the thread that found them
+/// (`LARP_KEPT_ANSWERS=0`: the fed heap's alone; larp-more-better PR #516).
+#[inline]
+pub(crate) fn kept_answers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_KEPT_ANSWERS", "title buffers' copies found again without the table")
+}
+
+/// The end of a released texture's linger looked for only once one may be over
+/// (`LARP_LINGER_MARKS=0` turns it off; larp-more-better PR #518).
+#[inline]
+pub(crate) fn linger_marks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_LINGER_MARKS", "released textures' lingers looked at when one may be over")
+}
+
+/// A view slot written several times before a drain made once in it
+/// (`LARP_MIRROR_ONCE=0` turns it off; larp-more-better PR #518).
+#[inline]
+pub(crate) fn mirror_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MIRROR_ONCE", "a drain's view slots made once each")
+}
+
+/// Upload arenas in the card's memory are made ahead by a thread of ours, and idle ones kept
+/// (`crate::staging::reserve`; `LARP_ARENA_RESERVE=0`: made by the thread that needs one and
+/// released by the one that presents, up to four fifths of the budget, as before).
+#[inline]
+pub(crate) fn arena_reserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ARENA_RESERVE", "upload arenas in card memory made ahead")
+}
+
+/// With them, upload arenas stay in the card's memory up to the layer's target instead of four
+/// fifths of the budget (`crate::cardmem::may_upload`; `LARP_ARENA_TO_TARGET=0`: four fifths).
+#[inline]
+pub(crate) fn arena_to_target() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ARENA_TO_TARGET", "upload arenas in card memory up to the target")
+}
+
+/// The bind path's kept host copies lent to their asks, no count taken on the
+/// copy, and the in-place constant views counted per thread
+/// (`LARP_MEMO_LEND=1`; off until measured: `crate::draw`'s `Lent`).
+#[inline]
+pub(crate) fn memo_lend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_MEMO_LEND", "the bind path's host copies lent to their asks, not counted")
+}
+
+/// A list's views of the fed heap's bytes made once per record, not at every
+/// bind that reads them (`LARP_BYTE_VIEWS_KEPT=1`; off until measured:
+/// `crate::draw`'s `ByteViews`).
+#[inline]
+pub(crate) fn byte_views_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_BYTE_VIEWS_KEPT", "a list's views of heap bytes made once per record")
+}
+
+/// Buffer objects' copies and copies too large to hold found again by the
+/// thread that found them, by a weak count, without the table of title
+/// buffers (`LARP_KEPT_WIDE=1`; off until measured: `crate::shadow`'s `Wide`).
+#[inline]
+pub(crate) fn kept_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_KEPT_WIDE", "buffer objects' and large copies found again without the table")
+}
+
+/// A root view with the word of the bind before, and nothing changed that
+/// its address rests on, not resolved again (`LARP_ROOT_SAME=1`; off until
+/// measured: `crate::draw`'s `RootSame`).
+#[inline]
+pub(crate) fn root_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_in(&ON, "LARP_ROOT_SAME", "root views equal to the bind before not resolved again")
+}

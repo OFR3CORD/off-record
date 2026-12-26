@@ -48,12 +48,61 @@
 // - the continuation's origin is taken with mad, as some of the sites take it and others with a product
 //   and a sum; nothing here was run on a card.
 //
+// How many rays: LARP_SUN_RAYS, which the build defines for each variant it compiles (apps/larp/build.rs;
+// the player's choice, crates/larp-gpu/src/sun_rays.rs). Undefined, or 4: as above, byte for byte.
+// - 1: the console's one ray. Every site is compiled out (`#if 1 < LARP_SUN_RAYS` round each), nothing
+//   here but sun_ss_mix is defined, and sun_ss_mix gives the pixel's own ray's result back: no wave read, no
+//   second ray query, no state. The pixel's ray keeps the sun's alpha test (sun_leaf_alpha.hlsli), which is
+//   in the group's own bodies.
+// - 2: one extra ray, toward the pixel's own point of the disc mirrored through the disc's centre
+//   (sun_ss_mirror; the centre each site names is the program's own for the pixel's ray, the part of its
+//   direction along the light's axis; tools/sun-rays/make_variants.py says where each comes from). Why the
+//   mirror and not the next lane's point, which the four-ray form would give: the next lane's point is a
+//   draw independent of the pixel's own, so the two are often close together (two draws of a disc are
+//   nearer than half its radius about one time in five) and then say the same thing twice; the mirror
+//   is the farthest point of the disc at the same distance from the centre, always the other side of
+//   any line through the centre, so where an occluder's edge crosses the disc near its middle (the middle
+//   of a penumbra, where one ray is a coin toss) one of the two is lit and one is not and the pixel gets
+//   a half instead of a 0 or a 1 (the two results are negatively correlated: the mean's variance is under
+//   half of one ray's, where two independent rays give exactly half). It is still a point of the disc as
+//   likely as the pixel's own (the disc is symmetric), so the mean stays the disc's visibility on average.
+//   And it is the pixel's own: no wave read, and no ray shared with the neighbour, which with the next
+//   lane's point would make pairs of pixels agree and the noise coarser for the blur.
+//
 // Needs, from the file that includes it: view_heap_layout.hlsli (NULL_SLOT), `table_lists` (t252 space1)
 // and `view_shifts` (t253 space1), and sun_leaf_alpha.hlsli before it (sun_leaf_raw). It binds nothing of
 // its own.
 
 #ifndef LARP_SUN_SUPERSAMPLE_INCLUDED
 #define LARP_SUN_SUPERSAMPLE_INCLUDED
+
+// The rays a pixel's sun shadow takes: 1 (the console's), 2 or 4. The build defines it for each variant.
+#ifndef LARP_SUN_RAYS
+#define LARP_SUN_RAYS 4
+#endif
+
+#if 1 == LARP_SUN_RAYS
+
+// One ray: the pixel's own ray's result, as the console's. No site is compiled (each is under
+// `#if 1 < LARP_SUN_RAYS`), so nothing else of this file is defined: a site left in does not compile.
+float sun_ss_mix(float own)
+{
+    return own;
+}
+
+#elif 2 == LARP_SUN_RAYS || 4 == LARP_SUN_RAYS
+
+#if 2 == LARP_SUN_RAYS
+// One extra ray: no loop is left, and no pick.
+#define SUN_SS_EXTRA 1u
+#define SUN_SS_LOOP
+#define SUN_SS_PICK(k, d1, d2, d3) (d1)
+#else
+// Three extra rays, as the sites were written.
+#define SUN_SS_EXTRA 3u
+#define SUN_SS_LOOP [loop]
+#define SUN_SS_PICK(k, d1, d2, d3) (0u == k) ? d1 : ((1u == k) ? d2 : d3)
+#endif
 
 // The lane's extra rays in the group it traced last: how many were traced, and how many reached the sun.
 // Set at the group's first site (sun_ss_reset, sun_ss_add), taken at its decision (sun_ss_mix).
@@ -80,6 +129,26 @@ float sun_ss_mix(float own)
     sun_ss_reset();
     return v;
 }
+
+#if 2 == LARP_SUN_RAYS
+
+// The direction of the one extra ray of a pixel: the pixel's own point of the sun's disc mirrored through the
+// disc's centre (a half turn round the light's axis). `base`: the direction to the disc's centre as the
+// program scales it for the pixel's point (the light's axis times the point's cosine); `direction`: the
+// pixel's ray, base + the point's offset. As sun_rr_turn's half turn (sun_rr.hlsli): only the part of the
+// offset across the axis is turned, so the ray keeps its length. Where `base` is 0 (no axis), the pixel's
+// own ray.
+float3 sun_ss_mirror(float3 base, float3 direction)
+{
+    float size = length(base);
+    float3 axis = (0.0f < size) ? (base / size) : float3(0.0f, 0.0f, 0.0f);
+    float3 offset = direction - base;
+    float3 along = axis * dot(axis, offset);
+    float3 across = offset - along;
+    return (0.0f < size) ? (base + along - across) : direction;
+}
+
+#else
 
 // The lane the k-th extra ray (k from 1) takes its direction from: the k-th active lane after this one in
 // `lanes` (the site's ballot), counting round this lane's 32 and skipping this lane; this lane where it is
@@ -129,17 +198,20 @@ float3 sun_ss_direction(float3 direction, uint4 lanes, uint k)
 #ifdef LARP_SUN_RR_INCLUDED
 // The same in the eight full-rate programs, which take sun_rr.hlsli (and the two half-rate ones that run
 // their code): while Ray Reconstruction takes the frames, the pixel's own point of the disc turned round the
-// disc's centre (sun_rr_turn), not a neighbour's, so that no two pixels share a ray. `word`: user-data dword
+// disc's centre (sun_rr_turn), not a neighbour's, so that no two pixels share a ray; the same where the
+// player chose "own points" (sun_own: LARP_SUN_PATTERN=own, no ray more). `word`: user-data dword
 // 0, the same in every lane; `base`: the direction to the disc's centre as the program scales it for the
 // pixel's point (the part of the ray's direction along the light's axis).
 float3 sun_ss_direction(uint word, float3 base, float3 direction, uint4 lanes, uint k)
 {
-    [branch] if (sun_rr(word))
+    [branch] if (sun_own(word))
     {
         return sun_rr_turn(base, direction, k);
     }
     return sun_ss_direction(direction, lanes, k);
 }
+#endif
+
 #endif
 
 // Whether a near walk's hit on a back face nearer than 0.4 is walked past (the continuation site): bit 13 of
@@ -154,5 +226,9 @@ bool sun_ss_continues(uint list, uint geometry, uint contribution)
     uint word = sun_leaf_raw(min(slot, NULL_SLOT)).Load<uint>((min(((sum < shift) ? at : sum), 2147483584u) >> 2u) * 4);
     return 1u == (1u & (word >> 13u));
 }
+
+#else
+#error LARP_SUN_RAYS is 1, 2 or 4
+#endif
 
 #endif

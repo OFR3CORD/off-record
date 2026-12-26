@@ -1298,7 +1298,9 @@ bool site11_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
     return 4294967295u == b18;
 }
 
-void comp_main()
+#include "sun_block.hlsli"
+
+void comp_main(inout SunBlock metadata)
 {
     uint4 _85 = asuint(_62_m0[1u]);
     uint _87 = gl_WorkGroupID.x + _85.w;
@@ -1427,7 +1429,7 @@ void comp_main()
                 bool _81919;
                 if (_484)
                 {
-                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_291 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = 0.0f.xxxx;
+                    sun_block_clear(metadata, uint2(_301, _302));
                     uint _80956;
                     bool _81918;
                     bool _81976;
@@ -3658,18 +3660,24 @@ void comp_main()
                                     // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                     // as this group traces the pixel's (this site).
                                     // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                     {
                                         // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                        // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                        float3 ss_d1 = sun_ss_mirror(float3(_1943, _1958, _1947), rq_direction);
+#else
                                         uint4 ss_lanes = WaveActiveBallot(true);
                                         float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 1u);
                                         float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 2u);
                                         float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 3u);
+#endif
                                         sun_ss_reset();
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                        [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        SUN_SS_LOOP
+                                        for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                         {
-                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                             bool ss_hit = false;
                                             uint ss_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_3805) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -3700,6 +3708,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                 }
                             }
                             else
@@ -4725,18 +4734,24 @@ void comp_main()
                                             // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                             // as this group traces the pixel's (this site).
                                             // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                             {
                                                 // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                                // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                                float3 ss_d1 = sun_ss_mirror(float3(_1943, _1958, _1947), rq_direction);
+#else
                                                 uint4 ss_lanes = WaveActiveBallot(true);
                                                 float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 1u);
                                                 float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 2u);
                                                 float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_1943, _1958, _1947), rq_direction, ss_lanes, 3u);
+#endif
                                                 sun_ss_reset();
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                                [loop]
-                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                SUN_SS_LOOP
+                                                for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                                 {
-                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                     bool ss_hit = false;
                                                     uint ss_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_8814) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -4767,6 +4782,7 @@ void comp_main()
                                                     }
                                                 }
                                             }
+#endif
                                         }
                                     }
                                     else
@@ -9038,9 +9054,9 @@ void comp_main()
                                     }
                                     float _25377 = asfloat((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u == _13459))))) ? asuint((((1069547520u | _25288) & 2147483647u) == 0u) ? asfloat(1069547520u & _25288) : max(1.5f, asfloat(_25288))) : _25288);
                                     precise float _25378 = 0.02083333395421504974365234375f * _25377;
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_291 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = asfloat(((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _25245) && _25280))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _25174))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_25280 && (1.0f == _25245)))))) ? 32u : 0u)) | _25356).xxxx;
-                                    float _25389 = asfloat(_25280 ? 0u : asuint((_25377 == 0.0f) ? 0.0f : _25378));
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_25389, asfloat(_25280 ? 0u : 1065353216u), _25389, _25389));
+                                    uint blockFlags = ((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _25245) && _25280))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _25174))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_25280 && (1.0f == _25245)))))) ? 32u : 0u)) | _25356;
+                                    float blockWidth = sun_rr_width(asuint(_62_m0[0u].x), float4(_25378, 0.0f, _25378, _25378)).x;
+                                    sun_block_add(metadata, uint2(_301, _302), blockFlags, _25245, blockWidth);
                                     _80953 = _25175;
                                     _81973 = true;
                                 }
@@ -11294,18 +11310,24 @@ void comp_main()
                                     // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                     // as this group traces the pixel's (this site).
                                     // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                     {
                                         // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                        // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                        float3 ss_d1 = sun_ss_mirror(float3(_26792, _26807, _26796), rq_direction);
+#else
                                         uint4 ss_lanes = WaveActiveBallot(true);
                                         float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 1u);
                                         float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 2u);
                                         float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 3u);
+#endif
                                         sun_ss_reset();
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                        [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        SUN_SS_LOOP
+                                        for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                         {
-                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                             bool ss_hit = false;
                                             uint ss_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_28485) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -11336,6 +11358,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                 }
                             }
                             else
@@ -12360,18 +12383,24 @@ void comp_main()
                                             // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                             // as this group traces the pixel's (this site).
                                             // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                             {
                                                 // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                                // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                                float3 ss_d1 = sun_ss_mirror(float3(_26792, _26807, _26796), rq_direction);
+#else
                                                 uint4 ss_lanes = WaveActiveBallot(true);
                                                 float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 1u);
                                                 float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 2u);
                                                 float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_26792, _26807, _26796), rq_direction, ss_lanes, 3u);
+#endif
                                                 sun_ss_reset();
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                                [loop]
-                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                SUN_SS_LOOP
+                                                for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                                 {
-                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                     bool ss_hit = false;
                                                     uint ss_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_33447) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -12402,6 +12431,7 @@ void comp_main()
                                                     }
                                                 }
                                             }
+#endif
                                         }
                                     }
                                     else
@@ -16668,9 +16698,9 @@ void comp_main()
                                     }
                                     float _49990 = asfloat((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u == _38084))))) ? asuint((((1069547520u | _49902) & 2147483647u) == 0u) ? asfloat(1069547520u & _49902) : max(1.5f, asfloat(_49902))) : _49902);
                                     precise float _49991 = 0.02083333395421504974365234375f * _49990;
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_291 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = asfloat(((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _49860) && _49894))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _49791))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_49894 && (1.0f == _49860)))))) ? 32u : 0u)) | _49969).xxxx;
-                                    float _50001 = asfloat(_49894 ? 0u : asuint((_49990 == 0.0f) ? 0.0f : _49991));
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_50001, asfloat(_49894 ? 0u : 1065353216u), _50001, _50001));
+                                    uint blockFlags = ((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _49860) && _49894))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _49791))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_49894 && (1.0f == _49860)))))) ? 32u : 0u)) | _49969;
+                                    float blockWidth = sun_rr_width(asuint(_62_m0[0u].x), float4(_49991, 0.0f, _49991, _49991)).x;
+                                    sun_block_add(metadata, uint2(_301, _302), blockFlags, _49860, blockWidth);
                                     _79981 = _49792;
                                     _81968 = true;
                                 }
@@ -18904,18 +18934,24 @@ void comp_main()
                                 // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                 // as this group traces the pixel's (this site).
                                 // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                 {
                                     // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                    // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                    float3 ss_d1 = sun_ss_mirror(float3(_51358, _51372, _51362), rq_direction);
+#else
                                     uint4 ss_lanes = WaveActiveBallot(true);
                                     float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 1u);
                                     float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 2u);
                                     float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 3u);
+#endif
                                     sun_ss_reset();
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                    [loop]
-                                    for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                    SUN_SS_LOOP
+                                    for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                     {
-                                        float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                        float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                         bool ss_hit = false;
                                         uint ss_count = 0u;
                                         if ((rq_tmin < rq_tmax) && !isnan(_53045) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -18946,6 +18982,7 @@ void comp_main()
                                         }
                                     }
                                 }
+#endif
                             }
                         }
                         else
@@ -19985,18 +20022,24 @@ void comp_main()
                                         // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                         // as this group traces the pixel's (this site).
                                         // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                         {
                                             // While Ray Reconstruction takes the frames, the three are this pixel's own point turned round the disc's centre (sun_rr.hlsli).
+#if 2 == LARP_SUN_RAYS
+                                            // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                            float3 ss_d1 = sun_ss_mirror(float3(_51358, _51372, _51362), rq_direction);
+#else
                                             uint4 ss_lanes = WaveActiveBallot(true);
                                             float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 1u);
                                             float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 2u);
                                             float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_51358, _51372, _51362), rq_direction, ss_lanes, 3u);
+#endif
                                             sun_ss_reset();
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                            [loop]
-                                            for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                            SUN_SS_LOOP
+                                            for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                             {
-                                                float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                 bool ss_hit = false;
                                                 uint ss_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_58013) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
@@ -20027,6 +20070,7 @@ void comp_main()
                                                 }
                                             }
                                         }
+#endif
                                     }
                                 }
                                 else
@@ -24293,9 +24337,9 @@ void comp_main()
                                 }
                                 float _74565 = asfloat((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u == _62642))))) ? asuint((((1069547520u | _74477) & 2147483647u) == 0u) ? asfloat(1069547520u & _74477) : max(1.5f, asfloat(_74477))) : _74477);
                                 precise float _74566 = 0.02083333395421504974365234375f * _74565;
-                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_291 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = asfloat(((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _74440) && _74475))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _74367))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((1.0f == _74440) && _74475))))) ? 32u : 0u)) | _74544).xxxx;
-                                float _74576 = asfloat(_74475 ? 0u : asuint((_74565 == 0.0f) ? 0.0f : _74566));
-                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_101 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_301, _302)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_74576, asfloat(_74475 ? 0u : 1065353216u), _74576, _74576));
+                                uint blockFlags = ((((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((0.0f == _74440) && _74475))))) ? 128u : 0u) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (0u != _74367))))) ? 2u : 0u)) | ((_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : ((1.0f == _74440) && _74475))))) ? 32u : 0u)) | _74544;
+                                float blockWidth = sun_rr_width(asuint(_62_m0[0u].x), float4(_74566, 0.0f, _74566, _74566)).x;
+                                sun_block_add(metadata, uint2(_301, _302), blockFlags, _74440, blockWidth);
                             }
                             _81965 = _81964;
                         }
@@ -24329,7 +24373,27 @@ void comp_main()
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
-    gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    uint first = asuint(_62_m0[1u]).w;
+    uint group = stage_input.gl_WorkGroupID.x + first;
+    // Eight groups per tile. The upper slice owns the block.
+    if ((group & 2u) != 0u)
+        return;
+    uint top = group;
+    SunBlock metadata = sun_block_start();
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
-    comp_main();
+    [loop]
+    for (uint k = 0u; k < 2u; k++)
+    {
+        gl_WorkGroupID = uint3(top + 2u * k - first, stage_input.gl_WorkGroupID.yz);
+        rt_contribution = 0u;
+        rt_geometry = 0u;
+        rt_primitive = 0u;
+#if 1 < LARP_SUN_RAYS
+        sun_ss_count = 0u;
+        sun_ss_lit = 0u;
+#endif
+        sun_cand_front = true;
+        comp_main(metadata);
+    }
+    sun_block_store(metadata, asuint(_62_m0[1u]).y + 320u);
 }

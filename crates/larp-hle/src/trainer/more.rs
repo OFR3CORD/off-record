@@ -42,7 +42,7 @@ pub(super) struct State {
     saved: Option<[f32; 3]>,
     reveal_asked: Option<Instant>,
     reveal_next: Option<usize>,
-    /// Jason's and Lucia's criminal profiles held (0: the game's own).
+    /// The two leads' criminal profiles held (0: the game's own).
     temper: [usize; 2],
     temper_was: [Option<(f32, i32)>; 2],
     temper_target: [f32; 4],
@@ -102,7 +102,7 @@ const FOG_MAP: u64 = 0x3654_8962;
 const FOG_STEP: f32 = 25.0;
 const FOG_AREA: (f32, f32, f32, f32) = (-10_500.0, 3_800.0, -8_700.0, 9_600.0);
 const FOG_BUDGET: Duration = Duration::from_millis(3);
-/// Jason's and Lucia's temper hashes.
+/// The two leads' temper hashes.
 const LEADS: [u32; 2] = [0x257e_5bac, 0x2fe5_af54];
 /// The temper level each profile has: Psycho, Violent, Hardened, Professional.
 const TEMPER_LEVELS: [i32; 4] = [2, 4, 5, 7];
@@ -741,8 +741,8 @@ pub(super) fn run(t: &mut Thread, c: &Ctx, key: &str) -> Option<&'static str> {
             wet(c.ped, skin, hair, clothes);
             if key == "dry_off" { "trainer.done.dry" } else { "trainer.done.wet" }
         }
-        "jason_profile" | "lucia_profile" => {
-            let who = usize::from(key == "lucia_profile");
+        "first_lead_profile" | "second_lead_profile" => {
+            let who = usize::from(key == "second_lead_profile");
             let ch = u64::from(LEADS[who]);
             let k = (s.temper[who] + 1) % (TEMPER_LEVELS.len() + 1);
             if k == 0 {

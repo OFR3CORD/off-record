@@ -383,13 +383,16 @@ fn sleep_enabled() -> bool {
 }
 
 /// The title's update thread is about to run a game tick: the driver's
-/// sleep, then the simulation of a new frame begins.
+/// sleep, or our own wait where that is asked for and better
+/// (`crate::pace`), then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    let before = Instant::now();
+    if crate::pace::waits(frame) {
+        slept(before.elapsed().as_micros() as u64);
+    } else if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
-        let before = Instant::now();
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
         } else {
@@ -401,6 +404,7 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
+    crate::pace::begins(frame, before.elapsed().as_micros() as u64);
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }

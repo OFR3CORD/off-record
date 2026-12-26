@@ -17,9 +17,13 @@ pub(crate) mod gbuffer;
 pub(crate) mod glass;
 pub(crate) mod glass_smudge;
 pub(crate) mod hit;
+pub(super) mod kept_light;
 pub(crate) mod object_motion;
+#[cfg(all(test, windows))]
+mod passrig;
 pub(crate) mod responsivity;
 pub(super) mod specular_motion;
+pub(crate) mod sun;
 pub(crate) mod water;
 
 use std::collections::VecDeque;
@@ -596,6 +600,7 @@ pub(super) fn switching(by_rr: bool) -> bool {
 
 /// Records which upscaler ran this frame.
 pub(super) fn took(by_rr: bool) {
+    sun::upscaled(by_rr);
     if by_rr {
         FAILED_IN_A_ROW.store(0, Relaxed);
         if USED.fetch_add(1, Relaxed) == 0 {
@@ -1310,7 +1315,7 @@ fn attach_specular_motion(host: &crate::host::HostList, info: &DispatchInfo<'_>,
 fn warn_undenoised_fallback() {
     once!(
         warn,
-        "Ray Reconstruction: DLSS Super Resolution is running on an undenoised picture because the title's reflection and shadow denoisers were disabled at startup"
+        "Ray Reconstruction: DLSS Super Resolution is running on undenoised reflections because the title's reflection denoiser was disabled at startup"
     );
 }
 

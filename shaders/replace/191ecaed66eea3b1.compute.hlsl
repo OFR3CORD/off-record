@@ -19,6 +19,10 @@
 // - 12-tap PCSS blocker search + penumbra rings (0x1d80..0x2558) re-rolled with [loop].
 // - Contact-shadow depth march (0x3100..0x4688: Mode 0 12-step and Mode 1 4-step + wave exchange + 8-step)
 //   unified into two [loop] marches (steps 0..3 pre-barrier, steps 4..11 post-barrier).
+// - Rounding as the console's, where a uniform loop would differ (found in 31d703207b51549a's proof):
+//   the blocker search's taps round one product and fuse the other, tap by tap (shadow_blocker_taps.hlsli);
+//   the contact march scales its steps by a legacy multiply (a plain one in the probe mode's tail) and
+//   takes its last step outside the probe mode as place + (step + (scale * jitter) * step).
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
 //   [numthreads(256, 1, 1)], no [WaveSize].
 
@@ -59,21 +63,9 @@ static const uint MAT_FLAGS[32] = {
     0x8040u,  0x8200u,  0x21000u, 0x21010u, 0x40000u, 0x2020u,  0x0u,     0x0u,
 };
 
-// 12-tap PCSS blocker search spiral (0x1db8..0x2348): (cos, sin, radius, blocker_weight).
-static const float4 PCSS_TAPS[12] = {
-    float4(-0.965925813f,  0.258819073f, 0.0441941731f,  0.955805838f), // 0x3f74afb1
-    float4( 0.707106888f, -0.707106650f, 0.0950907245f,  0.904909253f), // 0x3f67a822
-    float4(-0.258819163f,  0.965925813f, 0.1575180000f,  0.842481971f), // 0x3f57ace6
-    float4(-0.258819431f, -0.965925694f, 0.2296396640f,  0.770360351f), // 0x3f453656
-    float4( 0.707106769f,  0.707106829f, 0.3102931380f,  0.689706862f), // 0x3f3090a1
-    float4(-0.965925694f, -0.258819491f, 0.3986558910f,  0.601344109f), // 0x3f19f1b0
-    float4( 0.965926290f, -0.258817255f, 0.4941058750f,  0.505894125f), // 0x3f018247
-    float4(-0.707107067f,  0.707106531f, 0.5961512920f,  0.403848708f), // 0x3ecec542
-    float4( 0.258819818f, -0.965925634f, 0.7043905850f,  0.295609415f), // 0x3e975a1e
-    float4( 0.258816000f,  0.965926647f, 0.8184875850f,  0.181512415f), // 0x3e39de64
-    float4(-0.707105637f, -0.707107961f, 0.9381555910f,  0.061844409f), // 0x3d7d5090
-    float4( 0.965925753f,  0.258819222f, 1.0631464700f, -0.063146472f), // 0xbd8152f0
-};
+// The 12-tap blocker search's spiral, with which of a tap's two products the console rounds and which
+// it fuses (0x1db8..0x2348).
+#include "shadow_blocker_taps.hlsli"
 
 // 12-tap PCSS penumbra annulus bounds (0x23a8..0x252c): (-ring_lo, ring_hi).
 static const float2 PCSS_RINGS[12] = {
@@ -132,7 +124,8 @@ uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i,
 // The tile list is R32_UINT; its coordinates and flags are packed bits.
 uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
 void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }
-// The console sets the tile's flag bit with an atomic OR of the packed word (0x7e44-0x7e68).
+// The console sets the tile's flag bit with a load, a bit set and a store of the packed word (0x7e44-0x7e68:
+// buffer_load_format_x, s_bitset1 14, buffer_store_format_xyzw), not an atomic; the atomic OR here is stricter.
 void mark_tile(uint e, uint i, uint bit) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], bit); }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
@@ -1154,13 +1147,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             [loop]
                             for (uint k = 0u; k < 12u; ++k)
                             {
-                                float4 tap = PCSS_TAPS[k];
-                                float dx = fmad(tap.y, sy, fmul(tap.x, sx));
-                                float dy = fmad(tap.y, tx, fneg(fmul(tap.x, ty)));
-                                float u = fmad(tap.z, dx, sm_u);
-                                float v = fmad(tap.z, dy, sm_v);
+                                BlockerTap tap = BLOCKER_TAPS[k];
+                                float rx = mul_legacy(tap.rounded, tap.swap ? sy : sx);
+                                float ry = mul_legacy(tap.rounded, tap.swap ? tx : ty);
+                                float dx = fmad(tap.fused_x, tap.swap ? sx : sy, tap.neg_x ? fneg(rx) : rx);
+                                float dy = fmad(tap.fused_y, tap.swap ? ty : tx, tap.neg_y ? fneg(ry) : ry);
+                                float u = fmad(tap.r, dx, sm_u);
+                                float v = fmad(tap.r, dy, sm_v);
                                 float d_s = tex(e_0_360).SampleLevel(samp_2, float2(u, v), 0.0f).x;
-                                float cmp_z = fmad(fneg(tap.z), dz_scale, sm_z);
+                                float cmp_z = fmad(fneg(tap.r), dz_scale, sm_z);
                                 bool hit = (cmp_z > d_s);
                                 if (hit)
                                     hit_mask |= (1u << k);
@@ -1521,10 +1516,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                                 pos_u = fadd(pos_u, step_u);
                                 pos_v = fadd(pos_v, step_v);
                                 pos_z = fadd(pos_z, step_z);
-                                step_u = fmul(step_u, step_scale);
-                                step_v = fmul(step_v, step_scale);
-                                step_z = fmul(step_z, step_scale);
-                                step_t = fmul(step_t, step_scale);
+                                step_u = mul_legacy(step_u, step_scale);
+                                step_v = mul_legacy(step_v, step_scale);
+                                step_z = mul_legacy(step_z, step_scale);
+                                step_t = mul_legacy(step_t, step_scale);
                             }
                             float su = fmad(step_u, jitter, pos_u);
                             float sv = fmad(step_v, jitter, pos_v);
@@ -1590,16 +1585,43 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             [loop]
             for (uint step = 4u; step < 12u; ++step)
             {
-                pos_u = fadd(pos_u, step_u);
-                pos_v = fadd(pos_v, step_v);
-                pos_z = fadd(pos_z, step_z);
-                step_u = fmul(step_u, cs_scale);
-                step_v = fmul(step_v, cs_scale);
-                step_z = fmul(step_z, cs_scale);
-                step_t = fmul(step_t, cs_scale);
-                float su = fmad(step_u, cs_jitter, pos_u);
-                float sv = fmad(step_v, cs_jitter, pos_v);
-                float sz = fmad(step_z, cs_jitter, pos_z);
+                float su, sv, sz;
+                if (!mode1 && (step == 11u))
+                {
+                    // The last step outside the probe mode (0x3b4c..0x3b80, 0x3c0c): the console keeps the step
+                    // before's place and step and samples at place + (step + (scale * jitter) * step), the product
+                    // fused. The same point as the other steps' form, rounded otherwise.
+                    float js = mul_legacy(cs_scale, cs_jitter);
+                    su = fadd(fmad(js, step_u, step_u), pos_u);
+                    sv = fadd(fmad(js, step_v, step_v), pos_v);
+                    sz = fadd(fmad(js, step_z, step_z), pos_z);
+                    step_t = mul_legacy(step_t, cs_scale);
+                }
+                else
+                {
+                    pos_u = fadd(pos_u, step_u);
+                    pos_v = fadd(pos_v, step_v);
+                    pos_z = fadd(pos_z, step_z);
+                    if (mode1)
+                    {
+                        // The probe mode's tail scales by a plain multiply (0x3f90..0x4664).
+                        step_u = fmul(cs_scale, step_u);
+                        step_v = fmul(cs_scale, step_v);
+                        step_z = fmul(cs_scale, step_z);
+                        step_t = fmul(cs_scale, step_t);
+                    }
+                    else
+                    {
+                        // Outside it, a legacy one (0x34b0..0x3ac4), as the steps before the barrier.
+                        step_u = mul_legacy(step_u, cs_scale);
+                        step_v = mul_legacy(step_v, cs_scale);
+                        step_z = mul_legacy(step_z, cs_scale);
+                        step_t = mul_legacy(step_t, cs_scale);
+                    }
+                    su = fmad(step_u, cs_jitter, pos_u);
+                    sv = fmad(step_v, cs_jitter, pos_v);
+                    sz = fmad(step_z, cs_jitter, pos_z);
+                }
                 float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
                 float contrib = eval_contact_step(
                     samp, sz, step_t, cs_thick_scale, s55_zbias,

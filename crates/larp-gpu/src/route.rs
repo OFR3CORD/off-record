@@ -296,6 +296,72 @@ struct Run {
     camera: Option<(u64, [u8; 8], [u8; FRAME_LEN])>,
     samples: Vec<(u32, f32)>,
     last_present: Option<Instant>,
+    /// The picture stops ([`Shots`]).
+    shots: Shots,
+}
+
+/// `LARP_BENCH_SHOTS=<s>,<s>,...` (route seconds, any order): at each the flight stops with the
+/// camera exactly at that second's place of the route for [`Shots::HOLD_S`] (the route's clock
+/// stands meanwhile), and half way through the stop a frame is captured as at the capture key
+/// (`crate::capture::key`; needs `LARP_CAPTURE`). Two builds' shots of one second are then of
+/// the same place and heading, with the picture settled. Such a flight's frame times mean
+/// nothing: for pictures only.
+#[derive(Default)]
+struct Shots {
+    /// The seconds still to come, soonest last.
+    left: Vec<f64>,
+    /// The stop in hand: since when, and whether its frame was asked.
+    stop: Option<(Instant, bool)>,
+    /// The time stood so far, taken off the route's clock.
+    stood: f64,
+}
+
+impl Shots {
+    const HOLD_S: f64 = 2.0;
+
+    fn asked() -> Shots {
+        let mut left: Vec<f64> = std::env::var("LARP_BENCH_SHOTS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .filter(|s: &f64| s.is_finite() && *s > 0.0)
+            .collect();
+        left.sort_by(|a, b| b.total_cmp(a));
+        Shots { left, stop: None, stood: 0.0 }
+    }
+
+    /// The route's second at `flown` seconds since the flight began, and whether a frame is to be
+    /// captured now: the next stop's second while it stands.
+    fn at(&mut self, flown: f64, now: Instant) -> (f64, bool) {
+        let t = flown - self.stood;
+        let Some(&next) = self.left.last() else { return (t, false) };
+        match self.stop {
+            None if t < next => (t, false),
+            None => {
+                self.stop = Some((now, false));
+                (next, false)
+            }
+            Some((since, asked)) => {
+                let held = now.duration_since(since).as_secs_f64();
+                if held >= Self::HOLD_S {
+                    // (the clock goes on from the stop's second)
+                    self.stood = flown - next;
+                    self.stop = None;
+                    self.left.pop();
+                    return (next, false);
+                }
+                let ask = !asked && held >= Self::HOLD_S / 2.0;
+                if ask {
+                    self.stop = Some((since, true));
+                }
+                (next, ask)
+            }
+        }
+    }
+
+    fn standing(&self) -> bool {
+        self.stop.is_some()
+    }
 }
 
 impl Run {
@@ -314,6 +380,7 @@ impl Run {
             camera: None,
             samples: Vec::new(),
             last_present: None,
+            shots: Shots::asked(),
         }
     }
 }
@@ -436,9 +503,15 @@ fn advance(run: &mut Run, image: Option<u64>, present: bool, now: Instant) -> Op
     let (tgt, vel, t) = match run.phase {
         HOLDING_FIRST => (run.route.first(), [0.0; 3], 0.0),
         FLYING => {
-            let t = run.began.map_or(0.0, |b| now.duration_since(b).as_secs_f64());
+            let flown = run.began.map_or(0.0, |b| now.duration_since(b).as_secs_f64());
+            let (t, shoot) = run.shots.at(flown, now);
+            if shoot {
+                tracing::info!(route_s = t, "bench route: a picture stop's frame is captured (LARP_BENCH_SHOTS)");
+                crate::capture::key();
+            }
             let (p, v) = run.route.at(t);
-            (p, v, t)
+            // (standing at a picture stop: no velocity for the body to run ahead by)
+            (p, if run.shots.standing() { [0.0; 3] } else { v }, t)
         }
         HOLDING_LAST => (run.route.at(end).0, [0.0; 3], end),
         _ => return None,
@@ -851,6 +924,31 @@ mod tests {
         let mut flying = Run::new(Route::parse(ROUTE, 0.0).unwrap(), how((1.0, 2.0)), t0);
         (flying.phase, flying.began) = (FLYING, Some(t0));
         assert_eq!(advance(&mut flying, None, false, t0 + ms(500)), None);
+    }
+
+    #[test]
+    fn a_picture_stop_holds_the_routes_second_and_asks_one_frame() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + std::time::Duration::from_secs_f64(s);
+        let mut shots = Shots { left: vec![20.0, 10.0], stop: None, stood: 0.0 };
+        assert_eq!(shots.at(9.9, at(9.9)), (9.9, false));
+        // The stop begins at the first step past its second, exactly on it.
+        assert_eq!(shots.at(10.03, at(10.03)), (10.0, false));
+        assert!(shots.standing());
+        assert_eq!(shots.at(10.5, at(10.5)), (10.0, false));
+        // Half way through: one frame, once.
+        assert_eq!(shots.at(11.04, at(11.04)), (10.0, true));
+        assert_eq!(shots.at(11.5, at(11.5)), (10.0, false));
+        // The stop ends; the clock goes on from its second.
+        assert_eq!(shots.at(12.03, at(12.03)), (10.0, false));
+        assert!(!shots.standing());
+        let (t, shoot) = shots.at(13.03, at(13.03));
+        assert!((t - 11.0).abs() < 1e-9 && !shoot);
+        // The second stop, by the route's clock (20 s of route = 22.03 s flown).
+        let (t, _) = shots.at(22.5, at(22.5));
+        assert_eq!(t, 20.0);
+        // None asked: the clock as it is.
+        assert_eq!(Shots::default().at(5.0, at(5.0)), (5.0, false));
     }
 
     #[test]

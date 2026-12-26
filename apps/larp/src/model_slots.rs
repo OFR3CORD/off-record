@@ -610,7 +610,7 @@ pub fn model_slots(blake3_hex: &str, base: usize) {
         }
     }
     tracing::info!(
-        "model table: watched (a handle missing from it is told; LARP_MODEL_SLOTS_SKIP=1 leaves its item out: {});          the free catcher {} (on for the test channel; LARP_MODEL_SLOTS_WATCH=1/0 decides)",
+        "model table: watched (a handle missing from it is told; LARP_MODEL_SLOTS_SKIP=1 leaves its item out: {});          the free catcher {} (off unless LARP_MODEL_SLOTS_WATCH=1)",
         skip(),
         if watch::on() { "is on" } else { "is off" }
     );
@@ -625,7 +625,7 @@ pub fn model_slots(blake3_hex: &str, base: usize) {
 /// table is a caught free, kept with the writer's frames in [`CAUGHT`].
 /// The handler allocates nothing and takes no lock; the caught frees are
 /// told by the title's clear and by the lookup that finds a handle
-/// missing. `LARP_MODEL_SLOTS_WATCH=0` leaves the pool alone.
+/// missing. Only with `LARP_MODEL_SLOTS_WATCH=1`; else the pool is left alone.
 ///
 /// A system call writing into the pages fails while they are read-only
 /// (the pool's generations and the bytes sharing their first and last
@@ -660,18 +660,19 @@ mod watch {
     /// Caught frees kept (the first ones; later ones are counted).
     const KEPT: usize = 32;
 
-    /// On for the test channel (the launcher's `channel = test`), off for
-    /// main: a watched write costs a fault and a single step (about 5-10 us),
-    /// and frees come in bursts of thousands at loads and cutscene cuts.
-    /// `LARP_MODEL_SLOTS_WATCH=1` / `=0` decides instead.
+    /// Off unless asked for (`LARP_MODEL_SLOTS_WATCH=1`), on the test channel
+    /// too since 12-25: it only watches (the hang's cure is the flush's wait,
+    /// [`super::FLUSH`]), and a watched write costs a fault and a single step
+    /// (about 5-10 us) on the title's thread: 1.5 million in one evening, up
+    /// to 78,764 in half a minute.
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| match std::env::var("LARP_MODEL_SLOTS_WATCH") {
-            Ok(v) => v.trim() != "0",
-            // The launcher's choices next to the install's `bin`, read
-            // once for all that the test channel turns on.
-            Err(_) => larp_hle::channel::test(),
-        })
+        *ON.get_or_init(|| asked(std::env::var("LARP_MODEL_SLOTS_WATCH").ok().as_deref()))
+    }
+
+    /// What `LARP_MODEL_SLOTS_WATCH` says: not set or `0` is off.
+    fn asked(value: Option<&str>) -> bool {
+        value.is_some_and(|v| v.trim() != "0")
     }
 
     fn pool_id() -> u8 {
@@ -1020,6 +1021,13 @@ mod watch {
     mod tests {
         use super::*;
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, VirtualAlloc};
+
+        #[test]
+        fn the_free_catcher_runs_only_when_asked_for() {
+            assert!(!asked(None));
+            assert!(!asked(Some("0")) && !asked(Some(" 0 ")));
+            assert!(asked(Some("1")));
+        }
 
         #[test]
         fn a_write_to_the_generations_is_stepped_counted_and_guarded_again() {

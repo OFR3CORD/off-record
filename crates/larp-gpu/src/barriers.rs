@@ -418,6 +418,23 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+/// As [`read_first`], for a shader of the layer's that reads the first subresource of
+/// `texture` inside a list (`crate::dlss::nanwho`): the two barriers around the read where
+/// the list's last use (`last`, a legacy state) left it as a target or in unordered access,
+/// `Some(None)` where that use reads it through a shader's view already, None for any other
+/// use (a copy, a resolve, a depth plane), in which it is not read. `last` is what
+/// `HostList::last_use` gives: the state of a use that writes, one class for every read.
+pub(crate) fn shader_read(texture: &ID3D12Resource, last: u32) -> Option<Option<[Texture; 2]>> {
+    let layout = match last {
+        0x4 => LAYOUT_RENDER_TARGET,
+        0x8 => LAYOUT_UNORDERED_ACCESS,
+        // (a list notes every read as one class, `crate::host::TEXTURE_READ`)
+        crate::host::TEXTURE_READ | 0x40 | 0x80 | 0xc0 => return Some(None),
+        _ => return None,
+    };
+    Some(Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_SHADER_RESOURCE)))
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own already known as a command list 7 (nothing for
 /// none): `LARP_HOT_BARRIERS` ([`record_on`]) and DLSS Ray Reconstruction's
@@ -1353,6 +1370,60 @@ fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], texture
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Whether a title call `(count, groups)` may give memory another use, so that the
+/// bottom-level builds held back on the list (`crate::rt::flush_bottoms`) must be recorded
+/// before it. Resources of the title's may share memory, on the host too where the alias
+/// pool does (`crate::cardmem::share_pool`: a card with a small budget): the title's scratch
+/// buffer of a build may be a render target after this call, and a build recorded behind it
+/// would write into that target.
+///
+/// `false` only where every entry orders nothing but shaders' reads and unordered access (or
+/// any access, COMMON) of a resource that stays what it is: a buffer's entry with both syncs
+/// named, a texture's that also keeps its layout and does not discard. That is what the
+/// title puts between two of its build calls, and the batch orders it itself. Everything
+/// else is `true`: a texture that changes its layout, leaves the undefined one or is
+/// discarded, an entry from or to no access or no sync (a use that begins or ends), any
+/// other access, and a call or group that cannot be read.
+fn begins_a_use(count: u32, groups: *const u8) -> bool {
+    let builds = |sync: [u32; 2], access: [u32; 2]| {
+        !sync.contains(&SYNC_NONE) && (access[0] | access[1]) & !(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE) == 0
+    };
+    if count == 0 {
+        return false;
+    }
+    if groups.is_null() || count > MOST_GROUPS {
+        return true;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().any(|group| {
+        if group.count == 0 {
+            return false;
+        }
+        if group.records.is_null() || group.count > MOST_RECORDS {
+            return true;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                records.iter().any(|r| !builds(r.sync, r.access))
+            }
+            GROUP_TEXTURE => {
+                // SAFETY: the group holds `count` texture barriers.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+                records.iter().any(|r| {
+                    !builds(r.sync, r.access)
+                        || r.layout[0] != r.layout[1]
+                        || r.layout[0] == LAYOUT_UNDEFINED
+                        || r.flags & FLAG_DISCARD != 0
+                })
+            }
+            _ => true,
+        }
+    })
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1362,6 +1433,11 @@ fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], texture
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    // (bottom-level builds held back on this list go before memory gets another use:
+    // `crate::rt::between`. Looked at only while some are held or counted.)
+    if crate::rt::open(list) && begins_a_use(count, groups) {
+        crate::rt::between(list, crate::rt_tune::Between::Barrier);
+    }
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -2975,6 +3051,66 @@ mod tests {
         assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_dispatch("577248728544d74b").is_none());
         assert!(Wait::after_dispatch("").is_none());
+    }
+
+    /// What ends a batch of held bottom-level builds ([`begins_a_use`]): an entry that may give
+    /// memory another use does, in any group of the call; one that orders shaders' reads and
+    /// unordered access of a resource that stays what it is does not.
+    #[test]
+    fn an_entry_that_may_give_memory_another_use_is_told_from_an_order() {
+        let buffer = |sync, access| {
+            let r = BufferRecord { sync, access, resource: 0, offset: 0, size: u64::MAX };
+            begins_a_use(1, std::ptr::from_ref(&Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&r).cast() }).cast())
+        };
+        let (written, read) = (ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
+        let compute = [SYNC_COMPUTE_SHADING; 2];
+        assert!(!buffer(compute, [written, read]));
+        assert!(!buffer(compute, [written, written]));
+        assert!(!buffer(compute, [read, written]));
+        assert!(!buffer([SYNC_ALL; 2], [ACCESS_COMMON; 2]));
+        // A use that begins or ends, or is none of the builds'.
+        assert!(buffer([SYNC_NONE, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS, written]));
+        assert!(buffer([SYNC_COMPUTE_SHADING, SYNC_NONE], [written, ACCESS_NO_ACCESS]));
+        assert!(buffer([SYNC_COMPUTE_SHADING, SYNC_NONE], [written, ACCESS_COMMON]));
+        assert!(buffer([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, read]));
+        assert!(buffer([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [written, ACCESS_INDIRECT_ARGUMENT]));
+
+        let texture = |layout, access, flags| TextureRecord {
+            sync: compute,
+            access,
+            layout,
+            resource: 0,
+            sub: [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+            flags,
+            _pad: 0,
+        };
+        let one = |r: TextureRecord| {
+            begins_a_use(1, std::ptr::from_ref(&Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&r).cast() }).cast())
+        };
+        let ua = LAYOUT_UNORDERED_ACCESS;
+        assert!(!one(texture([ua, ua], [written, written], 0)));
+        assert!(one(texture([ua, ua], [written, written], FLAG_DISCARD)));
+        assert!(one(texture([LAYOUT_UNDEFINED, ua], [ACCESS_NO_ACCESS, written], FLAG_DISCARD)));
+        assert!(one(texture([LAYOUT_UNDEFINED, LAYOUT_UNDEFINED], [written, written], 0)));
+        assert!(one(texture([ua, LAYOUT_SHADER_RESOURCE], [written, read], 0)));
+        assert!(one(texture([ua, LAYOUT_RENDER_TARGET], [written, ACCESS_RENDER_TARGET], 0)));
+
+        // The one entry that does, last in the second group.
+        let order = BufferRecord { sync: compute, access: [written, read], resource: 0, offset: 0, size: u64::MAX };
+        let textures = [texture([ua, ua], [written, written], 0), texture([LAYOUT_UNDEFINED, ua], [written, written], 0)];
+        let groups = |n| {
+            [
+                Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&order).cast() },
+                Group { kind: GROUP_TEXTURE, count: n, records: textures.as_ptr().cast() },
+            ]
+        };
+        assert!(!begins_a_use(2, groups(1).as_ptr().cast()));
+        assert!(begins_a_use(2, groups(2).as_ptr().cast()));
+        // What cannot be read may be anything; nothing is nothing.
+        assert!(begins_a_use(1, std::ptr::null()));
+        assert!(begins_a_use(1, std::ptr::from_ref(&Group { kind: 7, count: 1, records: std::ptr::from_ref(&order).cast() }).cast()));
+        assert!(begins_a_use(1, std::ptr::from_ref(&Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::null() }).cast()));
+        assert!(!begins_a_use(0, std::ptr::null()));
     }
 
     /// The clears of a barrier's range: each named subresource once (each

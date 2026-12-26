@@ -82,6 +82,8 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
+    /// The census of console waves cut in two (`emit::census`): programs by verdict and form.
+    waves: BTreeMap<(emit::census::Verdict, &'static str), usize>,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -151,6 +153,9 @@ impl Tally {
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
+        for (k, n) in other.waves {
+            *self.waves.entry(k).or_default() += n;
+        }
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -187,6 +192,11 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // `LARP_HOST_WAVE_ROWS=1`: translate as for a card found to lay one-row compute groups
+    // out as rows of 32-lane waves (`LARP_WAVE_ROWS`; the runtime asks the card itself).
+    if host_wave_rows_from_env(std::env::var("LARP_HOST_WAVE_ROWS").ok().as_deref()) {
+        larp_shader::emit::wave_rows::set_host_wave_rows(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -305,6 +315,9 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    for ((verdict, form), n) in &t.waves {
+        println!("waves        {n:>5} {} as {form}", verdict.name());
+    }
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -497,6 +510,30 @@ fn translate_program(
                                 ));
                             }
                         }
+                        // The census of console waves cut in two (`emit::census`): one line a
+                        // program with `--list`, and the tally by verdict and form.
+                        let waves = emit::census::Report::unpack(shader.waves);
+                        if waves.form != emit::census::Form::None {
+                            *t.waves.entry((waves.verdict(), waves.form.name())).or_default() += 1;
+                            if t.list {
+                                t.lines.push(format!(
+                                    "{} {:?}  waves {} dxil={} lds={} threads={:?} meetings={:?}",
+                                    example(),
+                                    p.stage,
+                                    waves.text(),
+                                    &blake3::hash(&shader.dxil).to_hex()[..8],
+                                    match p.io {
+                                        larp_shader::native::StageIo::Cs(cs) => cs.lds_bytes(),
+                                        _ => 0,
+                                    },
+                                    match p.io {
+                                        larp_shader::native::StageIo::Cs(cs) => cs.threads,
+                                        _ => [0; 3],
+                                    },
+                                    shader.lds_meetings
+                                ));
+                            }
+                        }
                         let [made, left] = shader.lds_meetings;
                         if made + left > 0 {
                             t.lds_split += 1;
@@ -509,7 +546,7 @@ fn translate_program(
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
-                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader, true));
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {
@@ -537,7 +574,7 @@ fn translate_program(
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            shader_replace::apply(hash, stage, &mut shader, true).map(|file| (shader, file))
         });
         match replaced {
             Some((shader, file)) => {
@@ -575,6 +612,16 @@ fn check(
             label(),
             shader.slot_views
         ));
+    }
+    // The table constant views the translation reads through root SRVs of their own, in the
+    // words a replacement's source names them with (`shaders/replace/table_constants.hlsli`).
+    if t.list && !shader.direct_constants.is_empty() {
+        let views: Vec<String> = shader
+            .direct_constants
+            .iter()
+            .map(|d| format!("LARP_DIRECT_VIEW({}, {}, {}, {});", d.root_slot, d.table_param, d.entry, d.end))
+            .collect();
+        t.lines.push(format!("{}  reads constant views through root SRVs of their own: {}", label(), views.join(" ")));
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
@@ -830,6 +877,25 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// as other LARP switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
+}
+
+/// `LARP_HOST_WAVE_ROWS`: only `1` (the spaces around it left out) stands for a card's yes.
+fn host_wave_rows_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
+#[cfg(test)]
+mod host_wave_rows_tests {
+    use super::host_wave_rows_from_env;
+
+    #[test]
+    fn only_one_is_a_yes() {
+        assert!(host_wave_rows_from_env(Some("1")) && host_wave_rows_from_env(Some(" 1\r\n")));
+        // The control: unset, empty, off values and anything else leave the barrier form.
+        for value in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("11"), Some("yes")] {
+            assert!(!host_wave_rows_from_env(value), "{value:?}");
+        }
+    }
 }
 
 #[cfg(test)]

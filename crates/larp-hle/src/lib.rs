@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod first_speed;
 pub mod firstperson;
 pub mod hdr_calibration;
 pub mod impulse;
@@ -45,6 +46,7 @@ pub mod scripthook;
 pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
+pub mod titlemenu;
 pub mod trainer;
 pub mod vehicle;
 
@@ -72,6 +74,7 @@ pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
+pub use larp_gpu::heapsplit;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
 #[cfg(feature = "diagnostics")]

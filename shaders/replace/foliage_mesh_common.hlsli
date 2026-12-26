@@ -39,6 +39,22 @@ static const float INV_2PI    = 0.159154937f;
 static const float INV_2_24   = 5.96046448e-08f;
 static const float INV_2_23   = 1.1920929e-07f;
 
+// A byte or short of a vertex stream as the console's buffer formats convert it: the float nearest
+// n / d (as mesh_common.hlsli's `quotient`, proven for every value there). The product with 1 / d is
+// one float off for 126 of the 256 bytes and 768 of the 32,768 sizes of a short; that matters
+// beyond the last place where the bits themselves are used: the green of a vertex seeds its leaf's
+// flutter, so those leaves would flutter in another phase than on the console.
+// (The bytes of an instance's words are not formats: the console itself multiplies them by INV_255.)
+float stream_norm(float n, float d, float reciprocal)
+{
+    precise float q = n * reciprocal;
+    precise float remainder = mad(-q, d, n);
+    precise float corrected = mad(remainder, reciprocal, q);
+    return corrected;
+}
+float stream_unorm8(uint n) { return stream_norm(float(n), 255.0f, INV_255); }
+float stream_snorm16(int n) { return stream_norm(float(max(n, -32767)), 32767.0f, INV_32767); }
+
 // Cantilever beam polynomial LUT (8 bending profiles x 4 coefficients):
 //   disp(s)  = c2 * s^2 + c4 * s^4
 //   slope(s) = (d1 * s + d3 * s^3) / branchLen
@@ -1076,7 +1092,7 @@ void main(
     if ((vbDesc0.y & 15u) == 6u)
     {
         uint c = vb.Load(colAddr);
-        vtxCol = float3(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u) * INV_255;
+        vtxCol = float3(stream_unorm8(c & 255u), stream_unorm8((c >> 8) & 255u), stream_unorm8((c >> 16) & 255u));
     }
     else
     {
@@ -1085,7 +1101,7 @@ void main(
     uint branchIdx = uint(mad(255.0f, vtxCol.x, 0.5f));
 
     uint  alphaDesc = vb.Load(48u);
-    float vtxAlpha  = float(vb.Load(vb_addr(alphaDesc, vbIdx)) >> 24) * INV_255;
+    float vtxAlpha  = stream_unorm8(vb.Load(vb_addr(alphaDesc, vbIdx)) >> 24);
 
     uint   uvAddr = vb_addr(vbDesc0.w, vbIdx);
     float2 uv;
@@ -1097,7 +1113,7 @@ void main(
     {
         uint p = vb.Load(uvAddr);
         int2 s16 = int2(int(p << 16) >> 16, int(p) >> 16);
-        uv = max(float2(s16) * INV_32767, -1.0f) * uvScale;
+        uv = float2(stream_snorm16(s16.x), stream_snorm16(s16.y)) * uvScale;
     }
 
     // 4-bone linear blend skinning (skinned variant only)
@@ -1111,7 +1127,7 @@ void main(
         uint wDesc = vb.Load(24u);
         uint iDesc = vb.Load(32u);
         uint wRaw  = vb.Load(vb_addr(wDesc, vbIdx));
-        float4 bw  = float4(wRaw & 255u, (wRaw >> 8) & 255u, (wRaw >> 16) & 255u, wRaw >> 24) * INV_255;
+        float4 bw  = float4(stream_unorm8(wRaw & 255u), stream_unorm8((wRaw >> 8) & 255u), stream_unorm8((wRaw >> 16) & 255u), stream_unorm8(wRaw >> 24));
 
         uint4 bi;
         if ((iDesc & 15u) == 5u)

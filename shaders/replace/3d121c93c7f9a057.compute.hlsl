@@ -749,10 +749,24 @@ void comp_main()
                                 uint _816;
                                 uint _817;
                                 uint _818;
+                                _810 = false;
+                                _811 = 0.0f;
+                                _812 = false;
+                                _813 = 0.0f;
+                                _814 = 0.0f;
+                                _815 = 0u;
+                                _816 = 0u;
+                                _817 = 0u;
+                                _818 = 0u;
                                 if (_767)
                                 {
-                                    uint _796 = _736.CommittedStatus();
                                     float _798 = _736.CommittedRayT();
+                                    _810 = _736.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                    _811 = _798;
+                                }
+                                [branch]
+                                if (_810)
+                                {
                                     bool _799 = _736.CommittedTriangleFrontFace();
                                     float2 _801 = _736.CommittedTriangleBarycentrics();
                                     float2 _803 = _736.CommittedTriangleBarycentrics();
@@ -760,8 +774,6 @@ void comp_main()
                                     uint _806 = _736.CommittedInstanceIndex();
                                     uint _807 = _736.CommittedGeometryIndex();
                                     uint _809 = _736.CommittedPrimitiveIndex();
-                                    _810 = _796 == 1u;
-                                    _811 = _798;
                                     _812 = _799;
                                     _813 = _801.x;
                                     _814 = _803.y;
@@ -769,18 +781,6 @@ void comp_main()
                                     _816 = _806;
                                     _817 = _807 << 8u;
                                     _818 = _809;
-                                }
-                                else
-                                {
-                                    _810 = false;
-                                    _811 = 0.0f;
-                                    _812 = false;
-                                    _813 = 0.0f;
-                                    _814 = 0.0f;
-                                    _815 = 0u;
-                                    _816 = 0u;
-                                    _817 = 0u;
-                                    _818 = 0u;
                                 }
                                 uint _824 = _810 ? _817 : 0u;
                                 uint _828 = uint(_810);

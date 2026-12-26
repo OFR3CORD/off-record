@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -699,11 +699,36 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         // SAFETY: as above.
+        if unsafe { code_is_gone(&*info) } {
+            // The game is closing with mods: the thread stops here. Returns at once in every other case.
+            larp_core::leaving::fault();
+        }
+        // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// A thread went on in a library that is not mapped any more: it slept or waited in there. Such a stack
+/// cannot be walked, since the unwind tables went with the code; Windows finds no handler and ends the
+/// process without asking the unhandled-exception filter ([`report_unhandled`]). A call to a bad
+/// address is not that: its return address lies on top of the stack, and the caller may have a handler
+/// (a script loader guards what it calls that way).
+///
+/// # Safety
+/// `info` holds the record and context of an exception being dispatched.
+unsafe fn code_is_gone(info: &EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the caller's promise.
+    let (record, context) = unsafe { (&*info.ExceptionRecord, &*info.ContextRecord) };
+    const EXECUTE: usize = 8;
+    let mut top = [0u8; 8];
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == EXECUTE
+        && module_of(record.ExceptionInformation[1]).is_none()
+        && !(read_own_memory(context.Rsp, &mut top) && module_of(u64::from_le_bytes(top) as usize).is_some())
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -731,6 +756,8 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // A closing game with mods: no crash of it.
+    larp_core::leaving::fault();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
     // The log writer thread may still hold the last lines before the crash
@@ -1158,13 +1185,107 @@ fn register(context: &CONTEXT, n: u8) -> u64 {
     }
 }
 
+/// More than the largest stack frame of the title's code (393,352 bytes, at +0x3ec5190): what stands
+/// behind a stack's copy for [`unwind_copy`], all zeros and never written. (Of a run's 130 modules read
+/// 12-25, one has a larger frame: the driver's shader compiler, `nvgpucomp64.dll`, 792,552 bytes.
+/// [`frame_reach`] is what ends the walk before any of them reads past the copy; this stands behind it.)
+pub(crate) const COPY_SLACK: usize = 512 << 10;
+
+/// How far above its base (`rsp`, or what the frame register says) undoing the function whose unwind
+/// data `entry` of `image` names can read a stack: its pushes, allocations and return address, and the
+/// registers it saved, of all its chained parts. `None` where the data are of a kind not known here.
+///
+/// # Safety
+/// `entry` is a function table entry of `image`, which is mapped.
+unsafe fn frame_reach(image: usize, entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY) -> Option<usize> {
+    // SAFETY: the caller's.
+    let mut info = unsafe { (*entry).Anonymous.UnwindInfoAddress } as usize;
+    let (mut grown, mut saved) = (0usize, 0usize);
+    for _ in 0..32 {
+        // (An entry that stands for another one.)
+        if info == 0 || info & 1 != 0 {
+            return None;
+        }
+        let at = (image + info) as *const u8;
+        // SAFETY: the unwind information of a function of `image`: a head of four bytes, then the codes
+        // it counts, two bytes each, an even number of them, then the chained entry its flags tell of.
+        unsafe {
+            let (kind, codes) = (at.read(), usize::from(at.add(2).read()));
+            if !matches!(kind & 7, 1 | 2) {
+                return None;
+            }
+            let word = |i: usize| if i < codes { usize::from(at.add(4 + 2 * i).cast::<u16>().read_unaligned()) } else { 0 };
+            let double = |i: usize| word(i) | word(i + 1) << 16;
+            let mut i = 0;
+            while i < codes {
+                let (code, more) = (word(i) >> 8 & 15, word(i) >> 12);
+                i += match (code, more) {
+                    // A push.
+                    (0, _) => {
+                        grown += 8;
+                        1
+                    }
+                    // An allocation: in eighths, or whole.
+                    (1, 0) => {
+                        grown += word(i + 1) * 8;
+                        2
+                    }
+                    (1, _) => {
+                        grown += double(i + 1);
+                        3
+                    }
+                    (2, _) => {
+                        grown += more * 8 + 8;
+                        1
+                    }
+                    // The frame register is set.
+                    (3, _) => 1,
+                    // A register saved, near and far; the same of a vector.
+                    (4, _) => {
+                        saved = saved.max(word(i + 1) * 8 + 8);
+                        2
+                    }
+                    (5, _) => {
+                        saved = saved.max(double(i + 1) + 8);
+                        3
+                    }
+                    (6, _) => 2,
+                    (7, _) => 3,
+                    (8, _) => {
+                        saved = saved.max(word(i + 1) * 16 + 16);
+                        2
+                    }
+                    (9, _) => {
+                        saved = saved.max(double(i + 1) + 16);
+                        3
+                    }
+                    // What the processor pushes at an interrupt.
+                    (10, _) => {
+                        grown += 48;
+                        1
+                    }
+                    _ => return None,
+                };
+            }
+            if kind >> 3 & 4 == 0 {
+                return Some((grown + 8).max(saved));
+            }
+            let chained = at.add(4 + 2 * codes.next_multiple_of(2)).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>().read_unaligned();
+            info = chained.Anonymous.UnwindInfoAddress as usize;
+        }
+    }
+    None
+}
+
 /// [`walk_frames`] over a copy of a thread's stack: `copy` holds the bytes
-/// from `context.Rsp` up (`len` of them, then zeros), taken while the
+/// from `context.Rsp` up (`len` of them, then [`COPY_SLACK`]), taken while the
 /// thread was suspended. Every address the unwind data makes it read is
 /// then in the copy, never in a live stack the thread may have grown or
 /// left (walking live threads read reserved stack pages and faulted).
 /// Registers that point into the copied range are moved into the copy; a
-/// frame register that points elsewhere ends the walk.
+/// frame register that points elsewhere ends the walk, and so does a function
+/// whose frame does not lie in the copy whole ([`frame_reach`]): the unwinder
+/// reads a frame's far end at once, however large it is.
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
@@ -1201,8 +1322,11 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
             // SAFETY: as in `walk_frames`.
             let frame_register = unsafe {
                 let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
+                (info as *const u8).add(3).read()
             };
+            // The frame's base: `rsp`, or the frame register less what it was set above `rsp` by.
+            let (frame_register, above) = (frame_register & 0x0F, usize::from(frame_register >> 4) * 16);
+            let (mut base, mut lowest) = (rsp, rsp);
             if frame_register != 0 {
                 let register = match frame_register {
                     1 => &mut context.Rcx,
@@ -1223,14 +1347,20 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                 };
                 *register = moved(*register);
                 let at = *register as usize;
-                if at < buf_lo || at >= buf_hi {
+                if at < buf_lo + above || at >= buf_hi {
                     break;
                 }
+                // (Before the register is set, the unwinder goes by `rsp`.)
+                (base, lowest) = (rsp.max(at - above), rsp.min(at - above));
+            }
+            // SAFETY: as above, `entry` of `image`.
+            let reach = unsafe { frame_reach(image as usize, entry) };
+            if lowest < buf_lo || reach.is_none_or(|reach| reach > buf_hi - base) {
+                break;
             }
             let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy and
-            // its stack registers point into `copy`, whose zeros after `len`
-            // take reads past the frames copied.
+            // SAFETY: `entry` belongs to `image`; the context is our copy, and
+            // the function's whole frame lies in the bytes copied.
             unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,

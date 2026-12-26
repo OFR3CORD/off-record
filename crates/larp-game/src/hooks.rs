@@ -974,6 +974,41 @@ pub struct HeapEvents {
     /// the record's size.
     pub draw_record_at: usize,
     pub draw_record: usize,
+    /// How the title finds the heap's parts, for the split of it.
+    pub split: HeapSplit,
+}
+
+/// Where the title keeps the addresses of its graphics heap and what it
+/// makes of a pointer into it (`larp_gpu` `heapsplit`, `LARP_HEAP_SPLIT=1`).
+/// The heap is laid out by the function at +0x1E86440, which reserves the
+/// parts in one row and makes one buffer over them. These are all the
+/// places in the image that read the processor's address of the first part
+/// (`parts`), but for the teardown and five functions that hand the
+/// difference to `ExecuteIndirect` with that buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct HeapSplit {
+    /// `transient_pool_init(base, pages, page size)`: the last step of
+    /// setting the heap up, called once by the renderer's init with the
+    /// address of the first part; it stores the pool's base and nothing is
+    /// written into the heap before it. (The frame heaps and pools take the
+    /// other two parts' addresses from `parts` right after the init.)
+    pub pool_init: Function,
+    /// `heap_offset(pointer) -> pointer - parts[0]`: three instructions.
+    pub offset: Function,
+    /// `ctx_bind_constants(ctx, slot, pointer, bytes)`, graphics and
+    /// compute: `set(ctx, slot, parts[0], u32(pointer - parts[0]), bytes)`.
+    /// They pass the processor's address where the other callers of `set`
+    /// pass the card's.
+    pub bind: [Function; 2],
+    /// Offsets in the image of those two `set` functions: a constant view of
+    /// `bytes` at `base + offset` for the slot.
+    pub set: [usize; 2],
+    /// Offsets in the image of the variables: the card's address of the
+    /// heap; the processor's of its three parts (written once, all from the
+    /// one reservation), and the parts' bytes.
+    pub card: usize,
+    pub parts: usize,
+    pub bytes: usize,
 }
 
 /// The instance lists a view's finish job fills on the CPU
@@ -1589,6 +1624,19 @@ mod record_pool_tests {
         let pool = h.heap_events.as_ref().expect("the supported build's heap events").record_pool;
         assert_eq!(pool.record, RECORD as usize);
         assert!(u64::from(RECORD_POOL_ENTRIES - 1) & !pool.index_mask == 0);
+    }
+
+    /// The heap's offset is counted from the first part's address, and the variables lie one
+    /// after the other: the card's address, the parts', two others, the parts' bytes.
+    #[test]
+    fn the_heaps_offset_reads_the_first_parts_address() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the supported build");
+        let s = h.heap_events.as_ref().expect("the supported build's heap events").split;
+        let f = &s.offset;
+        let [at] = *f.rip_relative else { panic!("one address") };
+        let aimed = i32::from_le_bytes(f.entry[at..at + 4].try_into().expect("four bytes"));
+        assert_eq!((f.rva + at + 4).wrapping_add_signed(aimed as isize), s.parts);
+        assert_eq!([s.parts - s.card, s.bytes - s.parts], [8, 40]);
     }
 }
 
@@ -2411,6 +2459,25 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+        split: HeapSplit {
+            // push rsi, rdi, rbx; sub rsp, 20h.
+            pool_init: Function { rva: 0x247_AC20, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            // mov rax, rcx; sub rax, [rip+...] (parts[0]), RIP-relative.
+            offset: Function {
+                rva: 0x4DA_8E10,
+                entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x26, 0x63, 0x83, 0x02],
+                rip_relative: &[6],
+            },
+            bind: [
+                // sub rsp, 28h; mov rax, r8.
+                Function { rva: 0x4DA_8E40, entry: &[0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0xC0], rip_relative: &[] },
+                Function { rva: 0x4E6_CDF0, entry: &[0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0xC0], rip_relative: &[] },
+            ],
+            set: [0x4DA_8E70, 0x4E6_D0A0],
+            card: 0x75D_F138,
+            parts: 0x75D_F140,
+            bytes: 0x75D_F168,
+        },
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.

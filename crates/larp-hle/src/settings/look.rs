@@ -183,7 +183,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+sun_shadow_rays", "+fuller_reflections", "+graphics_preset"]),
         ],
     ),
     (
@@ -1698,8 +1698,7 @@ pub(super) fn show(s: &State) -> bool {
     if painter(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| painter(&v, w, h)));
-    true
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| painter(&v, w, h)))
 }
 
 // ---------------------------------------------------------------- painting

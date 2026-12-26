@@ -21,9 +21,69 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    /// The key of converter `id` at `version` for the input whose bytes are `parts` one
+    /// after another: what [`CacheKey::new`] gives for that converter and the whole input,
+    /// without the input put together.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(id.as_bytes());
+        h.update(&[0]);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
+        CacheKey(h.finalize())
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+}
+
+/// What [`Cache::get_or_convert`] was asked, as [`watch`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asked {
+    /// The converter's id and version.
+    pub id: &'static str,
+    pub version: u32,
+    /// The entry's key.
+    pub key: CacheKey,
+    /// The input's first 32 bytes (zeros past a shorter input's end), and its length.
+    pub head: [u8; 32],
+    pub input_len: usize,
+}
+
+thread_local! {
+    /// Whether this thread is inside [`watch`], and the last look-up it made there.
+    static WATCHED: std::cell::Cell<(bool, Option<Asked>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// Runs `f` and gives, with its result, the last look-up `f` made of any [`Cache`] on this
+/// thread ([`Cache::get_or_convert`]): none if it made none. For a caller that keeps a
+/// second store of the entries of a cache it does not key itself, and has to know under
+/// which key a look-up went.
+pub fn watch<R>(f: impl FnOnce() -> R) -> (R, Option<Asked>) {
+    let before = WATCHED.replace((true, None));
+    let out = f();
+    let (_, asked) = WATCHED.replace(before);
+    (out, asked)
+}
+
+fn note_asked(converter: &dyn Converter, input: &[u8], key: &CacheKey) {
+    if !WATCHED.get().0 {
+        return;
+    }
+    let mut head = [0u8; 32];
+    let n = input.len().min(32);
+    head[..n].copy_from_slice(&input[..n]);
+    WATCHED.set((
+        true,
+        Some(Asked { id: converter.id(), version: converter.version(), key: *key, head, input_len: input.len() }),
+    ));
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -50,6 +110,7 @@ impl Cache {
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
+        note_asked(converter, input, &key);
         let path = self.path_for(&key);
         let found = is_usable(&path);
         drop(looking);
@@ -318,6 +379,38 @@ mod tests {
         let path = cache.get_or_convert(&converter, b"race").unwrap();
         drop(holder.lock().unwrap().take());
         assert_eq!(std::fs::read(&path).unwrap(), published);
+    }
+
+    #[test]
+    fn a_watched_look_up_gives_its_key_and_the_inputs_head() {
+        let dir = TestDir::new();
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let input: Vec<u8> = (0..100u8).collect();
+        // Not watched: nothing is kept for a later watch.
+        dir.0.get_or_convert(&converter, b"before").unwrap();
+        let (path, asked) = watch(|| dir.0.get_or_convert(&converter, &input).unwrap());
+        let asked = asked.expect("the look-up inside the watch");
+        assert_eq!((asked.id, asked.version, asked.input_len), ("test.cache", 1, 100));
+        assert_eq!(asked.head[..], input[..32]);
+        assert_eq!(dir.0.path_for(&asked.key), path);
+        // The same key from the input's parts, and another for another split of other bytes.
+        assert_eq!(CacheKey::from_parts("test.cache", 1, &[&input[..7], &input[7..]]), asked.key);
+        assert_eq!(CacheKey::from_parts("test.cache", 1, &[&input[..]]), CacheKey::new(&converter, &input));
+        assert_ne!(CacheKey::from_parts("test.cache", 2, &[&input[..]]), asked.key);
+        assert_ne!(CacheKey::from_parts("test.cachf", 1, &[&input[..]]), asked.key);
+        // A hit is seen as well; a watch with no look-up gives none; a short input is padded.
+        let (_, hit) = watch(|| dir.0.get_or_convert(&converter, &input).unwrap());
+        assert_eq!(hit, Some(asked));
+        assert_eq!(watch(|| 7), (7, None));
+        let (_, short) = watch(|| dir.0.get_or_convert(&converter, b"abc").unwrap());
+        let short = short.unwrap();
+        assert_eq!((&short.head[..3], &short.head[3..], short.input_len), (&b"abc"[..], &[0u8; 29][..], 3));
+        // A watch inside a watch keeps the outer one's look-up.
+        let ((), outer) = watch(|| {
+            dir.0.get_or_convert(&converter, &input).unwrap();
+            assert_eq!(watch(|| ()).1, None);
+        });
+        assert_eq!(outer, Some(asked));
     }
 
     #[test]

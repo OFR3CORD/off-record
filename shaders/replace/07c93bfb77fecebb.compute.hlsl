@@ -20,14 +20,11 @@
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
-// Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 v) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every store
-// and read of it here: the value above the class, and the value itself, not its square root (no sqrt in a
-// store, no square after a read). The tiled lighting reads the byte as a plain visibility (byte / 255): the
-// console's layout breaks that into blocks, and a square root in the high bits is shown as sqrt(v) (a pixel 5%
-// lit as 22%, and its ray noise with it). The other six replacements of the same atlas take the same layout.
-// shortcut: the atlas' translated Checkerboard writer (e6ac855a4cddb16d, crates/larp-shader/src/emit/by_hash/code.rs)
-// still stores round(63 sqrt(v)) << 2, which a read here takes for v (the FullRes one, eb9a057a81d18c42, squares it).
+//
+// Departure from the console code (issue #2806; from Jaxe 6282ec2 by DexterZoo, GPL-3.0-or-later): the atlas the lighting
+// reads (table 1 +0x260) gets lit_byte of the title's byte, and the history (+0xe0, that atlas a frame on) is read
+// back through packed_byte; the denoisers' atlas (+0x240) keeps the title's byte. shadow_atlas_byte.hlsli says why.
+#include "shadow_atlas_byte.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _15973;
@@ -3780,12 +3777,12 @@ void comp_main(uint groupIndex)
                         bool _14191 = _14167 <= _14190;
                         uint _14192 = _14191 ? (1u + _14187) : _14187;
                         uint _14197 = (_14167 <= (_14191 ? (_14190 - _14167) : _14190)) ? (1u + _14192) : _14192;
-                        uint _14207 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x);
-                        float _14212 = float((_14207 >> 2u) & 255u);
+                        uint _14207 = packed_byte(asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x));
+                        float _14212 = float((63u & _14207) & 255u);
                         precise float _14213 = 0.01587301678955554962158203125f * _14212;
                         float _14216 = (_14212 == 0.0f) ? 0.0f : _14213;
-                        precise float _14220 = _14216; // the atlas holds the value itself: no square (the head's departure)
-                        _15970 = asuint(float((_14207 & 3u) & 255u));
+                        precise float _14220 = _14216 * _14216;
+                        _15970 = asuint(float(((_14207 >> 6u) & 3u) & 255u));
                         _15971 = asuint((_14216 == 0.0f) ? 0.0f : _14220);
                     }
                     else
@@ -4125,9 +4122,9 @@ void comp_main(uint groupIndex)
             uint _15235 = (_15199 <= WaveReadLaneFirst(_15227 ? (_15226 - _15199) : _15226)) ? (_15231 + 1u) : _15231;
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
-            float _15255 = asfloat((uint(mad(63.0f, (_15157 == 0.0f) ? 0.0f : _15161, 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
+            float _15255 = asfloat((((3u < _15166) ? 3u : _15166) << 6u) | uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = asfloat(lit_byte(asuint(_15255))).xxxx;
         }
     }
 }

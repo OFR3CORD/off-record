@@ -104,6 +104,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// The longest of them.
+    longest: u64,
     /// When an upload heap became completely free, cleared on reuse
     /// (`LARP_UPLOAD_HEAP_RETAIN`, [`second`]).
     empty_since: Option<u64>,
@@ -112,6 +114,43 @@ struct Heap {
 impl Heap {
     fn empty(&self) -> bool {
         self.free_bytes == HEAP
+    }
+
+    /// Whether a piece of `len` bytes can be cut from it (with no walk of its pieces).
+    fn fits(&self, len: u64) -> bool {
+        self.longest >= len
+    }
+
+    /// Cuts `len` bytes from the first free piece that long: their offset.
+    fn cut(&mut self, len: u64) -> Option<u64> {
+        let (&at, &n) = self.free.iter().find(|&(_, &n)| n >= len)?;
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        if n == self.longest {
+            self.longest = self.free.values().copied().max().unwrap_or(0);
+        }
+        self.free_bytes -= len;
+        self.empty_since = None;
+        Some(at)
+    }
+
+    /// `len` bytes at `at` free again, joined with the free pieces beside them.
+    fn join(&mut self, mut at: u64, mut len: u64) {
+        self.free_bytes += len;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(n) = self.free.remove(&(at + len)) {
+            len += n;
+        }
+        self.free.insert(at, len);
+        self.longest = self.longest.max(len);
     }
 }
 
@@ -153,15 +192,45 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> =
-    Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; 4]);
+/// A lock on a cache line of its own: a thread that takes one kind's does not take the line of
+/// another's from the thread that holds it.
+#[repr(align(64))]
+struct Apart<T>(Mutex<T>);
+
+/// The heaps of each kind, each kind under its own lock (`LARP_HEAP_LOCKS=0`: under [`ALL_KINDS`]
+/// too, one lock for all as before).
+/// Ported from larp-more-better PR #517 (d8710bc6) by xueyinsama, GPL-3.0-or-later.
+static POOLS: [Apart<Pool>; 4] =
+    [const { Apart(Mutex::new(Pool { heaps: Vec::new(), growth: Growth::Ready })) }; 4];
+static ALL_KINDS: Mutex<()> = Mutex::new(());
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+/// The heaps of one kind, locked.
+struct Locked {
+    pool: std::sync::MutexGuard<'static, Pool>,
+    _all: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl std::ops::Deref for Locked {
+    type Target = Pool;
+    fn deref(&self) -> &Pool {
+        &self.pool
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut Pool {
+        &mut self.pool
+    }
+}
+
+/// Locks the heaps of `kind`. No caller holds two kinds at a time.
+fn pool(kind: usize) -> Locked {
+    let _all = (!crate::perf_flags::heap_locks()).then(|| ALL_KINDS.lock().unwrap_or_else(|e| e.into_inner()));
+    Locked { pool: POOLS[kind].0.lock().unwrap_or_else(|e| e.into_inner()), _all }
 }
 
 // One heap creation per kind at a time, upload heaps made ahead, and a
@@ -196,7 +265,7 @@ fn request_growth(device: &ID3D12Device) {
         let work = move || {
             while rx.recv().is_ok() {
                 let _growth = GROWTH[Kind::Upload as usize].lock().unwrap_or_else(|e| e.into_inner());
-                let needed = needs_room(&pools()[Kind::Upload as usize]);
+                let needed = needs_room(&pool(Kind::Upload as usize));
                 if needed {
                     let _ = grow(&device, Kind::Upload, 0);
                 }
@@ -229,8 +298,7 @@ pub(crate) fn second() {
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
     {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = pool(Kind::Upload as usize);
         let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
         for slot in &mut pool.heaps {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, pressure)) {
@@ -279,15 +347,12 @@ fn retire_uploads(heaps: Vec<Heap>) {
 /// their bytes. Ported from jaxe ef06405 (MrEikka), GPL-3.0-or-later.
 pub(crate) fn trim_empty() -> (usize, u64) {
     let mut released = Vec::new();
-    {
-        let mut pools = pools();
-        for (kind, pool) in pools.iter_mut().enumerate() {
-            for slot in &mut pool.heaps {
-                if slot.as_ref().is_some_and(Heap::empty)
-                    && let Some(h) = slot.take()
-                {
-                    released.push((kind, h));
-                }
+    for kind in 0..POOLS.len() {
+        for slot in &mut pool(kind).heaps {
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                released.push((kind, h));
             }
         }
     }
@@ -327,30 +392,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let one = crate::perf_flags::heap_grow_one();
     let mut growth = None;
     loop {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         let fullest = pool
             .heaps
             .iter()
             .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+            .filter_map(|(i, h)| h.as_ref().filter(|h| h.fits(len)).map(|h| (h.free_bytes, i)))
+            .min();
+        if let Some((_, i)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
+            && let Some(at) = h.cut(len)
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            h.empty_since = None;
             let result = (h.heap.clone(), i, at);
-            let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
-            drop(pools);
+            let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(&pool);
+            drop(pool);
             if ahead {
                 request_growth(device);
             }
@@ -364,7 +419,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         // Look again after the wait: another take may have installed a
         // heap, or given a piece back, meanwhile.
-        drop(pools);
+        drop(pool);
         growth = Some(GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner()));
     }
     let made = grow(device, kind, len)?;
@@ -403,12 +458,11 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if len == 0 {
             return None;
         }
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         let previous = pool.growth;
         pool.growth = previous.failed(error, crate::host::now_ms());
         let state = pool.growth;
-        drop(pools);
+        drop(pool);
         if previous == Growth::Ready || (previous != state && state == Growth::Unsupported) {
             tracing::warn!(
                 kind = kind as usize,
@@ -435,10 +489,10 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         free,
         free_bytes: HEAP - len,
+        longest: HEAP - len,
         empty_since: (len == 0).then(crate::host::now_ms),
     };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
     }
@@ -464,25 +518,12 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload as usize && crate::perf_flags::upload_heap_retain();
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.join(at, len);
         if !h.empty() {
             return;
         }
@@ -694,9 +735,8 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// [`ALL`]'s order: heaps held, of them empty, their bytes and their free
 /// bytes.
 pub(crate) fn figures() -> [[u64; 4]; 4] {
-    let pools = pools();
     std::array::from_fn(|k| {
-        pools[k].heaps.iter().flatten().fold([0; 4], |[n, empty, bytes, free], h| {
+        pool(k).heaps.iter().flatten().fold([0; 4], |[n, empty, bytes, free], h| {
             [n + 1, empty + u64::from(h.empty()), bytes + HEAP, free + h.free_bytes]
         })
     })
@@ -705,7 +745,7 @@ pub(crate) fn figures() -> [[u64; 4]; 4] {
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = (0..POOLS.len()).map(|k| pool(k).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -736,5 +776,67 @@ mod tests {
         assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, false));
         assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, false));
         assert!(trim_upload(1, Some(20), 20, true));
+    }
+}
+
+#[cfg(test)]
+mod longest_tests {
+    use super::*;
+
+    /// Whatever is cut and given back, in any order: the longest free piece is known, a piece
+    /// that fits is found and one that does not is not, and the bytes add up.
+    #[test]
+    fn the_longest_free_piece_is_always_known() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        let made = unsafe {
+            D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device)
+        };
+        let Some(device) = made.ok().and(device) else { return };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: STEP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation. (The bookkeeping under test is of [`HEAP`] bytes; no buffer is placed.)
+        unsafe { device.CreateHeap(&desc, &mut heap) }.unwrap();
+        let mut h = Heap {
+            heap: heap.unwrap(),
+            free: BTreeMap::from([(0, HEAP)]),
+            free_bytes: HEAP,
+            longest: HEAP,
+            empty_since: None,
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..20_000 {
+            if taken.is_empty() || random(5) < 3 {
+                let most = if random(8) == 0 { 512 } else { 24 };
+                let len = (1 + random(most)) * STEP;
+                let fits = h.free.values().any(|&n| n >= len);
+                assert_eq!(h.fits(len), fits);
+                let first = h.free.iter().find(|&(_, &n)| n >= len).map(|(&at, _)| at);
+                assert_eq!(h.cut(len), first);
+                taken.extend(first.map(|at| (at, len)));
+            } else {
+                let (at, len) = taken.swap_remove(random(taken.len() as u64) as usize);
+                h.join(at, len);
+            }
+            assert_eq!(h.longest, h.free.values().copied().max().unwrap_or(0));
+            assert_eq!(h.free_bytes, h.free.values().sum::<u64>());
+            assert_eq!(h.free_bytes + taken.iter().map(|t| t.1).sum::<u64>(), HEAP);
+        }
+        for (at, len) in taken.drain(..) {
+            h.join(at, len);
+        }
+        assert!(h.empty() && h.free.len() == 1 && h.longest == HEAP);
     }
 }

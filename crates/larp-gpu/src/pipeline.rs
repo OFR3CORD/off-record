@@ -96,7 +96,8 @@ pub(crate) fn kept() -> [u64; 4] {
         KEPT[0].load(Relaxed),
         KEPT[1].load(Relaxed),
         KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
+        // (with `LARP_DROP_PROGRAMS`, also the code held apart from its translations now)
+        KEPT[3].load(Relaxed) + code::live_bytes(),
     ]
 }
 
@@ -145,6 +146,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Its code where `host.dxil` does not keep it for the run (`code`, `LARP_DROP_PROGRAMS`):
+    /// makers read it through [`Shader::code`], never from `host.dxil`.
+    pub(crate) code: code::Code,
 }
 
 impl Shader {
@@ -191,7 +195,7 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, false);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -201,6 +205,7 @@ impl Shader {
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
+                    waves_noted(&self.hash, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
                         && made + left > 0
@@ -263,7 +268,18 @@ impl Shader {
                         }
                     }
                 }
-                done.ok()
+                // (translated through the lists for a replacement that was then not applied: read
+                // again the same way)
+                let kind = if lists { code::Kind::Lists } else { code::Kind::Plain };
+                done.ok().map(|t| {
+                    let len = t.host.dxil.len() as u64;
+                    let t = settle(t, kind);
+                    if t.code.taken() {
+                        // Counted in `code` from here on, not among the code kept for the run.
+                        KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    t
+                })
             },
         )
     }
@@ -285,6 +301,9 @@ impl Shader {
                     return None;
                 }
                 let base = self.translated()?;
+                // (a replacement in its direct constants form: the variant is made for the plain
+                // form's interface, which has no root SRVs of constant views)
+                let base = if base.replaced && !base.host.direct_constants.is_empty() { self.lists_translated()? } else { base };
                 if base.replaced {
                     let Some(host) = crate::shader_replace::apply_quad(&self.hash, self.stage, &base.host) else {
                         tracing::warn!(
@@ -304,6 +323,7 @@ impl Shader {
                         stores_images: base.stores_images,
                         threads: base.threads,
                         replaced: true,
+                        code: code::Code::default(),
                     });
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
@@ -321,7 +341,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
+                        Some(settle(t, code::Kind::Quad))
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -342,11 +362,71 @@ impl Shader {
     /// 64 dwords (`host::bindings`).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            translate(&self.container, false, true)
+            let mut t = translate(&self.container, false, true)
                 .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
-                .ok()
+                .ok()?;
+            // A replaced program (whose replacement in use has the direct constants form, or
+            // this is never asked): its plain form, which reads through the lists too.
+            if crate::shader_replace::has(&self.hash, self.stage) {
+                t.replaced = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, true).is_some();
+                if !t.replaced {
+                    return None;
+                }
+            }
+            Some(settle(t, code::Kind::Lists))
         })
     }
+
+    /// The host code of `t`, one of this program's translations, for the time a pipeline is
+    /// made from it: `t`'s own, or with `LARP_DROP_PROGRAMS` what [`code`] holds of it, read
+    /// again when the sweep let go of it meanwhile: the code alone from the packed
+    /// translations (`crate::shader_pack::code`, one read of a file that is open), else the
+    /// whole translation as it was first read ([`cached_translation`]), else the program
+    /// translated anew ([`fresh_translation`]). `None` (said) only when the program
+    /// translated anew has another interface than the translation its binds use: no code
+    /// fits them, and the pipeline is not made (`make::Pending::make` keeps that answer
+    /// for the run, which is why a store's failure must not end here).
+    ///
+    /// Every making needs the code, also one loaded from its blob: the driver is given the
+    /// stages' code with the blob, and the blob's name hashes it (`blobs::name`; a hash kept
+    /// in its place would name every blob anew). So this read is on the thread that makes
+    /// the pipeline whenever the sweep let go of the code before.
+    pub(crate) fn code<'a>(&'a self, t: &'a Translated) -> Option<code::Held<'a>> {
+        // (`t.host.dxil` is empty: its code was taken out)
+        let quick =
+            |kind: code::Kind, len: usize| crate::shader_pack::code(&self.container, pack_kind(kind), &t.host, len);
+        let rest = |mut host: larp_shader::emit::HostShader| {
+            let code = std::mem::take(&mut host.dxil);
+            (code, host == t.host)
+        };
+        let whole = |kind: code::Kind| cached_translation(&self.container, kind).map(rest);
+        let fresh = |kind: code::Kind| fresh_translation(&self.container, kind).map(rest);
+        let source = code::Source { quick: &quick, whole: &whole, fresh: &fresh };
+        match t.code.held(&t.host.dxil, &source) {
+            Ok(held) => Some(held),
+            Err(e) => {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader: its code is not to be had again (the stores and a translation anew), the pipeline is \
+                     not made"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// With `LARP_DROP_PROGRAMS`, `t` with its code taken out of it into [`code`], to be let go
+/// between makings and read again as `kind`; a translation whose code is a replacement's is
+/// left whole (the shader cache does not hold that code), and so is every translation of a
+/// run with no shader cache folder (each read again would be a translation).
+fn settle(mut t: Translated, kind: code::Kind) -> Translated {
+    if code::on() && crate::shader_pack::has_dir() && !t.replaced && !t.host.dxil.is_empty() {
+        t.code = code::Code::take(&mut t.host.dxil, kind);
+    }
+    t
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -398,7 +478,9 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let t = first.translated()?;
+    let code = first.code(t)?;
+    let host = match larp_shader::emit::quad_mask_ps(&code) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -414,6 +496,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        code: code::Code::default(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -452,14 +535,54 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let kind = if quad_masked {
+        code::Kind::Quad
     } else if lists {
-        crate::shader_cache::host_shader_with_lists(container)?
+        code::Kind::Lists
     } else {
-        crate::shader_cache::host_shader(container)?
+        code::Kind::Plain
     };
+    let host = cached_translation(container, kind)?;
     Ok(native_half(host, programs))
+}
+
+/// The `kind` translation of `container`: from the packed translations
+/// (`crate::shader_pack`, `LARP_PACK_SHADERS`) when it is there, else from the shader cache,
+/// which translates what it does not have.
+fn cached_translation(container: &[u8], kind: code::Kind) -> Result<larp_shader::emit::HostShader, String> {
+    use crate::{shader_cache, shader_pack};
+    match kind {
+        code::Kind::Plain => shader_pack::host_shader(container, pack_kind(kind), || shader_cache::host_shader(container)),
+        code::Kind::Lists => {
+            shader_pack::host_shader(container, pack_kind(kind), || shader_cache::host_shader_with_lists(container))
+        }
+        code::Kind::Quad => {
+            shader_pack::host_shader(container, pack_kind(kind), || shader_cache::host_shader_quad_masked(container))
+        }
+    }
+}
+
+/// The `kind` translation of `container` made now, through no store: as
+/// `shader_cache::translation` makes it for a run without a cache folder (the screen
+/// effects left out of this program included).
+fn fresh_translation(container: &[u8], kind: code::Kind) -> Result<larp_shader::emit::HostShader, String> {
+    use larp_shader::emit;
+    let asked = emit::postfx_asked();
+    let strips = if asked.any() { emit::postfx_strips_for(container, asked) } else { asked };
+    emit::with_postfx_strips(strips, || match kind {
+        code::Kind::Plain => emit::translate(container),
+        code::Kind::Lists => emit::translate_with_lists(container),
+        code::Kind::Quad => emit::translate_quad_masked(container),
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn pack_kind(kind: code::Kind) -> crate::shader_pack::Kind {
+    match kind {
+        code::Kind::Plain => crate::shader_pack::Kind::Plain,
+        code::Kind::Lists => crate::shader_pack::Kind::Lists,
+        code::Kind::Quad => crate::shader_pack::Kind::Quad,
+    }
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -482,7 +605,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, code: code::Code::default() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1044,6 +1167,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
+mod code;
 mod crashguard;
 mod created;
 pub(crate) mod host;
@@ -1056,6 +1180,36 @@ pub(crate) mod table;
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
+    sweep_code();
+}
+
+/// Lets go of the code of the translations no pipeline was made from lately ([`code`],
+/// `LARP_DROP_PROGRAMS`); called by the host's sweep, once a second.
+///
+/// In small steps: a pass lets go of at most `code::SWEEP_MOST` codes, comes again a second
+/// later while more are idle, and frees what it let go after the last shard's lock is
+/// released (`shader_hashed` takes a shard for every shader the title creates; all of them
+/// are in the first without `LARP_HOT_PIPELINES`).
+fn sweep_code() {
+    let Some((now, idle)) = code::sweep_now() else { return };
+    let mut let_go = Vec::new();
+    'shards: for shard in &SHADERS {
+        let shaders = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for shader in shaders.iter().flat_map(|all| all.values()) {
+            for cell in [&shader.translated, &shader.quad, &shader.lists] {
+                if let Some(Some(t)) = cell.get() {
+                    let_go.extend(t.code.sweep(now, idle));
+                    if let_go.len() >= code::SWEEP_MOST {
+                        break 'shards;
+                    }
+                }
+            }
+        }
+    }
+    let more = let_go.len() >= code::SWEEP_MOST;
+    // Freed here, no lock held.
+    drop(let_go);
+    code::swept(now, more);
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -1118,6 +1272,11 @@ pub fn render_phases_hooked() {
     make::render_phases_hooked();
 }
 
+/// Whether this process is `off-record warm`, the pre-compile with no title (`make::warm_only`).
+pub(crate) fn warming() -> bool {
+    make::warm_only()
+}
+
 /// Whether the title's render phases are built (`make::render_phases_ready`).
 pub(crate) fn render_phases_ready() -> bool {
     make::render_phases_ready()
@@ -1134,6 +1293,9 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    code::say();
+    crate::shader_pack::end();
+    crate::shader_pack::say("the end");
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
@@ -1146,6 +1308,29 @@ pub(crate) fn blobs_report() {
 /// quad, and their kills (`larp_shader::emit::live_quad_kills`).
 #[cfg(feature = "diagnostics")]
 static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The census of console waves cut in two (`larp_shader::emit::census`): one line in the log,
+/// in every build, when a compute program is made for use (translated or taken from the cache,
+/// not replaced) whose two host waves do not give the console's 64 lanes by construction: a
+/// warning where each half decides, counts or reads lanes for itself, a note where only a
+/// first-lane read per half or a read of lanes outside EXEC stands unproven.
+fn waves_noted(hash: &str, host: &larp_shader::emit::HostShader) {
+    use larp_shader::emit::census::{Report, Verdict};
+    let r = Report::unpack(host.waves);
+    match r.verdict() {
+        Verdict::Approximate => tracing::warn!(
+            hash,
+            "console wave in two host waves, NOT exact: each half decides for itself ({})",
+            r.text()
+        ),
+        Verdict::Unproven => tracing::info!(
+            hash,
+            "console wave in two host waves, exact only where the lanes agree ({})",
+            r.text()
+        ),
+        Verdict::NotSplit | Verdict::Exact | Verdict::Idle => {}
+    }
+}
 
 /// Compute programs translated (or taken from the cache), not replaced, whose console waves run
 /// as two host waves that meet around their LDS accesses, with their meetings made and left out

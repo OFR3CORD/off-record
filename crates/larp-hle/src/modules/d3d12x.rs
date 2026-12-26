@@ -41,6 +41,8 @@ fn host_gpu_failed(what: &str) -> ! {
 /// another folder: `LARP_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(pipelines);
+    // The packed translations are kept in the same folder (`LARP_PACK_SHADERS`).
+    larp_gpu::shader_pack::use_dir(dir.clone());
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 

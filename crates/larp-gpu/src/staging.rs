@@ -34,6 +34,7 @@
 //! own memory instead of the PC's over PCIe. Nothing else changes: the same
 //! copies in the same order on the same queues, and an arena is cut from
 //! again only once the submissions that took its pieces have finished.
+//! They are made ahead and kept by a thread of ours ([`reserve`]).
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -66,7 +67,6 @@ struct Arena {
     usage: Usage,
     /// Its bytes under [`bar`]'s cap, given back when the arena goes
     /// ([`Staging::trim`]); none for an arena in the upload heap.
-    #[allow(dead_code)]
     hold: Option<bar::Hold>,
 }
 
@@ -135,10 +135,12 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            // (One in the card's memory first: those made in the PC's while the card had no room
+            // fall idle then, and go.)
+            let free = first_free(
+                self.arenas.iter().map(|a| a.as_ref().filter(|a| a.usage.reusable(finished)).map(|a| a.hold.is_some())),
+                crate::perf_flags::arena_reserve(),
+            );
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -225,15 +227,213 @@ impl Staging {
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<Spare> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
                 // (Its bytes under [`bar`]'s cap go back with its hold.)
-                released.push(slot.take().unwrap().buffer);
+                let a = slot.take().unwrap();
+                released.push(Spare { buffer: a.buffer, data: a.data, hold: a.hold });
             }
         }
         released
+    }
+}
+
+/// Of arenas in their order, each `None` where it is still in use, else whether it is in the card's
+/// memory: the first free one, with `card_first` the first in the card's memory if there is one.
+fn first_free(arenas: impl Iterator<Item = Option<bool>> + Clone, card_first: bool) -> Option<usize> {
+    let card = if card_first { arenas.clone().position(|a| a == Some(true)) } else { None };
+    card.or_else(|| arenas.clone().position(|a| a.is_some()))
+}
+
+/// An arena no upload uses any more: nothing waits in it, and every submission that took a piece
+/// of it has finished.
+pub(crate) struct Spare {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    /// Its bytes under [`bar`]'s cap; none for an arena in the PC's memory.
+    hold: Option<bar::Hold>,
+}
+
+// SAFETY: as [`Staging`]: nobody writes an arena no user has, and D3D12 objects are free-threaded.
+unsafe impl Send for Spare {}
+
+/// Lets go of a user's idle arenas ([`Staging::trim`]), with no lock held: those in the card's
+/// memory go to the reserve while it has room, the others are released by its thread. (Without
+/// `LARP_ARENA_RESERVE` all are released here, by the thread that presents, as before.)
+pub(crate) fn let_go(spares: Vec<Spare>) {
+    if crate::perf_flags::arena_reserve() {
+        reserve::back(spares);
+    }
+}
+
+/// Finished arenas in the card's memory, ready for whoever finds no room
+/// (`LARP_ARENA_RESERVE`, on by default).
+///
+/// Why. Making one is calls into the kernel that were seen to stand for 5 to 75 ms in play, mostly
+/// on a title thread that had just written a buffer: in 68 flights a frame of 50 ms and more stood
+/// behind 36 % of the arenas made on the route, and behind 4.8 % of other moments. They were given
+/// back after [`IDLE_MS`] and made again.
+///
+/// How. [`READY`] of them wait here. Who takes one wakes a thread of ours, which makes the next
+/// with no lock of a user's held. A user's idle arenas come back here, up to [`KEEP`]. Nothing ever
+/// waits for the reserve: where it is empty the arena is made as before. All count under [`bar`]'s
+/// cap, none is made ahead or kept where the card has no room for more ([`room`]), and all go once
+/// it is past its limit ([`tend`]).
+pub(crate) mod reserve {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{ARENA, Spare, bar};
+
+    /// Arenas made ahead.
+    const READY: usize = 2;
+    /// Arenas kept at most, those that came back with them: 128 MiB.
+    const KEEP: usize = 8;
+    /// Room under the limit that stays free of what is made ahead or kept, so that the reserve is
+    /// not what brings the card to its limit, to be given back and made again.
+    const APART: u64 = 4 * ARENA;
+
+    static HERE: Mutex<Vec<Spare>> = Mutex::new(Vec::new());
+    /// How many are in [`HERE`] (asked at every present with no lock).
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    /// Arenas needed (a cut that found no room and none free), and those of them the reserve had.
+    static NEEDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    enum Job {
+        /// Make arenas until [`READY`] are here.
+        Fill,
+        Release(Vec<Spare>),
+    }
+
+    fn change<R>(f: impl FnOnce(&mut Vec<Spare>) -> R) -> R {
+        let mut here = HERE.lock().unwrap_or_else(|e| e.into_inner());
+        let r = f(&mut here);
+        COUNT.store(here.len(), Relaxed);
+        r
+    }
+
+    /// Whether the card has room for what the reserve makes or keeps.
+    fn room() -> bool {
+        crate::cardmem::room_to_upload(ARENA + APART)
+    }
+
+    /// Adds of `spares` those `keep` lets in while fewer than `most` are here; gives the others back.
+    fn put<T>(here: &mut Vec<T>, spares: Vec<T>, most: usize, keep: impl Fn(&T) -> bool) -> Vec<T> {
+        spares
+            .into_iter()
+            .filter_map(|s| {
+                if here.len() < most && keep(&s) {
+                    here.push(s);
+                    None
+                } else {
+                    Some(s)
+                }
+            })
+            .collect()
+    }
+
+    /// A user's idle arenas come back.
+    pub(super) fn back(spares: Vec<Spare>) {
+        let room = room();
+        let over = change(|here| put(here, spares, KEEP, |s| room && s.hold.is_some()));
+        release(over);
+    }
+
+    /// Once a present: a card past its limit gets back what is kept here.
+    pub(crate) fn tend() {
+        if COUNT.load(Relaxed) != 0 && !crate::cardmem::room_to_upload(0) {
+            let all = change(std::mem::take);
+            tracing::debug!(arenas = all.len(), "upload arenas: the card is at its limit, the reserve is given back");
+            release(all);
+        }
+    }
+
+    /// An arena that is ready, if there is one; the next is made by our thread.
+    pub(super) fn take() -> Option<Spare> {
+        if !crate::perf_flags::arena_reserve() {
+            return None;
+        }
+        let got = change(Vec::pop);
+        let n = NEEDS[0].fetch_add(1, Relaxed) + 1;
+        let had = NEEDS[1].fetch_add(u64::from(got.is_some()), Relaxed) + u64::from(got.is_some());
+        // (Each that was not ready is a title thread that makes one; of the others the powers of two.)
+        if (got.is_none() && n - had <= 200) || n.is_power_of_two() {
+            tracing::info!(
+                "upload arenas: number {n} was needed, {}; {had} of them were (LARP_ARENA_RESERVE)",
+                if got.is_some() { "and was ready" } else { "and was not ready" }
+            );
+        }
+        send(Job::Fill);
+        got
+    }
+
+    fn release(spares: Vec<Spare>) {
+        if !spares.is_empty() {
+            send(Job::Release(spares));
+        }
+    }
+
+    /// Gives the thread `job`; it is started by the first. Where there is none, an arena to be
+    /// released is released here.
+    fn send(job: Job) {
+        static TO: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+        let to = TO.get_or_init(|| {
+            let (to, from) = std::sync::mpsc::channel();
+            std::thread::Builder::new().name("larp-arenas".into()).spawn(move || run(&from)).ok().map(|_| to)
+        });
+        if let Some(to) = to {
+            let _ = to.send(job);
+        }
+    }
+
+    fn run(from: &Receiver<Job>) {
+        while let Ok(job) = from.recv() {
+            // (Nothing is begun once the process leaves, and its end waits for what has begun. What
+            // waits then is left to the system with the process.)
+            let Some(call) = larp_core::leaving::driver_call() else {
+                std::mem::forget(job);
+                loop {
+                    std::thread::park();
+                }
+            };
+            match job {
+                Job::Release(spares) => drop(spares),
+                Job::Fill => fill(),
+            }
+            drop(call);
+        }
+    }
+
+    /// Makes arenas until [`READY`] are here, or the cap or the card has no room (asked again at the
+    /// next need).
+    fn fill() {
+        while COUNT.load(Relaxed) < READY && room() {
+            let Some(host) = crate::host::host() else { return };
+            let Some((buffer, data, hold)) = bar::arena(host, ARENA) else { return };
+            crate::host::name(&buffer, || "upload arena of the reserve, in card memory the CPU maps".into());
+            // (More than were wanted if some came back meanwhile: within KEEP they stay.)
+            drop(change(|here| put(here, vec![Spare { buffer, data, hold: Some(hold) }], KEEP, |_| true)));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::put;
+
+        #[test]
+        fn the_reserve_keeps_no_more_than_its_most_and_only_what_it_wants() {
+            let mut here = vec![1, 2];
+            assert_eq!(put(&mut here, vec![3, 4, 5, 6], 4, |_| true), [5, 6], "given back past the most");
+            assert_eq!(here, [1, 2, 3, 4]);
+            assert_eq!((here.pop(), here.pop()), (Some(4), Some(3)));
+            // (An arena in the PC's memory, or a card without room.)
+            assert_eq!(put(&mut here, vec![7, 8, 9], 4, |n| n % 2 == 0), [7, 9]);
+            assert_eq!(here, [1, 2, 8]);
+            assert_eq!(put(&mut here, vec![10], 4, |_| false), [10]);
+        }
     }
 }
 
@@ -255,7 +455,14 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let card = if self.card && !self.own { bar::arena(host, bytes) } else { None };
+        let card = if self.card && !self.own {
+            match reserve::take() {
+                Some(Spare { buffer, data, hold: Some(hold) }) => Some((buffer, data, hold)),
+                _ => bar::arena(host, bytes),
+            }
+        } else {
+            None
+        };
         let (buffer, data, hold) = match card {
             Some((buffer, data, hold)) => (buffer, data, Some(hold)),
             None => {
@@ -309,7 +516,7 @@ pub(crate) struct Made {
 ///
 /// Bounded: arenas there hold at most `LARP_BUFOBJ_BAR_MB` (default
 /// [`CAP_MB_DEFAULT`]) together, and one is made only while the layer's
-/// card budget has room (`crate::cardmem::may_place`); else, or where the
+/// card budget has room (`crate::cardmem::may_upload`); else, or where the
 /// host has no such memory, the arena is made in the upload heap as before.
 /// Counted in the `Upload` pool of the card's memory (`crate::hostmem`), and
 /// said at each power of two of arenas made or refused.
@@ -406,11 +613,11 @@ pub(crate) mod bar {
         }
         // From here on the bytes go back when `hold` goes, whatever happens.
         let hold = Hold::new(&HELD, bytes);
-        if !crate::cardmem::may_place(bytes) {
+        if !crate::cardmem::may_upload(bytes) {
             refused(cap);
             return None;
         }
-        match host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes) {
+        match host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes, crate::hitch::CardUse::Arena) {
             Some((buffer, data)) => {
                 let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
@@ -465,6 +672,15 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn a_free_arena_in_the_cards_memory_comes_first() {
+        let arenas = [None, Some(false), None, Some(true), Some(true)];
+        assert_eq!(first_free(arenas.into_iter(), true), Some(3));
+        assert_eq!(first_free(arenas.into_iter(), false), Some(1), "the old way: the first");
+        assert_eq!(first_free([None, Some(false)].into_iter(), true), Some(1));
+        assert_eq!(first_free([None, None].into_iter(), true), None);
     }
 
     #[test]
@@ -545,7 +761,7 @@ mod tests {
         assert!(staging.trim(7, IDLE_MS * 2).is_empty());
         assert!(staging.trim(8, IDLE_MS * 3).is_empty());
         let released = staging.trim(8, IDLE_MS * 4);
-        assert_eq!(released.as_slice(), &[first.buffer]);
+        assert_eq!(released.iter().map(|s| &s.buffer).collect::<Vec<_>>(), [&first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();

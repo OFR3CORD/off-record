@@ -28,6 +28,11 @@ const SONY: u16 = 0x054C;
 /// reports of the pad paired with it, and reports while no pad is.
 const DONGLE: u16 = 0x0BA0;
 
+/// Vendor and product id of every pad we read, for a source that has to leave them to us
+/// (`super::sdl`).
+pub(super) const PRODUCTS: [(u16, u16); 5] =
+    [(SONY, 0x05C4), (SONY, 0x09CC), (SONY, DONGLE), (SONY, 0x0CE6), (SONY, 0x0DF2)];
+
 /// The pads we read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sony {
@@ -2644,6 +2649,11 @@ mod tests {
         assert_eq!(Sony::of(0x054C, 0x09CC), Some(Sony::DualShock4));
         assert_eq!(Sony::of(0x054C, 0x0BA0), Some(Sony::DualShock4));
         assert_eq!(Sony::of(0x054C, 0x0268), None); // DualShock 3
+        // What SDL is told to leave to us is what we read, no more and no less.
+        let read: Vec<(u16, u16)> = (0..=u16::MAX).filter(|&p| Sony::of(SONY, p).is_some()).map(|p| (SONY, p)).collect();
+        let mut named = super::PRODUCTS.to_vec();
+        named.sort_unstable();
+        assert_eq!(named, read);
         assert_eq!(Sony::of(0x045E, 0x0B12), None);
     }
 

@@ -1719,8 +1719,8 @@ pub(crate) struct Left {
     /// The blocks the console runs only when some lane of the wave is left at the branch:
     /// what is reachable from the block without passing the branch's target.
     pub region: Vec<bool>,
-    /// The branch went to the end of the program (an early-out); else to where the region
-    /// ends up anyway (a skip).
+    /// The branch went to a block that only ends the program (an early-out,
+    /// [`ends_program`]); else to where the region ends up anyway (a skip).
     pub ends: bool,
     /// The block the branch went to.
     pub to: Option<usize>,
@@ -1751,7 +1751,11 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
             region[x] = true;
             stack.extend(p.blocks[x].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
+        // (an early-out as `without_early_outs` has it: to a block of nothing but the end. A
+        // skip whose join is the program's last block is no early-out: the console's wave
+        // runs that block, with the lanes its EXEC gets back there, whether or not a lane
+        // was left for the region; ending there lost what stands behind the `if`.)
+        let ends = (0..n).any(|x| at_target(x) && ends_program(p, x));
         let to = (0..n).find(|&x| at_target(x));
         out.push(Left { block: b, region, ends, to });
     }

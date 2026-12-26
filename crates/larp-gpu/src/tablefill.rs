@@ -413,6 +413,15 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Views of such bytes ([`N::ByteViews`]) not made: named again at the
+    /// slot the list made of the same record (`crate::draw`'s `ByteViews`,
+    /// `LARP_BYTE_VIEWS_KEPT=1`).
+    ByteViewsKept,
+    /// Root views not resolved at a bind: the word of the bind before with
+    /// nothing changed that its address rests on (`crate::draw`'s
+    /// `RootSame`, `LARP_ROOT_SAME=1`). They are still in the two counts of
+    /// root views sent and not sent.
+    RootViewsKept,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -493,7 +502,9 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         views of bytes named again at the slot the list made of their record {:.1}; \
+         root views not resolved again, their word and what it rests on as at the bind before, {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -520,6 +531,8 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::ByteViewsKept),
+        at(N::RootViewsKept),
         carry_check_text(v),
     )
 }
@@ -552,6 +565,18 @@ pub(crate) fn line(frames: f64) {
 /// since the last report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    if larp_shader::emit::rooted_constants() {
+        let r = crate::host::ROOTED.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "tables' constant views placed for root constant buffers (LARP_CARD_TIMES), per frame: {:.0} where they lie, {:.0} \
+             by a copy for bytes not on 256 bytes, {:.0} by the copy of a read past the view, {:.0} where they lie off 256 \
+             bytes (LARP_ROOT_CONSTANTS_IN_PLACE)",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+        );
+    }
     tracing::info!(
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))

@@ -169,7 +169,7 @@ RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_COUNTS_AT 34000u
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 // Diagnostic only (the position counts of rt.rs): compiled in with -DLARP_RT_COUNTS, otherwise a wave
-// count and an atomic per call site cost up to ~1.4 ms a frame (port of vodka d582f18/c446437, GPL-3.0).
+// count and an atomic per call site cost up to ~1.4 ms a frame (port of vodka d582f18/c446437, GPL-3.0-or-later).
 void rt_count(uint i, bool lanes)
 {
 #ifdef LARP_RT_COUNTS

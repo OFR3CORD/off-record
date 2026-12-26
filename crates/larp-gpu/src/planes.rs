@@ -218,7 +218,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<((i32, bool), Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -317,19 +317,13 @@ impl Pass {
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not.
     fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
-            return pipeline.clone();
-        }
-        let pipeline = match self.make(device, format, blend) {
-            Ok(pipeline) => Some(pipeline),
-            Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
-                None
-            }
-        };
-        made.push((format.0, blend, pipeline.clone()));
-        pipeline
+        crate::beside::kept(&self.made, (format.0, blend), || {
+            self.make(device, format, blend)
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                })
+                .ok()
+        })
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
@@ -417,6 +411,45 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// How far the title's cutscene bars are in, 0 (none) to 1 (`larp-hle` sets it for the known
+/// build).
+static LETTERBOX_PROBE: OnceLock<fn() -> f32> = OnceLock::new();
+
+/// Sets the reading [`letterbox`] asks.
+pub fn set_letterbox_probe(probe: fn() -> f32) {
+    let _ = LETTERBOX_PROBE.set(probe);
+}
+
+/// The title's cutscene bars now, 0 to 1; anything else read counts as none.
+fn letterbox() -> f32 {
+    LETTERBOX_PROBE.get().map_or(0.0, |probe| Some(probe()).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(0.0))
+}
+
+/// The top and bottom ends of the strips left and right of a `width` wide picture centred in
+/// `vp`, as deep as the title's cutscene bars, `blend` of the way in. The title draws those bars
+/// into its 16:9 menu plane, for a 2:1 picture (80 of 1440 lines each); beside the plane a wide
+/// output showed the scene's own shallower ones, so the bars had steps in them. The ends go two
+/// pixels under the plane, which is drawn over them: at a width that is no whole number its edge
+/// column let the scene through. Ported from Darner 3f015d91 (trustno1-coder, GPL-3.0-or-later).
+fn letterbox_ends(vp: &D3D12_VIEWPORT, width: f32, blend: f32) -> Vec<RECT> {
+    if vp.Width - width < 1.0 {
+        return Vec::new();
+    }
+    let width = width - 4.0;
+    let deep = (vp.Height / 18.0 * blend).round() as i32;
+    let (top, bottom) = (vp.TopLeftY.round() as i32, (vp.TopLeftY + vp.Height).round() as i32);
+    let left = (vp.TopLeftX + (vp.Width - width) * 0.5).floor() as i32;
+    let right = (vp.TopLeftX + (vp.Width + width) * 0.5).ceil() as i32;
+    let ends = (vp.TopLeftX.round() as i32, (vp.TopLeftX + vp.Width).round() as i32);
+    [(ends.0, left), (right, ends.1)]
+        .into_iter()
+        .flat_map(|(left, right)| {
+            [RECT { left, top, right, bottom: top + deep }, RECT { left, top: bottom - deep, right, bottom }]
+        })
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .collect()
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -462,6 +495,15 @@ fn encoding_of(viewed: DXGI_FORMAT, hdr: bool, blend: bool) -> u32 {
 /// drawn along either axis; else none (the sampler's stretch).
 fn downscale_flags(on: bool, plane: (u32, u32), drawn: [u32; 2], encoding: u32) -> u32 {
     if on && (plane.0 > drawn[0] || plane.1 > drawn[1]) { 8 | (encoding & 3) << 4 } else { 0 }
+}
+
+/// Makes ahead what a back buffer of `format` is drawn with (`crate::beside::ahead`).
+pub(crate) fn prewarm(device: &ID3D12Device, format: DXGI_FORMAT) {
+    if let Some(pass) = pass(device) {
+        for blend in [false, true] {
+            pass.pipeline(device, format, blend);
+        }
+    }
 }
 
 pub(crate) fn record(
@@ -533,6 +575,10 @@ pub(crate) fn record(
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                let bars = letterbox_ends(&vp, width, letterbox());
+                if !bars.is_empty() {
+                    list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], Some(&bars));
+                }
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
             }
@@ -570,6 +616,21 @@ mod tests {
         assert_eq!(downscale_flags(true, (3840, 2160), [3440, 1440], 1) & 8, 8);
         // The downscale's bits stay clear of the pass's own (1 HDR, 2 UI over HDR, 4 sRGB view).
         assert_eq!(downscale_flags(true, (3840, 2160), window, 3) & 7, 0);
+    }
+
+    /// At 21:9 the title's cutscene bars go on beside its 16:9 plane, as deep as they are in.
+    #[test]
+    fn the_cutscene_bars_go_on_beside_the_menu_plane_at_21_9() {
+        let vp = D3D12_VIEWPORT { Width: 3440.0, Height: 1440.0, MaxDepth: 1.0, ..Default::default() };
+        let ends = |blend| -> Vec<_> {
+            letterbox_ends(&vp, 2560.0, blend).iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect()
+        };
+        assert_eq!(ends(1.0), [(0, 0, 442, 80), (0, 1360, 442, 1440), (2998, 0, 3440, 80), (2998, 1360, 3440, 1440)]);
+        assert_eq!(ends(0.5)[0], (0, 0, 442, 40));
+        assert!(ends(0.0).is_empty(), "no bars in play");
+        // A 16:9 output has no strips.
+        let vp = D3D12_VIEWPORT { Width: 2560.0, Height: 1440.0, MaxDepth: 1.0, ..Default::default() };
+        assert!(letterbox_ends(&vp, 2560.0, 1.0).is_empty());
     }
 
     /// HDR10 is averaged as light (PQ decoded), SDR through gamma 2.2, scRGB, sRGB views and

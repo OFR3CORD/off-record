@@ -263,6 +263,18 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_COMPILE_SPEED"),
     },
+    // Ray-traced sun shadow rays (`larp_gpu::sun_rays`): the rays a pixel's sun shadow traces.
+    // Default (the layer's own count) first, then the counts `off-record run` hands over as
+    // `LARP_SUN_RAYS`.
+    Start {
+        key: "sun_shadow_rays",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("1", "1"), ("2", "2"), ("4", "4")],
+        first: Some("LARP_SUN_RAYS"),
+    },
+    // Fuller ray-traced reflections (apps/larp `reflections`): Off (the console's) hands nothing
+    // over, On hands over `LARP_RT_REFLECTIONS=full`.
+    Start { key: "fuller_reflections", store: Store::Menu, values: OFF_ON, first: Some("LARP_RT_REFLECTIONS") },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -376,6 +388,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     if is_strength(o.key) {
         return nearest(o, strength_now(o.key));
+    }
+    if o.key == "fuller_reflections" && fixed(i) {
+        // (The environment or the settings file's `rt_reflections` decides: the switch shows that.)
+        return usize::from(std::env::var("LARP_RT_REFLECTIONS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("full")));
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -649,10 +665,21 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    if larp_core::leaving::has_foreign_code() {
+        // As when the window is closed: the title saves, the mods end orderly, and only then does
+        // the new run start and read what they wrote.
+        println!("settings       menu: restarting");
+        crate::modules::lifecycle::end_title(
+            "restart from the menu",
+            Box::new(move || crate::modules::lifecycle::start_after_us(cmd)),
+        );
+        return true;
+    }
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            larp_core::leaving::leave();
             larp_core::logging::flush();
             std::process::exit(0);
         }
@@ -981,7 +1008,7 @@ mod tests {
     }
 
     /// Shader compile speed: Normal first (today's counts), then the words
-    /// `larp run` hands over as `LARP_COMPILE_SPEED` and `make::CompileSpeed`
+    /// `off-record run` hands over as `LARP_COMPILE_SPEED` and `make::CompileSpeed`
     /// reads; every value has a name, the row a label, help and a section.
     #[test]
     fn shader_compile_speed_offers_normal_first_then_fast_and_max() {
@@ -996,5 +1023,33 @@ mod tests {
         for key in ["look.start.shader_compile_speed.label", "look.start.shader_compile_speed.about", "look.section.shaders"] {
             assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
         }
+    }
+
+    /// Fuller ray-traced reflections: a switch, Off (the console's picture) first; the row has a
+    /// label and help and stands beside the sun shadow rays.
+    #[test]
+    fn fuller_reflections_is_a_switch_that_is_off_first() {
+        let o = &STARTS[start("fuller_reflections").expect("fuller_reflections")];
+        assert_eq!(o.values, OFF_ON);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_RT_REFLECTIONS"), 0));
+        assert_eq!(larp_core::i18n::lookup("look.start.fuller_reflections.label"), Some("Fuller ray-traced reflections"));
+        let about = larp_core::i18n::lookup("look.start.fuller_reflections.about").expect("its help");
+        assert!(about.contains("next start"), "{about}");
+    }
+
+    /// Ray-traced sun shadow rays: Default first (the layer's own count, so the row never
+    /// names one), then 1, 2 and 4, the words `off-record run` hands over as `LARP_SUN_RAYS` and
+    /// `larp_gpu::sun_rays` reads; the row has a label and help.
+    #[test]
+    fn sun_shadow_rays_offers_the_default_first_then_one_two_and_four() {
+        let i = start("sun_shadow_rays").expect("sun_shadow_rays");
+        let o = &STARTS[i];
+        let vals: Vec<&str> = o.values.iter().map(|&(v, _)| v).collect();
+        assert_eq!(vals, ["", "1", "2", "4"]);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_SUN_RAYS"), 0));
+        assert!(larp_core::i18n::lookup(o.values[0].1).is_some());
+        assert_eq!(larp_core::i18n::lookup("look.start.sun_shadow_rays.label"), Some("Ray-traced sun shadow rays"));
+        let about = larp_core::i18n::lookup("look.start.sun_shadow_rays.about").expect("its help");
+        assert!(about.contains("next start"), "{about}");
     }
 }

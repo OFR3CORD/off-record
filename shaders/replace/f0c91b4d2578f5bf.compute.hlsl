@@ -33,6 +33,15 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
+#include "table_constants.hlsli"
+// The constant views read at fixed places, on root SRVs of their own in the direct form (the title's
+// table at root parameter 0 is tab0, at 1 tab1; an entry is 32 bytes of the table).
+LARP_DIRECT_VIEW(128, 0, 177, 2528); // tab0 + 5664
+LARP_DIRECT_VIEW(129, 0, 172, 752); // tab0 + 5504
+LARP_DIRECT_VIEW(130, 0, 178, 64); // tab0 + 5696
+LARP_DIRECT_VIEW(131, 1, 8, 208); // tab1 + 256: the camera's constants
+LARP_DIRECT_VIEW(132, 0, 174, 96); // tab0 + 5568
+
 
 SamplerState s0 : register(s0, space0);
 
@@ -92,6 +101,15 @@ float3 decode_oct_snorm2(float2 e)
     float2 xy = e + select(e >= 0.0f, -t, t);
     return normalize(float3(xy, nz));
 }
+
+// x to the power p as the console has it: its multiply (v_mul_legacy_f32) gives 0 for 0 times anything,
+// so a power of 0 is 1 for x = 0 too, where exp2(p * log2(x)) is no number. (Darner 024aed9c by
+// trustno1-coder, GPL-3.0-or-later.)
+float pow_or_one(float x, float p) { return p == 0.0f ? 1.0f : exp2(p * log2(x)); }
+
+// normalize(v), and 0 for a zero vector, as the same multiply gives on the console: there normalize is
+// no number.
+float3 normalize_or_zero(float3 v) { return select(dot(v, v) == 0.0f, float3(0.0f, 0.0f, 0.0f), normalize(v)); }
 
 float3 decode_oct24(float3 rgb)
 {
@@ -245,7 +263,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     const uint2 tab0_cbPair    = t_tables.Load2(t0Base + 708u); // +5664 cbTile, +5696 cb5696
 
     uint cbTileBase;
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbTile = larp_direct_128; cbTileBase = 0u;
+#else
     ByteAddressBuffer cbTile = open_cbv_word(tab0_cbPair.x, cbTileBase);
+#endif
     uint tileMaskEnable = cbTile.Load(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .z
 
     Texture2D<float4> depthTex = ResourceDescriptorHeap[min(tab0_depthPair.y, NULL_VIEW_SLOT)];
@@ -287,7 +309,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     uint matBase, envBase, cb5504Base;
     ByteAddressBuffer matBuf = open_raw_word(tab0_bufs.x, matBase);
     ByteAddressBuffer envBuf = open_raw_word(tab0_bufs.z, envBase);
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cb5504 = larp_direct_129; cb5504Base = 0u;
+#else
     ByteAddressBuffer cb5504 = open_cbv_word(tab0_5504.x, cb5504Base);
+#endif
 
     // Per-lane values needed across the quad reduction and post-quad output stage.
     uint qHas = 0u;
@@ -362,7 +388,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             : (asfloat(envBuf.Load(raw_off(envBase, 1612u))) > 0.00100000005f);
 
         uint cb5696Base;
+#ifdef LARP_DIRECT_CONSTANTS
+        ByteAddressBuffer cb5696 = larp_direct_130; cb5696Base = 0u;
+#else
         ByteAddressBuffer cb5696 = open_cbv_word(tab0_cbPair.y, cb5696Base);
+#endif
         uint flags5696 = cb5696.Load(min(cb5696Base + 60u, RAW_MAX_OFFSET)); // +48 .w
 
         uint matClass = matId;
@@ -421,7 +451,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         isType2  = (gbufType == 2u);
         uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
 
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        // The title's curve, x^2 (2 - x^2): 0x770 v_fma_f32 v24, -v39, v39, 2.0 and 0x7e8 v39 * v39.
+        // (Found by fromthemoonx, VODKA #4684; Darner cd1ef4ba; GPL-3.0-or-later.)
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
         Nwet           = decode_oct24(gb1.xyz);
@@ -431,7 +464,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         if (waterMaskBit)
         {
             uint cbCamBase;
+#ifdef LARP_DIRECT_CONSTANTS
+            ByteAddressBuffer cbCam = larp_direct_131; cbCamBase = 0u;
+#else
             ByteAddressBuffer cbCam = open_cbv_word(table_word_at(t1Base, 256u), cbCamBase);
+#endif
             float camNegZ = asfloat(cbCam.Load(min(cbCamBase + 200u, RAW_MAX_OFFSET))); // +192 .z
 
             float waterPlaneZ = asfloat(cbTile.Load(min(cbTileBase + 2352u, RAW_MAX_OFFSET)));
@@ -467,7 +504,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
         // Material unpacker (unified replacement for L848..L2659).
         uint cb5568Base;
+#ifdef LARP_DIRECT_CONSTANTS
+        ByteAddressBuffer cb5568 = larp_direct_132; cb5568Base = 0u;
+#else
         ByteAddressBuffer cb5568 = open_cbv_word(tab0_5504.z, cb5568Base);
+#endif
 
         uint   flags        = matFlags;
         baseColor           = baseAlb;
@@ -530,8 +571,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     float3 eye0 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff)));
                     float3 eye1 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff + 12u)));
                     eyeN = eye1;
-                    eyeT = normalize(eye0 - eye1 * dot(eye0, eye1));
-                    eyeB = normalize(cross(eye0, eye1));
+                    eyeT = normalize_or_zero(eye0 - eye1 * dot(eye0, eye1));
+                    eyeB = normalize_or_zero(cross(eye0, eye1));
 
                     if (gbExt.z < 1.0f)
                     {
@@ -554,7 +595,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     float3 cb80 = asfloat(cb5568.Load3(min(cb5568Base + 80u, RAW_MAX_OFFSET)));
                     float2 dir2 = mad(gbSpec.yz, 2.0f, -1.0f);
                     float3 radial = normalize(eyeT * dir2.x + eyeB * dir2.y);
-                    float rPow = exp2(cb80.z * log2(saturate(cb80.x * length(dir2))));
+                    float rPow = pow_or_one(saturate(cb80.x * length(dir2)), cb80.z);
                     float3 w = cb80.y * (-radial - eyeN);
                     float3 irisN = normalize(mad(-rPow, w, w + eyeN));
                     float3 blendedN = normalize(lerp(N, irisN, irisMask));

@@ -746,6 +746,7 @@ mod tests {
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
+            waves: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
         };

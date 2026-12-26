@@ -163,6 +163,8 @@ float2 spvUnpackHalf2x16(uint value)
 // three more rays toward the directions of the next three active lanes, traced as the group traces the
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 3, 6, 9, 12, 15.
+// LARP_SUN_PATTERN=own: the word in user-data dword 0, which this program reads nowhere else (sun_own in sun_rr.hlsli).
+#include "sun_rr.hlsli"
 #include "sun_supersample.hlsli"
 
 // The candidate body of site 0 (console C 0x2a14 .. J 0x2c1c): the walk's, as the translation has it,
@@ -4108,18 +4110,24 @@ void comp_main()
                                     // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                     // as this group traces the pixel's: here, past a near back face (site 1) and far (site 2).
                                     // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                     {
+#if 2 == LARP_SUN_RAYS
+                                        // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                        float3 ss_d1 = sun_ss_mirror(float3(_2218, _2216, _2220), rq_direction);
+#else
                                         uint4 ss_lanes = WaveActiveBallot(true);
-                                        float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                        float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                        float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                        float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 1u);
+                                        float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 2u);
+                                        float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 3u);
+#endif
                                         sun_ss_reset();
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                        [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        SUN_SS_LOOP
+                                        for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                         {
-                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                             bool ss_hit = false;
                                             uint ss_count = 0u;
                                             float3 ss_o = rq_origin;
@@ -4203,6 +4211,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                 }
                             }
                             else
@@ -6309,18 +6318,24 @@ void comp_main()
                                             // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                             // as this group traces the pixel's: here, past a near back face (site 4) and far (site 5).
                                             // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                             {
+#if 2 == LARP_SUN_RAYS
+                                                // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                                float3 ss_d1 = sun_ss_mirror(float3(_2218, _2216, _2220), rq_direction);
+#else
                                                 uint4 ss_lanes = WaveActiveBallot(true);
-                                                float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                                float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                                float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 1u);
+                                                float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 2u);
+                                                float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_2218, _2216, _2220), rq_direction, ss_lanes, 3u);
+#endif
                                                 sun_ss_reset();
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                                [loop]
-                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                SUN_SS_LOOP
+                                                for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                                 {
-                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                     bool ss_hit = false;
                                                     uint ss_count = 0u;
                                                     float3 ss_o = rq_origin;
@@ -6404,6 +6419,7 @@ void comp_main()
                                                     }
                                                 }
                                             }
+#endif
                                         }
                                     }
                                     else
@@ -13270,18 +13286,24 @@ void comp_main()
                                     // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                     // as this group traces the pixel's: here, past a near back face (site 7) and far (site 8).
                                     // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                     {
+#if 2 == LARP_SUN_RAYS
+                                        // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                        float3 ss_d1 = sun_ss_mirror(float3(_37729, _37731, _37746), rq_direction);
+#else
                                         uint4 ss_lanes = WaveActiveBallot(true);
-                                        float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                        float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                        float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                        float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 1u);
+                                        float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 2u);
+                                        float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 3u);
+#endif
                                         sun_ss_reset();
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                        [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        SUN_SS_LOOP
+                                        for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                         {
-                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                             bool ss_hit = false;
                                             uint ss_count = 0u;
                                             float3 ss_o = rq_origin;
@@ -13365,6 +13387,7 @@ void comp_main()
                                             }
                                         }
                                     }
+#endif
                                 }
                             }
                             else
@@ -15352,18 +15375,24 @@ void comp_main()
                                             // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                             // as this group traces the pixel's: here, past a near back face (site 10) and far (site 11).
                                             // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                             {
+#if 2 == LARP_SUN_RAYS
+                                                // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                                float3 ss_d1 = sun_ss_mirror(float3(_37729, _37731, _37746), rq_direction);
+#else
                                                 uint4 ss_lanes = WaveActiveBallot(true);
-                                                float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                                float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                                float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 1u);
+                                                float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 2u);
+                                                float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_37729, _37731, _37746), rq_direction, ss_lanes, 3u);
+#endif
                                                 sun_ss_reset();
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                                [loop]
-                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                SUN_SS_LOOP
+                                                for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                                 {
-                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                     bool ss_hit = false;
                                                     uint ss_count = 0u;
                                                     float3 ss_o = rq_origin;
@@ -15447,6 +15476,7 @@ void comp_main()
                                                     }
                                                 }
                                             }
+#endif
                                         }
                                     }
                                     else
@@ -22118,18 +22148,24 @@ void comp_main()
                                 // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                 // as this group traces the pixel's: here, past a near back face (site 13) and far (site 14).
                                 // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                 {
+#if 2 == LARP_SUN_RAYS
+                                    // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                    float3 ss_d1 = sun_ss_mirror(float3(_73204, _73206, _73221), rq_direction);
+#else
                                     uint4 ss_lanes = WaveActiveBallot(true);
-                                    float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                    float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                    float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                    float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 1u);
+                                    float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 2u);
+                                    float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 3u);
+#endif
                                     sun_ss_reset();
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                    [loop]
-                                    for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                    SUN_SS_LOOP
+                                    for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                     {
-                                        float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                        float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                         bool ss_hit = false;
                                         uint ss_count = 0u;
                                         float3 ss_o = rq_origin;
@@ -22213,6 +22249,7 @@ void comp_main()
                                         }
                                     }
                                 }
+#endif
                             }
                         }
                         else
@@ -24159,18 +24196,24 @@ void comp_main()
                                         // the directions the next three active lanes drew (three other points of the sun's disc), each traced
                                         // as this group traces the pixel's: here, past a near back face (site 16) and far (site 17).
                                         // The group's decision takes the mean of the four (sun_ss_mix).
+#if 1 < LARP_SUN_RAYS
                                         {
+#if 2 == LARP_SUN_RAYS
+                                            // two rays: the pixel's own point mirrored through the disc's centre (sun_supersample.hlsli)
+                                            float3 ss_d1 = sun_ss_mirror(float3(_73204, _73206, _73221), rq_direction);
+#else
                                             uint4 ss_lanes = WaveActiveBallot(true);
-                                            float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
-                                            float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
-                                            float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                            float3 ss_d1 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 1u);
+                                            float3 ss_d2 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 2u);
+                                            float3 ss_d3 = sun_ss_direction(asuint(_62_m0[0u].x), float3(_73204, _73206, _73221), rq_direction, ss_lanes, 3u);
+#endif
                                             sun_ss_reset();
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
-                                            [loop]
-                                            for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                            SUN_SS_LOOP
+                                            for (uint ss_k = 0u; ss_k < SUN_SS_EXTRA; ss_k++)
                                             {
-                                                float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                float3 ss_d = SUN_SS_PICK(ss_k, ss_d1, ss_d2, ss_d3);
                                                 bool ss_hit = false;
                                                 uint ss_count = 0u;
                                                 float3 ss_o = rq_origin;
@@ -24254,6 +24297,7 @@ void comp_main()
                                                 }
                                             }
                                         }
+#endif
                                     }
                                 }
                                 else

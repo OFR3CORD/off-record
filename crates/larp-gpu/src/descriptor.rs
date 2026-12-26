@@ -834,8 +834,10 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
         // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
         out[3] = 0;
     }
-    out[10] = desc[10];
-    out[11] = desc[11];
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let address = crate::heapsplit::title_address(address, crate::heapsplit::By::Placed);
+    out[10] = address as u32;
+    out[11] = (address >> 32) as u32;
     // Words 12..16 are console-only trailing fields never read by the host layer.
     out
 }
@@ -1666,6 +1668,24 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// [`view`], with the record the view was read from ([`staged_record`]'s:
+/// none for a constant buffer view), both from ONE read of the slot. The
+/// title may write the slot again at any time: a view from one read and a
+/// record from another may be of two different views, so what is kept by
+/// the record for the view (`crate::draw`'s `ByteViews`) takes both here.
+pub(crate) fn view_with_record(handle: u64) -> Option<(View, Option<Record>)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let view = view_at(i, generation)?;
+    let record = (generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] });
+    Some((view, record))
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1714,6 +1734,7 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        let address = crate::heapsplit::title_address(address, crate::heapsplit::By::Constants);
         record(handle, View::Constant(address, size));
     }
 }

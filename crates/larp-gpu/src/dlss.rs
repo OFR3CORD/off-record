@@ -60,6 +60,9 @@ use crate::object::This;
 /// (Darner by TrustNo1, GPL-3.0-or-later), Paul Hachmang's e110c35b ff., with
 /// trustno1-coder's preset choice (0414670e, baf860d0).
 pub(crate) mod rr;
+mod sanitize;
+pub(crate) mod nanwho;
+mod bias_mask;
 pub use crate::draw::set_reflection_routes;
 pub use rr::set_reflection_quality;
 
@@ -284,15 +287,49 @@ fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_rea
     phases_ready && request != 0 && taken != NOT_TAKEN && taken != asked
 }
 
+/// How long what is asked must stay the same before the frame reset is asked for. At a reset
+/// the title makes all its render targets again, and the card holds the old ones until it has
+/// run what uses them; a player who steps through the menu's list of modes asked for one reset
+/// a step, the modes only passed on the way among them (on a full 12 GB card two in two
+/// seconds held 17 GB of 11 allowed, the steps up to 1.2 s apart). Ported from Darner 850db4ef
+/// (trustno1-coder, GPL-3.0-or-later).
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// What was asked last and since when, while it is not what the title was answered with: the
+/// render thread's.
+static SETTLING: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Whether `asked` has stayed the same for [`SETTLE`] at `now`; `since` is [`SETTLING`]'s.
+fn settled(since: &mut Option<(u64, std::time::Instant)>, asked: u64, now: std::time::Instant) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= SETTLE,
+        _ => {
+            *since = Some((asked, now));
+            false
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
-/// what the title was answered with, its request for the frame reset is
-/// raised, here and on this thread so that the frame's end finds it at its
-/// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// what the title was answered with, and has stayed the same for [`SETTLE`],
+/// its request for the frame reset is raised, here and on this thread so
+/// that the frame's end finds it at its first test (module comment), and at
+/// every frame until the reset has taken it.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready()) {
+    let asked = asked_for();
+    let raise = should_raise_reset_request(request, taken, asked, crate::pipeline::render_phases_ready());
+    // (Asked again after a step away and back: its time begins anew.)
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if !raise {
+        if WAITING.swap(false, Relaxed) {
+            *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return;
+    }
+    WAITING.store(true, Relaxed);
+    if settled(&mut SETTLING.lock().unwrap_or_else(|e| e.into_inner()), asked, std::time::Instant::now()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -1304,6 +1341,7 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1418,6 +1456,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         remake: Mutex::new(Remake::default()),
         fsr,
     };
+    if upscaler == DLSS {
+        crate::sharpen::context_made(ctx.flags & FFX_HDR != 0);
+        rr::kept_light::begin();
+    }
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -1497,8 +1539,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1538,6 +1579,18 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Jitter phases for a render width and a display width: 8 times the ratio of
+/// pixel areas, rounded up, as NVIDIA's DLSS programming guide (3.7.1) asks
+/// (24 for Balanced, where truncating gave 23). Exact in integers, so a ratio a
+/// hair over a whole number still rounds up.
+///
+/// Ported from Darner ae6d50b3 by Jesper-Andersson and a73884f1 by
+/// andrewpozdnakov7, GPL-3.0-or-later.
+fn phase_count(render: u32, display: u32) -> i32 {
+    let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -1917,6 +1970,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // (bottom-level builds held back on this list go before the upscaler: `crate::rt::between`)
+        crate::rt::between(list, crate::rt_tune::Between::Upscaler);
         let found = (
             input_resource(list, color),
             input_resource(list, depth),
@@ -2000,6 +2055,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 drop(old_rr);
                 if let Some(rr_feature) = rr_feature {
+                    // Where Ray Reconstruction keeps an old light it is asked to follow the new.
+                    let kept_light = rr::kept_light::mask(list, render, reset || rr::switching(true));
                     crate::cardzones::own(list, "layer: upscaler (DLSS Ray Reconstruction)");
                     let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                     let world_to_view = guides.view.world_to_camera_view();
@@ -2053,7 +2110,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         );
                         map.set_resource(
                             c"DLSSD.ResponsivityMask",
-                            guides.responsivity_mask.as_ref().map_or(std::ptr::null_mut(), ID3D12Resource::as_raw),
+                            // (the title's own masks are asked for by name, LARP_RR_RESPONSIVITY: they win)
+                            guides
+                                .responsivity_mask
+                                .as_ref()
+                                .or(kept_light.as_ref())
+                                .map_or(std::ptr::null_mut(), ID3D12Resource::as_raw),
                         );
                         map.set_resource(
                             c"DLSS.TransparencyLayer",
@@ -2096,6 +2158,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     list.hold(Box::new((rr_feature, guides._held)));
                     if succeeded(result) {
                         rr::took(true);
+                        crate::cardzones::own(list, "layer: RR kept light mask");
+                        let evaluated = rr::kept_light::Evaluated {
+                            color: color_res,
+                            layer: guides.transparency_layer.as_ref(),
+                            normals: &guides.normals,
+                            depth: depth_res,
+                            motion: vectors_res,
+                            motion_scale: scale,
+                            out: out_res,
+                            render,
+                            output: upscale,
+                            reset: rr_reset,
+                        };
+                        if rr::kept_light::follow(list, &evaluated) {
+                            state.after_foreign(list);
+                        }
                         EVALUATED.fetch_add(1, Relaxed);
                         RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                         code = FFX_OK;
@@ -2232,6 +2310,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // Non-finite texels in what DLSS reads: counted, and cleaned with LARP_DLSS_SANITIZE=1.
+        crate::cardzones::own(list, "layer: DLSS input count/clean");
+        let vector_render = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        // Who wrote them (LARP_NAN_WHO): the frame's last count, and its turn.
+        if nanwho::on() && nanwho::boundary(list, title_vectors, vector_render) {
+            state.after_foreign(list);
+        }
+        let (clean_color, clean_vectors) = sanitize::record_pair(list, state, color, render, vectors, vector_render);
+        let (color, vectors) = (clean_color.unwrap_or(color), clean_vectors.unwrap_or(vectors));
+        // The title's reactive and transparency masks as DLSS's bias mask (`bias_mask`).
+        crate::cardzones::own(list, "layer: DLSS bias mask");
+        let title_mask = |title: This, state_at: usize| {
+            (!title.is_null() && crate::resource::host_resource(title).is_some())
+                .then(|| bias_mask::TitleMask { title, state: read::<u32>(desc, state_at) })
+        };
+        let bias = bias_mask::record(
+            list,
+            state,
+            title_mask(reactive, 0xD8 + 0x28),
+            title_mask(transparency, 0x108 + 0x28),
+            render,
+            ctx.max_render,
+        );
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -2255,6 +2356,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            // Set each time: the map keeps what it was given.
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias.unwrap_or(std::ptr::null_mut()));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -2324,11 +2427,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, REMAKE_MAX_WAIT, RemakeStep, parse_negate_jitter, parse_preset, remake_step};
+    use super::{History, REMAKE_MAX_WAIT, RemakeStep, parse_negate_jitter, parse_preset, phase_count, remake_step};
     use std::time::Duration;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn jitter_phases_round_up_to_nvidias_table() {
+        // Render width against a 2560 display: Performance, Balanced, Quality, Ultra Performance.
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(1485, 2560), 24);
+        assert_eq!(phase_count(1707, 2560), 18);
+        assert_eq!(phase_count(1712, 2560), 18);
+        assert_eq!(phase_count(853, 2560), 73);
+        assert_eq!(phase_count(1280 * 3, 1280 * 9), 72);
+        assert_eq!(phase_count(2560, 2560), 8);
+        // Just over an integer: 24.000542... must round up to 25.
+        assert_eq!(phase_count(1478, 2560), 25);
+        assert_eq!(phase_count(1414, 3840), 60);
+        assert_eq!(phase_count(1, u32::MAX), i32::MAX);
+    }
 
     #[test]
     fn a_remake_waits_for_the_title_to_settle_then_for_the_release() {
@@ -2492,6 +2611,21 @@ mod tests {
         assert!(!should_raise_reset_request(0x1000, NOT_TAKEN, 2, true));
         assert!(!should_raise_reset_request(0x1000, 2, 2, true));
         assert!(should_raise_reset_request(0x1000, 1, 2, true));
+    }
+
+    #[test]
+    fn stepping_through_the_modes_asks_for_one_reset() {
+        use super::{SETTLE, settled};
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut since = None;
+        // Mode 2 is only passed on the way to mode 3: no frame asks for a reset to it.
+        let asked = |ms: u64| if ms < 1100 { 2 } else { 3 };
+        let first = (0..5000).step_by(8).find(|&ms| settled(&mut since, asked(ms), at(ms))).expect("asked for in the end");
+        assert_eq!(asked(first), 3);
+        assert!(first as u128 >= 1100 + SETTLE.as_millis(), "{first}");
+        // Until the reset has taken it.
+        assert!(settled(&mut since, 3, at(first + 8)));
     }
 }
 

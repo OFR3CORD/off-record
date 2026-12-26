@@ -238,6 +238,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    larp_core::leaving::exits_with(code);
+    super::lifecycle::end_mods(std::time::Instant::now());
     host::exit(code)
 }
 
@@ -590,6 +592,10 @@ mod host {
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        // (The title's own process, by its pseudo handle.)
+        if process as isize == -1 {
+            larp_core::leaving::leave();
+        }
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

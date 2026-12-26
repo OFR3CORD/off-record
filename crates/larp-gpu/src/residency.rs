@@ -1,25 +1,30 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
-//! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
-//! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
-//! buffers, frame-generation surfaces, and GPU work heaps the same as cold
-//! streamed textures or system-memory staging buffers, causing eviction stalls
-//! when hot frame resources are paged out across PCIe.
+//! What Windows sets by itself (Microsoft's "Residency" page, "Default
+//! priority algorithm"): what is created with the flags of a render target, a
+//! depth buffer or unordered access gets `HIGH` plus its size in steps of
+//! 10 MB; everything else gets `NORMAL`. On a full card the lower ones leave it
+//! first. So committed targets, depth buffers, their twins, and textures and
+//! buffers for unordered access keep what Windows gives them
+//! ([`set_resource`]): a value set here could only put them lower. (Until
+//! 2026-12-26 those for unordered access alone were set to `0x9000_0000`,
+//! below `HIGH`, and the targets to `HIGH` without their size. After Darner
+//! 5cc16033 and 67f13888 by trustno1-coder, GPL-3.0-or-later.)
 //!
-//! This module assigns a four-tier priority hierarchy strictly within D3D12's
-//! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
-//! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
+//! A heap says nothing of what is placed in it, so heaps are set here, within
+//! D3D12's guaranteed range (`LOW` up to `MAXIMUM`, which is not guaranteed on
+//! all systems and not used):
 //!
-//! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
-//!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, card-local buffer heaps (`heaps::Kind::Card`),
-//!   and the allocator's placed-texture heaps that hold only targets (`crate::texheap`).
+//! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`, plus
+//!   a heap's size as Windows adds it, so that these rank with targets of their
+//!   size): card-local buffer heaps (`heaps::Kind::Card`), the allocator's
+//!   placed-texture heaps that hold only targets (`crate::texheap`), and frame
+//!   generation and sharpening surfaces without one of the flags.
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
-//!   committed unordered-access textures, shader-writable card buffers, and
-//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
-//! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
-//!   sampled textures, so WDDM trims cold streamed textures before hot targets.
+//!   heaps of one buffer, and card memory the CPU maps (`GPU_UPLOAD` / NVAPI
+//!   CVV).
+//! - *(Windows' own `NORMAL`, `0x7800_0000`)*: read-only streamed and sampled
+//!   textures, so that they leave the card before the frame's targets.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
 //!   system-memory upload, read-back, and shared staging heaps/buffers.
 //!
@@ -35,6 +40,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
     ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -46,11 +53,11 @@ const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9
 /// Residency tier for a committed resource or `ID3D12Heap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
-    /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
-    /// and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
+    /// Card-local buffer heaps, the heaps that hold only targets, and
+    /// frame-gen/sharpening surfaces (`D3D12_RESIDENCY_PRIORITY_HIGH`).
     Critical,
-    /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
-    /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
+    /// Heaps of one buffer, and CPU-visible VRAM buffers (strictly above
+    /// WDDM `NORMAL`, below `Critical`).
     Elevated,
     /// System-memory upload, read-back, and shared staging allocations
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
@@ -64,6 +71,20 @@ impl Priority {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+
+    /// [`Self::raw`] of a heap of `bytes`: [`Priority::Critical`] with the size
+    /// in steps of 10 MB in the low 16 bits, as Windows' own default has it.
+    const fn raw_of_heap(self, bytes: u64) -> D3D12_RESIDENCY_PRIORITY {
+        let raw = self.raw();
+        match self {
+            Self::Critical => {
+                let steps = bytes / 10_000_000;
+                // (`HIGH` is 0xA001_0000: its low 16 bits are clear.)
+                D3D12_RESIDENCY_PRIORITY(raw.0 | if steps > 0xFFFF { 0xFFFF } else { steps as i32 })
+            }
+            _ => raw,
         }
     }
 
@@ -106,40 +127,29 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
-/// residency tier, or `None` to leave read-only/streamed textures at WDDM's
-/// default `NORMAL` priority.
-///
-/// Bit definitions match `D3D12_RESOURCE_FLAGS`:
-/// `0x1` = `ALLOW_RENDER_TARGET`, `0x2` = `ALLOW_DEPTH_STENCIL`,
-/// `0x4` = `ALLOW_UNORDERED_ACCESS`.
-#[inline]
-pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
-    const ALLOW_RENDER_TARGET: u32 = 1;
-    const ALLOW_DEPTH_STENCIL: u32 = 2;
-    const ALLOW_UNORDERED_ACCESS: u32 = 4;
-    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
-        Some(Priority::Critical)
-    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
-    } else {
-        None
-    }
+/// Whether Windows gives a resource of `flags` its highest default (module
+/// comment): made as a render target, a depth buffer or for unordered access.
+fn windows_high(flags: D3D12_RESOURCE_FLAGS) -> bool {
+    let high = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    flags.0 & high.0 != 0
 }
 
-/// The priority to give the allocator's pool of placed-texture heaps that hold only targets
-/// (`crate::texheap`, `d3d12ma/shim.cpp`): [`Priority::Critical`]'s, or 0 (the allocator then
-/// sets none) with the priorities off. Its other pools, streamed textures and mip handles'
+/// The priority to give the allocator's pool of placed-texture heaps of `bytes` that hold only
+/// targets (`crate::texheap`, `d3d12ma/shim.cpp`): [`Priority::Critical`]'s, or 0 (the allocator
+/// then sets none) with the priorities off. Its other pools, streamed textures and mip handles'
 /// textures, are left at `NORMAL`.
-pub(crate) fn for_target_heaps() -> u32 {
+pub(crate) fn for_target_heaps(bytes: u64) -> u32 {
     if enabled() {
-        Priority::Critical.raw().0 as u32
+        Priority::Critical.raw_of_heap(bytes).0 as u32
     } else {
         0
     }
 }
 
-/// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
+/// Sets the WDDM residency priority of a **committed** `ID3D12Resource`, unless
+/// Windows' own is at least as high ([`windows_high`]).
 ///
 /// Must not be called on placed resources (call [`set_heap`] on their owning
 /// `ID3D12Heap` instead).
@@ -147,8 +157,12 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
+    // SAFETY: a live resource.
+    if priority != Priority::Low && windows_high(unsafe { resource.GetDesc() }.Flags) {
+        return;
+    }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable(device, &pageable, priority, priority.raw());
     }
 }
 
@@ -159,11 +173,13 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
         return;
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        // SAFETY: a live heap.
+        let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+        set_pageable(device, &pageable, priority, priority.raw_of_heap(bytes));
     }
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority, raw: D3D12_RESIDENCY_PRIORITY) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
@@ -171,7 +187,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         return;
     };
     let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
+    let priorities = [raw];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     match result {
@@ -213,13 +229,13 @@ mod tests {
         D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESIDENCY_PRIORITY_HIGH,
         D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
         D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
         ID3D12Heap, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, set_heap, set_resource, windows_high};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -249,21 +265,25 @@ mod tests {
         assert!(normal < elevated);
         assert!(elevated < critical);
         assert!(critical < max);
+        // A heap's size counts as Windows counts it, and never past the bits it has.
+        let heap = |p: Priority, bytes| p.raw_of_heap(bytes).0 as u32;
+        assert_eq!(heap(Priority::Critical, 64 << 20), critical + 6);
+        assert_eq!(heap(Priority::Critical, u64::MAX), critical + 0xFFFF);
+        assert!(heap(Priority::Critical, u64::MAX) < max);
+        assert_eq!(heap(Priority::Elevated, 64 << 20), elevated);
+        assert_eq!(heap(Priority::Low, 64 << 20), low);
     }
 
     #[test]
-    fn texture_flags_classify_targets_uavs_and_read_only_textures() {
-        // Plain read-only / streamed texture -> untouched WDDM NORMAL.
-        assert_eq!(for_texture_flags(0), None);
-        // Deny-shader-resource (0x8) without RT/DS/UAV -> untouched NORMAL.
-        assert_eq!(for_texture_flags(0x8), None);
-        // Render target, depth-stencil, or combined with UAV -> Critical.
-        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        // Compute UAV-only texture -> Elevated.
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    fn what_windows_already_puts_highest_is_left_alone() {
+        // A target, a depth buffer, unordered access, and with others beside them.
+        for flags in [1, 2, 4, 5, 6, 0x24] {
+            assert!(windows_high(D3D12_RESOURCE_FLAGS(flags)), "{flags:#x}");
+        }
+        // None; not read by shaders; simultaneous access.
+        for flags in [0, 8, 0x20] {
+            assert!(!windows_high(D3D12_RESOURCE_FLAGS(flags)), "{flags:#x}");
+        }
     }
 
     #[test]
@@ -277,7 +297,7 @@ mod tests {
 
         let before = counts();
 
-        // 1. Committed DEFAULT UAV buffer -> Elevated.
+        // 1. Committed DEFAULT buffers: one for unordered access is left alone, a plain one -> Elevated.
         let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let uav_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -304,6 +324,21 @@ mod tests {
         }
         .expect("CreateCommittedResource (default) failed");
         set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+        assert_eq!(counts(), before, "a buffer for unordered access keeps Windows' own");
+        let mut plain_buf: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut plain_buf,
+            )
+        }
+        .expect("CreateCommittedResource (plain) failed");
+        set_resource(&device, plain_buf.as_ref().unwrap(), Priority::Elevated);
 
         // 2. Committed UPLOAD buffer -> Low.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };

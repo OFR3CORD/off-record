@@ -1,5 +1,9 @@
 //! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! does not see (Switch Pro, 8BitDo, generic ones). A DualShock 4 or a
+//! DualSense is not SDL's here: our own reader takes it ([`super::playstation`]),
+//! which alone sends the title's trigger effects and its light bar, and SDL is
+//! told to leave those pads alone ([`left_alone`]). With `LARP_DUALSENSE=0`,
+//! where that reader does not run, SDL reads them as well.
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -22,7 +26,7 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -105,6 +109,27 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
+
+/// The hints that keep SDL off the pads our own reader takes ([`super::playstation::PRODUCTS`]):
+/// they are no gamepads to it, and its own drivers for them do not open them, which would write
+/// to a pad our reader writes to. Empty where that reader is `off`.
+fn left_alone(off: bool) -> Vec<(CString, CString)> {
+    if off {
+        return Vec::new();
+    }
+    let pads: Vec<String> = super::playstation::PRODUCTS
+        .iter()
+        .map(|(vendor, product)| format!("{vendor:#06x}/{product:#06x}"))
+        .collect();
+    [
+        ("SDL_GAMECONTROLLER_IGNORE_DEVICES", pads.join(",")),
+        ("SDL_JOYSTICK_HIDAPI_PS4", "0".to_owned()),
+        ("SDL_JOYSTICK_HIDAPI_PS5", "0".to_owned()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((CString::new(name).ok()?, CString::new(value).ok()?)))
+    .collect()
+}
 
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
@@ -236,18 +261,25 @@ struct Shared {
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads, our own PlayStation reader's in the slots SDL has none for, the
+/// keyboard as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    ps: host::PsPads,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        if slot == 0 {
+            self.ps.refresh();
+        }
+        let pads = *lock(&self.shared.pads);
+        let Some(pad) = pads[slot] else {
             self.packets.gone(slot);
-            return None;
+            return self.ps.pad(slot, |i| pads[i].is_some());
         };
+        host::not_ps(slot);
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
     }
@@ -264,6 +296,9 @@ impl Source for Sdl {
         // so its resends do not set the pad's motors over the output's.
         let mut handed = false;
         Box::new(move |slot, low, high| {
+            if host::ps_rumble(slot, low, high) {
+                return;
+            }
             if slot == 0 {
                 crate::impulse::grip(low, high);
                 if crate::impulse::takes_slot(0) {
@@ -300,6 +335,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                ps: host::PsPads::default(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -320,6 +356,9 @@ fn sdl() -> Result<(Api, String), String> {
         // SDL_Init refuses a process whose entry point is not SDL's without it.
         (api.set_main_ready)();
         for (name, value) in HINTS {
+            (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        for (name, value) in left_alone(super::playstation::mode() == super::playstation::Mode::Off) {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
@@ -615,6 +654,23 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pad our own reader takes is named to SDL in the form SDL reads
+    /// (`0x<vendor>/0x<product>`, commas between), and no other; none without that reader.
+    #[test]
+    fn sdl_is_told_to_leave_the_playstation_pads_alone() {
+        let hints = left_alone(false);
+        let value = |name: &str| {
+            hints.iter().find(|(n, _)| n.to_str() == Ok(name)).map(|(_, v)| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            value("SDL_GAMECONTROLLER_IGNORE_DEVICES").as_deref(),
+            Some("0x054c/0x05c4,0x054c/0x09cc,0x054c/0x0ba0,0x054c/0x0ce6,0x054c/0x0df2")
+        );
+        assert_eq!(value("SDL_JOYSTICK_HIDAPI_PS4").as_deref(), Some("0"));
+        assert_eq!(value("SDL_JOYSTICK_HIDAPI_PS5").as_deref(), Some("0"));
+        assert!(left_alone(true).is_empty());
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

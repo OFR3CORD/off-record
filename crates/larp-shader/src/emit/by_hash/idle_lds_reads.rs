@@ -52,6 +52,9 @@
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
+    // CS_Emit_Static_Sphere: inactive lanes can retain float bits as the address of the read at 0x4128
+    // (larpcity/larp 94d17b14 by Yaroslav Gontovoy, #5329, GPL-3.0-or-later).
+    0x06cf47dbd76827cd,
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate

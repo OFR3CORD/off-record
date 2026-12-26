@@ -2,8 +2,8 @@
 //! wrote as `channel = test` in `launcher.ini` at the install's root, the
 //! folder above the one with the executable (`bin`). Measurements that
 //! cost the card or the processor something are on by default for the test
-//! channel only (`crate::cardzones::times`; the app's model-slot watch),
-//! each with a switch of its own that decides instead.
+//! channel only (`crate::cardzones::times`), each with a switch of its own
+//! that decides instead.
 //!
 //! Read once and kept: the launcher writes the file before the start.
 

@@ -475,6 +475,26 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
+/// Runs `f` under the name `name` of the layer's own work, then puts what is recorded after
+/// it back under the mark that stood before: for work of the layer's that goes onto a list
+/// in the middle of a title command's recording, behind that command's own mark
+/// (`crate::rt::flush_tops` from a program's structure views).
+pub(crate) fn own_within(list: &HostList, name: &'static str, f: impl FnOnce()) {
+    if !on() {
+        f();
+        return;
+    }
+    let key = list.zones.key.load(Ordering::Relaxed);
+    let stood = list.zones.marks().marks.last().map(|m| (m.scope, m.name.clone()));
+    own(list, name);
+    f();
+    if let Some((scope, name)) = stood
+        && list.zones.key.load(Ordering::Relaxed) != key
+    {
+        marked(&list.list, &list.zones, key, scope, name);
+    }
+}
+
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
     list: &ID3D12GraphicsCommandList,
@@ -1757,6 +1777,27 @@ static DUMPS: AtomicU64 = AtomicU64::new(0);
 /// How often the kinds are written ([`kinds`]).
 const KINDS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// [`KINDS_EVERY`], or `LARP_CARD_KINDS_SECS` (5 to 600 seconds) where it is set: a dump is
+/// written at the first report that ends this long after the dump before.
+fn kinds_every() -> std::time::Duration {
+    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| kinds_every_of(std::env::var("LARP_CARD_KINDS_SECS").ok().as_deref()))
+}
+
+/// [`kinds_every`] from `LARP_CARD_KINDS_SECS` (`None`: not set).
+fn kinds_every_of(value: Option<&str>) -> std::time::Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (5..=600).contains(s))
+        .map_or(KINDS_EVERY, std::time::Duration::from_secs)
+}
+
+/// The dumps of the kinds written so far: the number of the dump the work recorded now goes
+/// into, less one.
+pub(crate) fn dumps() -> u64 {
+    DUMPS.load(Ordering::Relaxed)
+}
+
 /// The most a dump of the kinds takes in the log, in bytes: some 1,600
 /// kinds of 85 bytes, against the 1,450-1,750 seen in five seconds in the
 /// world. Where more do not fit, the lightest are one line ([`kinds_text`]).
@@ -1801,7 +1842,7 @@ fn kinds_frames(frames: u64) {
     };
     m.frames += frames;
     let secs = m.since.elapsed();
-    if secs < KINDS_EVERY {
+    if secs < kinds_every() {
         return;
     }
     let done = std::mem::replace(m, fresh());
@@ -2050,7 +2091,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KINDS_BYTES, KINDS_GROUPS, KindRow, Sum, add_copy_kinds, copy_wait_text, fig, kinds_on,
+        KINDS_BYTES, KINDS_GROUPS, KindRow, Sum, add_copy_kinds, copy_wait_text, fig, kinds_every_of, kinds_on,
         kinds_text, lists_only_on, times_on,
     };
 
@@ -2158,6 +2199,19 @@ mod tests {
         assert_eq!(fig(1.5), "1.500");
         assert_eq!(fig(0.0123), "0.0123");
         assert_eq!(fig(0.000123), "1.23e-4");
+    }
+
+    /// `LARP_CARD_KINDS_SECS`: a minute unless 5 to 600 seconds are asked.
+    #[test]
+    fn kinds_period() {
+        let secs = |v| kinds_every_of(v).as_secs();
+        assert_eq!(secs(None), 60);
+        assert_eq!(secs(Some("10")), 10);
+        assert_eq!(secs(Some(" 5\r\n")), 5);
+        assert_eq!(secs(Some("600")), 600);
+        for other in ["", "4", "601", "ten", "-10"] {
+            assert_eq!(secs(Some(other)), 60);
+        }
     }
 
     /// `LARP_CARD_KINDS`: on with the sums unless 0 or off.

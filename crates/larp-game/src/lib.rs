@@ -32,7 +32,7 @@ pub struct KnownBuild {
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
     /// Title patches for DLSS Ray Reconstruction (`LARP_RR=1`): disable
-    /// separate reflection filters and shadow denoising, bypass reflection
+    /// separate reflection filters, bypass reflection
     /// history, trace opaque reflections at full resolution, and disable
     /// opaque screen-space tracing.
     pub rr_patches: &'static [CodePatch],
@@ -56,26 +56,18 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x00],
         },
         // The profile's blur count -> 0: no bilateral blur, no history update.
+        // `mov ecx, 0` with a REX prefix, not `xor ecx, ecx`: the title's `jne` at +0x1eed744 still needs
+        // the flags from before this place, and the zero flag of the `xor` had it make its object anew
+        // every time (seen by Layne/larp, GPL-3.0-or-later).
         CodePatch {
             name: "reflections: blur count 0",
             rva: 0x1ee_d726,
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
-            write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
+            write: &[0x40, 0xb9, 0x00, 0x00, 0x00, 0x00],
         },
-        // The two calls of the shadow mask's denoise stage (its passes 12 to
-        // 21, in place): the lighting reads the traced mask.
-        CodePatch {
-            name: "shadows: denoise stage not called",
-            rva: 0x142_8187,
-            expect: &[0xe8, 0xa4, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
-        CodePatch {
-            name: "shadows: denoise stage not called (second mask)",
-            rva: 0x142_81d4,
-            expect: &[0xe8, 0x57, 0x22, 0x00, 0x00],
-            write: &[0x0f, 0x1f, 0x44, 0x00, 0x00],
-        },
+        // (Darner also leaves out the two calls of the shadow masks' denoise stage, title+0x1428187 and
+        // +0x14281d4. The local lights' denoiser goes with it, and every lamp's shadow edge then stood
+        // in square blocks. The shadows stay the title's.)
         // The `je` past the camera-cut branch of the reflections' frame setup:
         // their history is invalid every frame.
         CodePatch {

@@ -923,6 +923,9 @@ struct State {
 
 pub struct Hub {
     object: Object,
+    /// The object handed to mods ([`is_a_mods`]): what they read is not
+    /// counted as read by the title.
+    watcher: Object,
     devices: [Device; DEVICES],
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
@@ -962,6 +965,10 @@ impl Hub {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
+            watcher: Object {
+                vtable: &INPUT,
+                hub: std::ptr::null(),
+            },
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
@@ -979,6 +986,7 @@ impl Hub {
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
             (*hub).object.hub = hub;
+            (*hub).watcher.hub = hub;
             for device in &mut (*hub).devices {
                 device.hub = hub;
             }
@@ -1200,13 +1208,17 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts, else from XInput; a
+/// DualShock 4 or DualSense from our own reader beside either
+/// ([`host::PsPads`]), and the keyboard either way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!(
+                "host pads: from XInput, and DualShock 4 and DualSense read directly; other pads (Switch Pro, 8BitDo) \
+                 need SDL: {why}"
+            );
             Box::new(host::Host::default())
         }
     }
@@ -1217,15 +1229,51 @@ static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(ho
 type This = *const Object;
 type Out = *mut *const c_void;
 
+/// The module of the host's the caller of our caller lies in: the title's
+/// images are such modules too (`larp_loader` has the host load them).
+#[cfg(windows)]
+#[inline(never)]
+fn calling_module() -> Option<usize> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+    };
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: room for one frame; skips this function and its caller.
+    if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } != 1 {
+        return None;
+    }
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: looks up the module holding the address, no reference taken.
+    (unsafe { GetModuleHandleExW(flags, frame as *const u16, &mut module) } != 0).then_some(module as usize)
+}
+
+#[cfg(not(windows))]
+fn calling_module() -> Option<usize> {
+    None
+}
+
+/// Whether code in `module` is a mod's and not the title's: a module that is
+/// none of the images mapped for the title. A script loader reads the pads for its
+/// scripts this way, through the title's own import.
+fn is_a_mods(module: Option<usize>) -> bool {
+    module.is_some_and(|base| crate::runtime::image_path(base).is_none())
+}
+
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::debug!("GameInputCreate: called");
+    let by_mod = is_a_mods(calling_module());
+    tracing::debug!(by_mod, "GameInputCreate: called");
     larp_gpu::on_window_input(mnk::window_message);
     if out.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the title passes room for a pointer.
-    unsafe { out.write(&HUB.object) };
+    unsafe { out.write(if by_mod { &HUB.watcher } else { &HUB.object }) };
+    if by_mod {
+        tracing::info!("input: a mod reads the pads too; its reads take nothing from the title");
+    }
     S_OK
 }
 
@@ -1277,7 +1325,10 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let by_title = !std::ptr::eq(this, &hub.watcher);
+    if by_title {
+        stats::call(stats::Call::Current, hub.index(device));
+    }
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1303,13 +1354,16 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
+    if by_title {
+        counted(&state, hub.index(device), found, true);
+    }
     let seen = found.and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    // A tap waits for the title to have read it, whoever else has.
+    if by_title && result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
     result
 }
 
@@ -1895,10 +1949,78 @@ mod host {
         }
     }
 
+    /// The pads of our own PlayStation reader (`super::playstation`) in the slots another
+    /// source (XInput here, SDL in `super::sdl`) has no pad for. That source's pads come first:
+    /// a remapper can present the same pad twice.
+    #[derive(Default)]
+    pub(super) struct PsPads {
+        cache: Vec<(u64, PadState)>,
+    }
+
+    impl PsPads {
+        /// The pads' latest states, once a poll before its slots; the first call starts the reader.
+        pub(super) fn refresh(&mut self) {
+            if super::playstation::mode() == super::playstation::Mode::Off {
+                self.cache.clear();
+            } else {
+                super::playstation::pads_into(&mut self.cache);
+            }
+        }
+
+        /// The pad for `slot`, which the other source leaves empty; `taken` says of the slots
+        /// before it which of them the other source has a pad in.
+        pub(super) fn pad(&self, slot: usize, taken: impl Fn(usize) -> bool) -> Option<PadState> {
+            let Some((id, pad)) = self.of(slot, taken) else {
+                ps_slot(slot, u64::MAX);
+                return None;
+            };
+            ps_slot(slot, id);
+            ACTIVITY.observe(slot, &pad, now());
+            Some(pad)
+        }
+
+        fn of(&self, slot: usize, taken: impl Fn(usize) -> bool) -> Option<(u64, PadState)> {
+            let empty_before = (0..slot).filter(|&i| !taken(i)).count();
+            self.cache.get(empty_before).copied()
+        }
+    }
+
+    /// The other source has a pad in `slot`.
+    pub(super) fn not_ps(slot: usize) {
+        ps_slot(slot, u64::MAX);
+    }
+
+    /// Hands motor speeds to the PlayStation pad in `slot`; false where there is none.
+    pub(super) fn ps_rumble(slot: usize, low: u16, high: u16) -> bool {
+        let id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+        if id != u64::MAX {
+            super::playstation::rumble(id, low, high);
+        }
+        id != u64::MAX
+    }
+
+    /// The first pad of our reader takes the first slot the other source leaves empty, the next
+    /// one the next, whatever lies between.
+    #[test]
+    fn playstation_pads_fill_the_slots_the_other_source_leaves_empty() {
+        let pad = |buttons| PadState { buttons, ..Default::default() };
+        let pads = PsPads { cache: vec![(7, pad(A)), (9, pad(B))] };
+        let filled = |taken: [bool; PADS]| -> Vec<Option<u64>> {
+            (0..PADS).map(|slot| if taken[slot] { None } else { pads.of(slot, |i| taken[i]).map(|(id, _)| id) }).collect()
+        };
+        let mut taken = [false; PADS];
+        assert_eq!(filled(taken)[..3], [Some(7), Some(9), None]);
+        taken[0] = true;
+        assert_eq!(filled(taken)[..4], [None, Some(7), Some(9), None]);
+        taken[2] = true;
+        assert_eq!(filled(taken)[..4], [None, Some(7), None, Some(9)]);
+        assert!(PsPads::default().of(0, |_| false).is_none());
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
+        ps: PsPads,
     }
 
     impl Source for Host {
@@ -1917,11 +2039,7 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
+                self.ps.refresh();
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1930,7 +2048,7 @@ mod host {
                 let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
-                    ps_slot(slot, u64::MAX);
+                    not_ps(slot);
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1942,16 +2060,7 @@ mod host {
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            self.ps.pad(slot, |i| CONNECTED[i].load(Ordering::Relaxed))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1960,9 +2069,7 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
+                if ps_rumble(slot, low, high) {
                     return;
                 }
                 if slot == 0 {
@@ -2122,5 +2229,84 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod other_readers {
+    use super::*;
+
+    struct NoPad;
+
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    #[test]
+    fn a_tap_a_mod_has_read_still_waits_for_the_title() {
+        let hub = Hub::new(Box::new(NoPad));
+        let rest = PadState::default();
+        let tap = PadState { buttons: A, ..rest };
+        {
+            let mut state = hub.state();
+            assert_eq!(state.taps[0].poll(tap, true, 1), tap);
+            state.update(&hub.devices, 0, Some(Value::Pad(tap)), 1, &mut Vec::new());
+        }
+        let read = |object: This| {
+            let mut reading = std::ptr::null();
+            assert_eq!(current_reading(object, GAMEPAD_KIND, std::ptr::null(), &mut reading), S_OK);
+            reading_release(reading.cast());
+        };
+        read(&hub.watcher);
+        assert_eq!(hub.state().taps[0].poll(rest, true, 2), tap, "read by a mod alone");
+        read(&hub.object);
+        assert_eq!(hub.state().taps[0].poll(rest, true, 3), rest, "read by the title");
+    }
+
+    #[test]
+    fn only_a_module_that_is_no_image_of_the_titles_is_a_mods() {
+        let (title, dll) = (0x1234_0000, 0x5678_0000);
+        assert!(is_a_mods(Some(title)));
+        crate::runtime::set_image_path(title, std::path::Path::new("title.exe"));
+        assert!(!is_a_mods(Some(title)), "the title, which the host loaded as a module");
+        assert!(is_a_mods(Some(dll)));
+        assert!(!is_a_mods(None), "code on pages of ours, such as a hook's");
+        crate::runtime::forget_image(title);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_caller_is_known_by_its_module() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        extern "system" fn asks(module: &mut Option<usize>) {
+            *module = calling_module();
+        }
+        let mut module = None;
+        asks(&mut module);
+        // SAFETY: this program's own module.
+        assert_eq!(module, Some(unsafe { GetModuleHandleW(std::ptr::null()) } as usize));
+
+        // From a page no module holds:
+        // sub rsp, 28h; mov rax, asks; call rax; add rsp, 28h; ret.
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8];
+        code.extend((asks as *const () as usize as u64).to_le_bytes());
+        code.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        // SAFETY: a page of our own, written before it runs, with that one-argument Win64 routine.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            std::mem::transmute::<*mut c_void, extern "system" fn(&mut Option<usize>)>(page)(&mut module);
+        }
+        assert_eq!(module, None);
     }
 }

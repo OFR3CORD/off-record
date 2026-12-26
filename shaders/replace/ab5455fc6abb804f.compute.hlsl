@@ -20,7 +20,7 @@
 //   fma(b, -a, c), one rounding of the same exact product.
 //
 // Derived from the 191ecaed66eea3b1 rewrite by jstBRA
-// (upstream larp 9e7b1c3c, #5603, GPL-3.0-or-later), as ported here in 9b172b37.
+// (upstream larp 9e7b1c3c, #5603, GPL-3.0-or-later).
 //
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
 //   [numthreads(256, 1, 1)], no [WaveSize].

@@ -148,6 +148,11 @@
 //   6d7fe7745ab9c6d8, so the normal's sign and the facing test match the console's.
 
 #include "view_heap_layout.hlsli"
+#include "table_constants.hlsli"
+// The constant views the program's translation reads through root SRVs of its own, read so in the direct form
+// (tools/direct_views.py; register, root parameter of the table, entry, end of the bytes read).
+LARP_DIRECT_VIEW(128, 1, 21, 416);
+LARP_DIRECT_VIEW(129, 0, 132, 2840);
 
 static uint _591;
 
@@ -190,7 +195,7 @@ RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_COUNTS_AT 34000u
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 // Diagnostic only (the position counts of rt.rs): compiled in with -DLARP_RT_COUNTS, otherwise a wave
-// count and an atomic per call site cost up to ~1.4 ms a frame (port of vodka d582f18/c446437, GPL-3.0).
+// count and an atomic per call site cost up to ~1.4 ms a frame (port of vodka d582f18/c446437, GPL-3.0-or-later).
 void rt_count(uint i, bool lanes)
 {
 #ifdef LARP_RT_COUNTS
@@ -6334,11 +6339,11 @@ void comp_main()
                     uint tl_169_384 = table_lists.Load<uint>(((((_169 + 384u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_169_384 = min(tl_169_384, NULL_SLOT);
                     RWBuffer<float4> h_RWBuffer_float4_169_384 = heap_RWBuffer_float4(s_169_384);
-                    uint tl_169_672 = table_lists.Load<uint>(((((_169 + 672u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                    uint tl_169_672 = LARP_DIRECT_WORD(128, table_lists.Load<uint>(((((_169 + 672u) >> 5u) << 2u) >> 2u) * 4 + 0));
                     bool cbp_169_672 = (tl_169_672 >> 31u) != 0u;
                     uint cbo_169_672 = cbp_169_672 ? (tl_169_672 << 4u) : 0u;
                     uint cbs_169_672 = min((cbp_169_672 ? HEAP_VIEW_SLOT : tl_169_672), NULL_SLOT);
-                    ByteAddressBuffer cb_169_672 = heap_ByteAddressBuffer(cbs_169_672);
+                    ByteAddressBuffer cb_169_672 = LARP_DIRECT_OR(128, heap_ByteAddressBuffer(cbs_169_672));
                     uint tl_202_640 = table_lists.Load<uint>(((((_202 + 640u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_202_640 = min(tl_202_640, NULL_SLOT);
                     ByteAddressBuffer h_ByteAddressBuffer_202_640 = heap_ByteAddressBuffer(s_202_640);
@@ -8323,11 +8328,11 @@ void comp_main()
                                                 uint _15485 = uint(_15483);
                                                 uint _15486 = uint(_15484);
                                                 uint _15508;
-                                                uint tl_202_4224 = table_lists.Load<uint>(((((_202 + 4224u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                                                uint tl_202_4224 = LARP_DIRECT_WORD(129, table_lists.Load<uint>(((((_202 + 4224u) >> 5u) << 2u) >> 2u) * 4 + 0));
                                                 bool cbp_202_4224 = (tl_202_4224 >> 31u) != 0u;
                                                 uint cbo_202_4224 = cbp_202_4224 ? (tl_202_4224 << 4u) : 0u;
                                                 uint cbs_202_4224 = min((cbp_202_4224 ? HEAP_VIEW_SLOT : tl_202_4224), NULL_SLOT);
-                                                ByteAddressBuffer cb_202_4224 = heap_ByteAddressBuffer(cbs_202_4224);
+                                                ByteAddressBuffer cb_202_4224 = LARP_DIRECT_OR(129, heap_ByteAddressBuffer(cbs_202_4224));
                                                 if (asfloat(uint2(_591, cb_202_4224.Load<uint>(((min((cbo_202_4224 + 2832u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y == (-1.0f))
                                                 {
                                                     _15508 = 3296329728u;

@@ -121,6 +121,18 @@ bool sun_rr(uint word)
     return SUN_RR_ON == word;
 }
 
+// crate::dlss::rr::sun::OWN: the player's choice "own points" (LARP_SUN_PATTERN=own), without Ray
+// Reconstruction. The mean, the blur and the noise stay the console's; only where a pixel's three extra rays
+// go changes (sun_ss_direction in sun_supersample.hlsli).
+static const uint SUN_OWN_ON = 0x4f574e34u;
+
+// Whether a pixel's extra rays are its own point of the disc turned round the centre. `word`: user-data
+// dword 0.
+bool sun_own(uint word)
+{
+    return (SUN_RR_ON == word) || (SUN_OWN_ON == word);
+}
+
 // The most results a pixel's mean holds, as a float's bits. `cap`: the console's (the bits of 4.0).
 uint sun_rr_frames(uint word, uint cap)
 {

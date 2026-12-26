@@ -291,6 +291,24 @@ impl Source for Scripted {
         if let Some((x, y)) = push.left_stick {
             (pad.left_x, pad.left_y) = (x, y);
         }
+        if let Some((x, y)) = push.right_stick {
+            (pad.right_x, pad.right_y) = (x, y);
+        }
+        // A test run's walk through the title's settings (`LARP_TITLE_MENU=...,walk`; nothing without it).
+        static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        if let Some(press) = crate::titlemenu::walk(STARTED.get_or_init(process_start).elapsed()) {
+            use crate::titlemenu::Press;
+            pad.buttons |= match press {
+                Press::Menu => MENU,
+                Press::A => A,
+                Press::B => B,
+                Press::Up => UP,
+                Press::Down => DOWN,
+                Press::Left => LEFT,
+                Press::Right => RIGHT,
+                Press::Next => RIGHT_SHOULDER,
+            };
+        }
         Some(pad)
     }
     fn keys(&mut self) -> Vec<super::KeyState> {

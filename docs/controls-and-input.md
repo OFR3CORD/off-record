@@ -88,7 +88,7 @@ $env:LARP_PROMPTS = 'keys'
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (the supported build), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
-   - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by Off Record's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and Off Record's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
+   - **With `SDL3.dll` in `bin\` too:** Off Record reads a DualSense or DualShock 4 itself and tells SDL to leave those pads alone, so the trigger effects and the light bar work either way (since 0.2.0; in 0.1.1 they were off while `SDL3.dll` was there). Only `LARP_DUALSENSE=0` hands these pads to SDL, without both.
 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or as environment variables):
    - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
@@ -120,6 +120,8 @@ Every row applies at once and is kept in `controls.ini`; the defaults (100%, all
 - **Game rumble** (on / off): everything the game itself asks for, grips and triggers, and a DualSense's haptics. Off leaves only the vehicle feedback.
 - **Vehicle feedback** switches, one per case the impulse triggers tell apart: braking, wheel spin and drifts, gear shifts, engine damage, crashes, landings.
 
+A passenger (in a taxi, say) feels only crashes and landings. A bicycle, a boat and an aircraft have no gear shifts, and a speed that sways a little is no new shift.
+
 The game's own rumble cannot be split by situation: it reaches Off Record only as motor levels. `LARP_IMPULSE_TRIGGERS=0` still turns the impulse triggers off entirely.
 
 ```ini
@@ -138,21 +140,21 @@ vibration_landings = 1
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
-Without extra files, `off-record.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
+Without `SDL3.dll`, `off-record.exe` reads PlayStation pads itself and all others through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
-`off-record.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
+`off-record.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there. The release zip has it in `bin\` since 0.1.1; the steps below are for a copy without it.
 
 1. Download the official Windows build from the [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (Off Record is built against SDL 3.4's headers; take a 3.4.x or newer release).
 2. Extract **`SDL3.dll`** only, into **`bin\`** (next to `off-record.exe`). To keep it somewhere else, set `LARP_SDL_PATH` to that folder.
 3. Start the game as usual. `logs\play.log` says which reader is in use:
-   - without the DLL: `host pads: from XInput, which sees no DualShock 4 or DualSense: SDL3.dll not loaded from …`
+   - without the DLL: `host pads: from XInput, and DualShock 4 and DualSense read directly; …`
    - with it, when a pad connects: `host pads: connected: <pad name>`
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
 - **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want: `LARP_PROMPTS=xbox`. Also make sure `LARP_CONTROLS` is not `mnk`.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
-- **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
+- **A DualSense or DualShock 4 is not read by SDL** (see section 2), whether `SDL3.dll` is there or not.
 
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
 

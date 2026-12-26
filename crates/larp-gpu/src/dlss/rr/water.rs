@@ -135,9 +135,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 step = (hw == width && hh == height) ? int2(1, 1) : int2(2, 2);
     int2 center = (hw == width && hh == height) ? int2(id.xy) : int2(id.xy >> 1);
     float distance = water_hit_in[center].x;
+    // A distance that is no number, or endless, is none: it is looked for beside, as where there was no
+    // ray. (Darner 2b62ac91 by trustno1-coder, GPL-3.0-or-later.)
+    if (!isfinite(distance)) {
+        distance = 0.0;
+    }
     bool has_owner = (flags & 2u) != 0u;
     bool center_traced = has_owner
-        ? (water_owner_in[center] != 0xffffffffu && (water_owner_in[center] & 0xa0000000u) == 0x80000000u)
+        ? (water_owner_in[center] != 0xffffffffu && (water_owner_in[center] & 0x20000000u) == 0u)
         : (distance != 0.0);
     if (!center_traced || distance == 0.0) {
         distance = 0.0;
@@ -161,7 +166,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             if (has_owner) {
                 uint ow = water_owner_in[sp];
-                if (ow == 0xffffffffu || (ow & 0xa0000000u) != 0x80000000u) {
+                if (ow == 0xffffffffu || (ow & 0x20000000u) != 0u) {
                     continue;
                 }
             }
@@ -336,5 +341,53 @@ mod tests {
         let bytecode = super::super::compile_cs(SOURCE, "main")
             .expect("water guides HLSL must compile");
         assert!(!bytecode.is_empty());
+    }
+
+    const SIZE: [u32; 2] = [16, 8];
+
+    /// The pass over water that lies in front of everything and faces as `word` says, with no
+    /// camera and no ray words: the directions and the distances it writes.
+    fn run(word: impl Fn(u32, u32) -> u32, distance: impl Fn(u32, u32) -> u16) -> Option<(Vec<u8>, Vec<u8>)> {
+        use super::super::passrig::{Input, Picture, run};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let water = Picture::of(DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, |x, y| (word(x, y) | 8 << 24).to_le_bytes());
+        let near = Picture::of(DXGI_FORMAT_R32_FLOAT, SIZE, |_, _| 0.02f32.to_le_bytes());
+        let behind = Picture::of(DXGI_FORMAT_R32_FLOAT, SIZE, |_, _| 0.01f32.to_le_bytes());
+        let hit = Picture::of(DXGI_FORMAT_R16G16_FLOAT, SIZE, |x, y| u32::from(distance(x, y)).to_le_bytes());
+        let mut words = [0u32; 16];
+        words[..2].copy_from_slice(&SIZE);
+        let mut out = run(
+            SOURCE,
+            "main",
+            8,
+            SIZE,
+            &words,
+            &[Input::Texture(water), Input::Texture(near), Input::Texture(behind), Input::Texture(hit), Input::NoBuffer, Input::NoTexture],
+            &[
+                Picture::of(super::convert::ALBEDO_FORMAT, SIZE, |_, _| [0; 8]),
+                Picture::of(super::convert::NORMALS_FORMAT, SIZE, |_, _| [0; 8]),
+                Picture::of(super::convert::HIT_FORMAT, SIZE, |_, _| [0; 2]),
+            ],
+        )?;
+        let hits = out.pop()?;
+        Some((out.pop()?, hits))
+    }
+
+    /// 10 everywhere but in one texel each that is no number, endless, or left the scene (-1): the first two
+    /// take their neighbour's, the last stays far away.
+    #[test]
+    fn a_distance_that_is_no_number_is_its_neighbours() {
+        let distance = |x, y| match (x, y) {
+            (3, 3) => 0x7e00,
+            (8, 3) => 0x7c00,
+            (12, 3) => 0xbc00,
+            _ => 0x4900,
+        };
+        let Some((_, hits)) = run(|_, _| 0x7ff_7ff, distance) else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let at = |x| super::super::passrig::halves(&hits, SIZE[0], [x, 3], 1)[0];
+        assert_eq!([at(1), at(3), at(8), at(12)], [10.0, 10.0, 10.0, 65504.0]);
     }
 }

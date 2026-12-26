@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use larp_game::hooks::{Function, HeapEvents, ViewItems};
+use larp_game::hooks::{Function, HeapEvents, HeapSplit, ViewItems};
 use larp_hle::heapfeed::{self, Event};
+use larp_hle::heapsplit;
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -1234,7 +1235,9 @@ unsafe fn table_looked(place: usize, material: usize, of: &Instances) {
     let Some((t, image)) = TABLE.get() else {
         return;
     };
-    if of.slots == 0 {
+    // (With the heap split the tables are in the card's memory: reading one
+    // for every draw would take longer than the frame.)
+    if of.slots == 0 || heapsplit::on() {
         return;
     }
     // SAFETY: by the contract: with slots the table's handle is H[n], and
@@ -1605,6 +1608,115 @@ extern "system" fn view_finished(vis: usize) -> u64 {
     result
 }
 
+/// The detours of the heap's split: the pool's making, the pointer's
+/// offset, and the two that bind constants.
+static SPLIT_ORIGINALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// Has the title write the first two parts of its graphics heap elsewhere:
+/// `to` takes the heap's address (the same for the processor and the card
+/// so far), the bytes of the two and of all three, and gives their new
+/// address. That address, if it was moved. Nothing is changed otherwise.
+///
+/// (The way is Darner's, `native/crates/darner-pc/src/render/engine.rs`
+/// `move_frames`, b71ed859, GPL-3.0-or-later; that one moves all three.)
+///
+/// # Safety
+/// `parts` and `bytes` are the title's variables, three words each, and
+/// `card` its variable of the card's address; no other thread uses them
+/// now, and nothing is written into the heap yet.
+unsafe fn move_parts(
+    pages: usize,
+    card: *const usize,
+    parts: *mut [usize; 3],
+    bytes: *const [usize; 3],
+    to: impl FnOnce(usize, usize, usize) -> Result<usize, &'static str>,
+) -> Result<usize, String> {
+    // SAFETY: by the contract.
+    unsafe {
+        let (card, [a, b, c], [first, second, third]) = (card.read(), parts.read(), bytes.read());
+        let row = first != 0 && second != 0 && third != 0 && b == a + first && c == b + second;
+        if !row || a != pages || card != a {
+            return Err(format!(
+                "the parts are not as they were read: {a:#x}+{first:#x}, {b:#x}+{second:#x}, {c:#x}+{third:#x}, the \
+                 card's {card:#x}, the pages at {pages:#x}"
+            ));
+        }
+        let new = to(a, first + second, first + second + third)?;
+        parts.write([new, new + first, c]);
+        Ok(new)
+    }
+}
+
+/// In place of `transient_pool_init(base, pages, page)`, the last step of
+/// setting the heap up: from here on the title's pointers into the parts it
+/// only writes go to where the card buffer is mapped.
+extern "system" fn pool_making(base: usize, pages: u32, page: u32) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, u32, u32) -> u64 =
+        unsafe { std::mem::transmute(SPLIT_ORIGINALS[0].load(Ordering::Acquire)) };
+    let mut at = base;
+    if let Some((t, image)) = TABLE.get() {
+        let s = &t.split;
+        // SAFETY: the title's variables in its mapped image; its renderer's
+        // init calls this function, on the one thread that knows them yet.
+        let moved = unsafe {
+            move_parts(
+                base,
+                (image + s.card) as *const usize,
+                (image + s.parts) as *mut [usize; 3],
+                (image + s.bytes) as *const [usize; 3],
+                heapsplit::begin,
+            )
+        };
+        match moved {
+            Ok(new) => {
+                at = new;
+                tracing::info!(
+                    "graphics heap split (LARP_HEAP_SPLIT=1): the title writes the per-frame pages, materials and records \
+                     in the card's memory itself, at {new:#x} for {base:#x}; the rest of the heap is fed as before"
+                );
+            }
+            Err(why) => tracing::warn!("graphics heap split (LARP_HEAP_SPLIT=1): not made, the whole heap is fed: {why}"),
+        }
+    }
+    original(at, pages, page)
+}
+
+/// In place of the two functions that bind constants by a pointer into the
+/// heap: with the card's address of it and the pointer's offset, where the
+/// title passes the processor's address.
+extern "system" fn constants_bound<const COMPUTE: usize>(ctx: usize, slot: usize, pointer: usize, bytes: usize) -> u64 {
+    let Some((t, image)) = TABLE.get() else { return 0 };
+    // SAFETY: the title's function of this image, with the signature read in
+    // it, and its variable, written once before any constants are bound.
+    let (set, card) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize, usize, usize, u32, usize) -> u64>(image + t.split.set[COMPUTE]),
+            global::<usize>(image + t.split.card),
+        )
+    };
+    set(ctx, slot, card, heapsplit::offset(pointer, card) as u32, bytes)
+}
+
+/// Places the split's detours in the image at `base`, the one that makes
+/// the split last: any of the others alone leaves the title as it is.
+fn split_hooks(s: &HeapSplit, base: usize) -> Result<(), String> {
+    heapsplit::card_kept_at(base + s.card);
+    let detours = [
+        ("heap_offset", &s.offset, heapsplit::offset_in_heap as *const () as usize, 1),
+        ("ctx_bind_constants (graphics)", &s.bind[0], constants_bound::<0> as *const () as usize, 2),
+        ("ctx_bind_constants (compute)", &s.bind[1], constants_bound::<1> as *const () as usize, 3),
+        ("transient_pool_init", &s.pool_init, pool_making as *const () as usize, 0),
+    ];
+    for (name, f, hook, row) in detours {
+        // SAFETY: the table is for this exact image, mapped at `base`, and no
+        // title code runs yet.
+        unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &SPLIT_ORIGINALS[row]) }
+            .map_err(|e| format!("{name} at title+{:#x}: {e}", f.rva))?;
+    }
+    Ok(())
+}
+
 /// Detours the title's statements that a range of its graphics heap is
 /// written, in the image at `base`, if it is a build we have them for, and
 /// tells the feed when all are in (`larp_gpu::heapfeed::hooked`):
@@ -1763,7 +1875,59 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    if heapsplit::asked()
+        && let Err(why) = split_hooks(&e.split, base)
+    {
+        tracing::warn!("graphics heap split (LARP_HEAP_SPLIT=1): not made, the whole heap is fed: a hook is not placed, {why}");
+    }
     tracing::debug!(
         "hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard"
     );
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::move_parts;
+
+    /// The heap's parts as the title's variables hold them: two parts of 0x20 and 0x40 granules and
+    /// a third of 0x10, in one row.
+    const WAS: [usize; 3] = [0x4010_0000, 0x4030_0000, 0x4070_0000];
+    const BYTES: [usize; 3] = [0x20_0000, 0x40_0000, 0x10_0000];
+
+    #[test]
+    fn the_first_two_parts_move_and_the_third_stays() {
+        let (card, mut parts) = (WAS[0], WAS);
+        // SAFETY: the test's own words.
+        let moved = unsafe {
+            move_parts(WAS[0], &card, &mut parts, &BYTES, |at, part, whole| {
+                assert_eq!((at, part, whole), (WAS[0], 0x60_0000, 0x70_0000));
+                Ok(1 << 40)
+            })
+        };
+        assert_eq!(moved, Ok(1 << 40));
+        assert_eq!(parts, [1 << 40, (1 << 40) + 0x20_0000, WAS[2]]);
+    }
+
+    #[test]
+    fn a_heap_that_is_not_as_it_was_read_stays_whole() {
+        let refused = |_: usize, _: usize, _: usize| -> Result<usize, &'static str> { panic!("asked for a place") };
+        for (pages, card, was, bytes) in [
+            // Another address was named than the first part's, or than the card's.
+            (WAS[0] + 16, WAS[0], WAS, BYTES),
+            (WAS[0], WAS[0] + 0x1_0000, WAS, BYTES),
+            // A gap, and a part that is not there.
+            (WAS[0], WAS[0], [WAS[0], WAS[1] + 0x1_0000, WAS[2]], BYTES),
+            (WAS[0], WAS[0], WAS, [BYTES[0], 0, BYTES[2]]),
+        ] {
+            let mut parts = was;
+            // SAFETY: the test's own words.
+            assert!(unsafe { move_parts(pages, &card, &mut parts, &bytes, refused) }.is_err());
+            assert_eq!(parts, was);
+        }
+        // No place on the card: nothing changes either.
+        let mut parts = WAS;
+        // SAFETY: the test's own words.
+        let none = unsafe { move_parts(WAS[0], &WAS[0], &mut parts, &BYTES, |_, _, _| Err("none")) };
+        assert_eq!((none, parts), (Err("none".to_owned()), WAS));
+    }
 }

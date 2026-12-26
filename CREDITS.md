@@ -19,6 +19,14 @@ Windows from files the user supplies.
   in the code. Authors named there include moistman7, java1202, gamingwithhomie, Dyll-Dot, weidana678,
   ExzoTikStyle, lysergia25, Yahiake, SnakeD (gabrielcorreabsb), Mert Bak and Jonathan Goyvaerts, and Mitto
   (the drawn-pipelines residency design).
+  Taken in 0.2.0: ray-tracing build fixes (`86ae4598` #5464 by gsucristo, `668486fa` #6369 by gamingwithhomie,
+  `e67348ee` #373 by ExzoTikStyle and vanya890), reflections at the ultra global-illumination tier (PR #5225 by
+  zeldapkmn), a shadow filter chosen for the whole wave (`28560643` #5601 by Christopher Pearce), least mip levels of cube samples (`4249fbfa` #3832 by
+  RomanFama592, with Altroo), border modes of `gather4_l` (`b824b0d2` #171 by Logan1h), lane permutes
+  (`45ed524c` #6294 by Yahiake), not-a-number sort keys (`905c8040` by aptenstudio), guarded group-memory reads
+  (`94d17b14` #5329 by Yaroslav Gontovoy), the tiled cascade shadows' rewrite (`9e7b1c3c` #5603 by jstBRA), the
+  checkerboard shadow tracer (`5c252054` #313 by Sophia / TaylorIsBlue: a tile's entry read behind a barrier, with its test), the hair colour tables (#3450) and the upscaler's
+  bias mask (#1558).
 - **CNF's original larp** ("CNF-Larp", base commit `1c2a608`), GPL-3.0-or-later. The base LarpCity started
   from. Code adapted from CNF-Larp `72dadfb` is in `crates/larp-gpu/src/host.rs`.
 - **VIctory** by Marvisak and contributors ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
@@ -58,6 +66,19 @@ What Off Record takes from Darner, with the commits the code cites:
 - The trainer (`06c8e662` to `027b86cf`), photo mode saves (`d7ba1a03`, `507236d4`, `347123d9`) and the GPU
   temperature row (`29ff6f99`).
 - The benchmark: the city route, the bench run and the per-frame record (`37d76df6`, `52c914ee`).
+- Taken in 0.2.0, by trustno1-coder where no other name stands: loop-invariant code motion (`ce6bd9ca` by
+  Jesper-Andersson) and waterfall loops over a register index (`969bdf54` by Jesper-Andersson); the shadow tile
+  loop's bound (`4aa5ce6d` by Lucid); reflection repairs with Ray Reconstruction (`d7950894` by Paul Hachmang,
+  `66d7c0c5` and `7b7acb84` by BitWuehler, `5dd36bb7`, `333c63ae` and `1a963c15` by luoshengjin, `2b62ac91`,
+  `024aed9c`, `cd1ef4ba`); the water reflections' resolve (`085dc5b9`); `LARP_ANISO`
+  (`2290c495`); one rebuild for a walk through the upscaler modes (`850db4ef`); DLSS's jitter count (`ae6d50b3` by
+  Jesper-Andersson, `a73884f1` by andrewpozdnakov7); polls that do not sleep (`bb4df555` by andrewpozdnakov7, after
+  PR #659 by Nyutt and PR #538 by holoslicer); every form of the character decorations waited for (`c979c189`);
+  cutscene bars on wide outputs
+  (`3f015d91`); memory ranking (`5cc16033`, `67f13888`); trigger feedback at gear changes and for passengers
+  (`f793db13`, `f3b383ea`); thick 3D textures (`0ab5dbef`); thread priorities (`0feb1b3e` by Davetheshrew-git); and the ideas behind
+  `LARP_ROOT_CONSTANTS` (`075bf172`, from Vodka's promoted bindings and the Whiskey fork), `LARP_HEAP_SPLIT`
+  (`b71ed859`) and `LARP_OWN_PACE` (`f6191ebe`), which are all off by default.
 - The hot-path performance bundle (`698373f4`), supersampling (`3054daf6`), native 1440p (`43f6a740`,
   `c123732b`, `c87806e6`, `bb3dc1ba`, `f88bf0b7`), indirect draw fixes (`8d561758` by untried844), pipeline
   blob and crash handling fixes (`d085413c`, `ab62c47`), post-processing switches (`d5cb4901`, `fb6d6844`,
@@ -92,8 +113,22 @@ shows "worldsmith by worldsmithh".
   the release profile (commits `a3afc7a`, `3fa131b`, `cab1ce0`, `88d765f`, `c0014e1`, `3f1f5ef`, `fb9c548`,
   `6d08b4d`, `79a6612`, `60e4ffd` (#1659 by kench3n), `19c68e6`, `8ae22b0`, `7240810`, `3db3d95`, `db5079b`,
   `30e05ef`, `def3cc7`, `c89b114`, `99b03b8`, `175d868`, `2a524c5`). VODKA credits iPixzl/larp `a0267cf`.
+  Taken in 0.2.0: ray-query guards (`d6710c4` by skuzadev, crediting Vados2343 #3699 and LiquidChrist), the
+  streetlamp profile as a cube array (PandaChanMan #1221, also in LarpSandwich), integer textures in the material
+  masks (found by fromthemoonx, #4684), the hair colour tables (#1881), and, through Darner, the water resolve
+  (Nerr/larp-nerr `f73e22b` through aqu1nex, #533, and PoolBoyVI, #1285).
 - **jaxe** by MrEikka, GPL-3.0-or-later: join wake-ups, heap feeds, async compute lists, queue and slab changes
-  and shader emit changes (`64eb9a0`, `ef06405`, `66e37da`, `251ce4f`, `4da2e64`, amd branch `09023980`).
+  and shader emit changes (`64eb9a0`, `ef06405`, `66e37da`, `251ce4f`, `4da2e64`, amd branch `09023980`), and in
+  0.2.0 the local lights' second shadow atlas with its tests (`6282ec2` by DexterZoo) and a log of bursts
+  (`cee7825` by SovietBearz0r).
+- **Vertex Engine** by proneon, GPL-3.0-or-later: the upscaler's bias mask and the cleaning of its inputs
+  (`911761c`, both adapted from **tequila** v0.5.0 by recompdev), and the hair colour tables (`5523844`). From
+  **tequila** (`690eb38`) also the cube arrays of the streetlamp programs.
+- **larpcity-neo** (`46b4dc1` by starmrgamer123-hub), **LumeGX-RDNA1** (`45f73a8` by SonicRaT) and
+  **Layne/larp**: structures of cleaned positions built anew, comparison samplers' reduction, and the blur count's
+  flags with Ray Reconstruction.
+- **Legend** (`c6d629b` by fixafail) by way of **FUNK** (`f0e5e5c`), GPL-3.0-or-later: the layer's own
+  texture writes told after their bytes are in. FUNK 2 `7ec1724`: the row shift behind `LARP_ROOT_CONSTANTS_IN_PLACE` (off by default).
 - **Vertex** 2.0.5 by GIMZZY, GPL-3.0-or-later: the driver cache (from WIESZJAKbuild v1.1.0 by WIESZJAK), the
   PGO build script, heap index kinds and the placement keep boost.
 - **DropItLikeItsHot** (larp-dilih) by RicerBoy, GPL-3.0-or-later: the Wave32 pin by c0ldpiston (`f6d3562`),
@@ -112,7 +147,8 @@ shows "worldsmith by worldsmithh".
 - **larp-more-better** (a branch of **larp-frontier** by CuddlyBlanket), GPL-3.0-or-later: the one-wave LDS
   lowering behind `LARP_ONE_WAVE_LDS` (group meetings, wave ORs and first-lane reads in
   `crates/larp-shader/src/emit/lower/one_wave.rs`) and its tests, from `862f596` (v0.7.0-experimental) and
-  its v0.6.2 groundwork `4d2ba45`.
+  its v0.6.2 groundwork `4d2ba45`. In 0.2.0 also PRs #516, #517 and #518 by xueyinsama (kept answers, structure
+  sizes and pools, texture lingers) and PRs #571 and #578 by manupa14.
 - **PengVIn**, GPL-3.0-or-later, from `9293224`: the record pool grown to 80,000 records (`atMemoryPool`), skipped looping Bink movies kept moving (with the opening movie never skipped), the phone's exposure step and the saved HDR calibration kept at launch. The first fix of the record pool's crash was
   **larp-huang**'s poolfix by garlique (`07ec96e`, `3a718cd`, `8ffcfe8`), GPL-3.0-or-later.
 - **SHADDER** `02ce6d8` by shadder6, with rules by hasmangreg, ivorycrayon, rison1337 and adwen-007: the pool
@@ -127,7 +163,9 @@ shows "worldsmith by worldsmithh".
   pixel and full-rate leaf blocks (`shaders/replace/sun_*.hlsli`). The local shadows' whole-wave rules match
   Fidelity's, which credits Affluentlizard via Frontier; their first sources are opex `bf038897` (ParkerMcI)
   and Pyiner `fa3870da` (larp PR #3854). The tile reductions over both host waves match Hyperport (mr-zetra,
-  crediting sov87).
+  crediting sov87). In 0.2.0 also the tree quality rule that keeps the imposter hand-off (tree v10, `4495467`),
+  branches around a sample taken by the quad, the raw sun shadow for Ray Reconstruction (`fd1500e`, from
+  Beer-by-Foxhound) and text tests of the replacements (`3123403`).
 - **XCL** by ivall ([ivall/xcl](https://github.com/ivall/xcl)), GPL-2.0-only: a behavioural reference only.
   No XCL code is copied. Its PR #1053 gave the idea for the Bink handling.
 - The PS5 frame generator shader (`mvfg.comp` of a "ps5-mvfg" fork) is the base of
@@ -171,8 +209,8 @@ The licence files next to them govern them.
   Agility SDK licence.
 - **Microsoft Visual C++ runtime** (`bin\msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), under the
   Visual C++ Redistributable licence.
-- **SDL 3.4.22** (`bin\SDL3.dll`, the official win32-x64 build from libsdl-org/SDL): DualShock 4 and DualSense
-  pads. zlib licence: `bin\LICENSE-SDL3.txt`.
+- **SDL 3.4.22** (`bin\SDL3.dll`, the official win32-x64 build from libsdl-org/SDL): Switch Pro, 8BitDo and
+  generic pads. zlib licence: `bin\LICENSE-SDL3.txt`.
 
 NVIDIA, DLSS and Reflex are trademarks of NVIDIA Corporation. Microsoft and DirectX are trademarks of the
 Microsoft group of companies. The driver's own files (`_nvngx.dll`, `nvapi64.dll`, `nvml.dll`) are loaded

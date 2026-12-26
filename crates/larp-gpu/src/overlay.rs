@@ -271,11 +271,85 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, or a picture made ready before the
+/// present (in tests also one painted at it, to compare).
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
+    #[cfg(test)]
     Painted(Painter),
+    Ready(std::sync::Arc<Ready>),
+}
+
+/// A picture made ready for an output by the thread that painted it: in the
+/// shape the output wants ([`squeeze`]), and its rows in upload memory. The
+/// present records its copy and does nothing else for it. (Made at the
+/// present, the panel's four a second took it 5 to 8 ms each: a longer frame
+/// four times a second.)
+struct Ready {
+    output: painted::Output,
+    picture: Picture,
+    /// `picture`'s own pixels, its rows with nothing between them; none
+    /// without a host, or where it had no memory for them.
+    rows: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+}
+
+/// `pixels` (straight alpha, `width` x `height`), painted for `output`, as the
+/// overlay draws them there.
+fn shaped((width, height, pixels): (u32, u32, Vec<[u8; 4]>), output: painted::Output) -> Option<Picture> {
+    if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    let (fx, fy) = output.squeeze_by();
+    Some(squeeze(picture, fx, fy))
+}
+
+/// The last pictures a painter showed: held until the present has long taken
+/// the next, so that their upload memory is released by the painter's thread
+/// and not by the one that presents.
+#[derive(Default)]
+struct Shown([Option<std::sync::Arc<Ready>>; 2]);
+
+impl Shown {
+    fn keep(&mut self, ready: std::sync::Arc<Ready>) {
+        self.0.swap(0, 1);
+        let oldest = self.0[0].replace(ready);
+        Self::let_go(oldest);
+    }
+
+    /// A release is a call into the driver: not begun once the process leaves
+    /// (its memory then goes with it), and the end waits for one under way.
+    fn let_go(ready: Option<std::sync::Arc<Ready>>) {
+        match larp_core::leaving::driver_call() {
+            Some(_call) => drop(ready),
+            None => std::mem::forget(ready),
+        }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        for ready in &mut self.0 {
+            Self::let_go(ready.take());
+        }
+    }
+}
+
+impl Ready {
+    /// The picture shaped, and its rows sent. On the painter's thread, with no
+    /// lock held.
+    fn new(painted: (u32, u32, Vec<[u8; 4]>), output: painted::Output) -> Option<std::sync::Arc<Ready>> {
+        let picture = shaped(painted, output)?;
+        let rows = picture.rgba.as_ref().and_then(|rgba| {
+            let host = crate::host::host_if_initialized()?;
+            // (Not begun once the process leaves, and its end waits for it.)
+            let _call = larp_core::leaving::driver_call()?;
+            copy::rows(host, rgba)
+        });
+        Some(std::sync::Arc::new(Ready { output, picture, rows }))
+    }
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -294,7 +368,9 @@ fn put(place: Place, panel: Panel) -> u64 {
 fn put_content(place: Place, panel: Content) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    let before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).replace((number, panel));
+    // (With the place's lock let go, which each present takes: it may be the last to hold upload memory.)
+    drop(before);
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
@@ -307,26 +383,145 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
+/// Starts a thread that makes a place's pictures: the newest of what is sent to it (what came
+/// between is passed over) is painted and made ready by `paint`, and `show` puts it there, if it
+/// is still wanted, under whatever lock takes the place away. No present ever waits for it. It ends
+/// when the sender goes. `paint` gives none when nothing is wanted any more: the pictures held go.
+fn painting<T: Send + 'static, K: Send + 'static>(
+    name: &'static str,
+    place: Place,
+    mut paint: impl FnMut(T) -> Option<(std::sync::Arc<Ready>, K)> + Send + 'static,
+    show: impl Fn(K, &dyn Fn()) + Send + 'static,
+) -> std::sync::mpsc::Sender<T> {
+    let (to, from) = std::sync::mpsc::channel::<T>();
+    let work = move || {
+        let mut shown = Shown::default();
+        while let Ok(mut asked) = from.recv() {
+            while let Ok(newer) = from.try_recv() {
+                asked = newer;
+            }
+            let Some((ready, of)) = paint(asked) else {
+                shown = Shown::default();
+                continue;
+            };
+            show(of, &|| {
+                put_content(place, Content::Ready(ready.clone()));
+            });
+            shown.keep(ready);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        tracing::warn!("overlay: no thread {name} ({e})");
+    }
+    to
+}
+
+/// The menu in the middle ([`show_painted`]): what is to be painted, and the thread that does it.
+struct Menu {
+    to: Option<std::sync::mpsc::Sender<MenuAsk>>,
+    /// The painter shown or being painted; none while the menu is closed.
+    painter: Option<Painter>,
+    /// One more at each closing: what was painted for an earlier opening is not shown.
+    closings: u64,
+    /// The output a present asked a new picture for, since the last [`show_painted`].
+    again: Option<painted::Output>,
+}
+
+/// A picture to paint (`painter`: none once the menu closed) for `output`, or for the one the
+/// last present had.
+struct MenuAsk {
+    painter: Option<Painter>,
+    output: Option<painted::Output>,
+    closings: u64,
+}
+
+static MENU: Mutex<Menu> = Mutex::new(Menu { to: None, painter: None, closings: 0, again: None });
+
+fn menu() -> std::sync::MutexGuard<'static, Menu> {
+    MENU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Menu {
+    /// Sends what the menu is now to its thread, made at the first time; false if there is none.
+    fn send(&mut self, output: Option<painted::Output>) -> bool {
+        let mut ask = MenuAsk { painter: self.painter.clone(), output, closings: self.closings };
+        // (Twice: a thread that ended in a fault is made anew.)
+        for _ in 0..2 {
+            let to = self.to.get_or_insert_with(menu_thread);
+            match to.send(ask) {
+                Ok(()) => return true,
+                Err(std::sync::mpsc::SendError(back)) => ask = back,
+            }
+            self.to = None;
+        }
+        false
+    }
+
+    /// The menu is closed: at once, and nothing painted for it is shown any more.
+    fn close(&mut self) {
+        self.closings += 1;
+        self.again = None;
+        if self.painter.take().is_some() {
+            self.send(None);
+        }
+    }
+}
+
+fn menu_thread() -> std::sync::mpsc::Sender<MenuAsk> {
+    let paint = |ask: MenuAsk| {
+        let output = ask.output.unwrap_or_else(painted::output);
+        let ready = Ready::new((ask.painter?)(output.width, output.height)?, output)?;
+        Some((ready, ask.closings))
+    };
+    painting("larp-menu-panel", Place::Middle, paint, |closings, put| {
+        let menu = menu();
+        if menu.painter.is_some() && menu.closings == closings {
+            put();
+        }
+    })
+}
+
+/// The present wants the menu for `output`, and what it has was made for another.
+fn menu_again(output: painted::Output) {
+    let mut menu = menu();
+    if menu.painter.is_some() && menu.again.replace(output) != Some(output) {
+        menu.send(Some(output));
+    }
+}
+
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
+    let mut menu = menu();
+    menu.close();
     put(Place::Middle, panel);
 }
 
-/// Shows in the middle, from the next present on, the picture `painter`
-/// paints for the output (called again on each show and output change).
-pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+/// Shows in the middle the picture `painter` paints for the output, as soon as it is painted (on a
+/// thread of its own; the one shown before stays until then). Called again before that, the newer
+/// one is painted next, and one that both came and went meanwhile never. False: there is no thread
+/// to paint it.
+pub fn show_painted(painter: Painter) -> bool {
+    let mut menu = menu();
+    menu.painter = Some(painter);
+    menu.again = None;
+    let sent = menu.send(None);
+    if !sent {
+        menu.painter = None;
+    }
+    sent
 }
 
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    let mut menu = menu();
+    menu.close();
     take_away(Place::Middle);
 }
 
-/// Shows in the corner, from the next present on, the picture `painter` paints.
-pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+/// The size of the output presented to, told before each present: what the panels are painted for.
+pub(crate) fn output_is(width: u32, height: u32) {
+    painted::asked(painted::Output { width, height, squeeze: squeeze_of(width, height) });
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -374,6 +569,12 @@ pub fn toast(text: &str) {
             take_away(Place::Top);
         }
     });
+}
+
+/// Makes ahead what a panel or a toast over a back buffer of `format` is blended with
+/// (`crate::beside::ahead`).
+pub(crate) fn prewarm(host: &crate::host::Host, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    blend::ready(host, format);
 }
 
 /// Whether a panel is to be drawn.
@@ -759,10 +960,9 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 fn picture(
     place: Place,
     drawn: u64,
-    output: (u32, u32),
-    squeeze_by: (f32, f32),
+    output: painted::Output,
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Drawing, u32)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -774,16 +974,47 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            Some((number, Drawing::Here(picture), inset))
         }
+        #[cfg(test)]
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
+            let painted = paint(output.width, output.height)?;
+            Some((number, Drawing::Here(shaped(painted, output)?), 0))
+        }
+        Content::Ready(ready) => {
+            // (Told each time: what the painter makes the next one for.)
+            painted::asked(output);
+            // (The corner's is made anew four times a second by itself; the menu's is not.)
+            if place == Place::Middle && ready.output != output {
+                menu_again(output);
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            // (One of the output's size made for the window's shape of a moment ago
+            // shows until the next: the panel does not go while a window is dragged.)
+            let fits = (ready.output.width, ready.output.height) == (output.width, output.height);
+            fits.then_some((number, Drawing::Ready(ready), 0))
+        }
+    }
+}
+
+/// A picture to record: drawn at this present, or made ready before it.
+enum Drawing {
+    Here(Picture),
+    Ready(std::sync::Arc<Ready>),
+}
+
+impl Drawing {
+    fn picture(&self) -> &Picture {
+        match self {
+            Drawing::Here(picture) => picture,
+            Drawing::Ready(ready) => &ready.picture,
+        }
+    }
+
+    /// The upload memory its rows lie in already.
+    fn rows(&self) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        match self {
+            Drawing::Here(_) => None,
+            Drawing::Ready(ready) => ready.rows.as_ref(),
         }
     }
 }
@@ -943,10 +1174,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
-        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
-            return p.clone();
-        }
+        crate::beside::kept(&pass.made, format.0, || make(host, pass, format))
+    }
+
+    fn make(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -963,7 +1194,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = format;
         // SAFETY: the description points at live data and never releases its pointer.
-        let p = unsafe {
+        unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&pass.root),
                 VS: code(&pass.vs[..]),
@@ -985,9 +1216,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
-        .ok();
-        made.push((format.0, p.clone()));
-        p
+        .ok()
     }
 
     fn takes(format: DXGI_FORMAT) -> bool {
@@ -1129,6 +1358,14 @@ mod copy {
         (!buffers.is_empty()).then_some(buffers)
     }
 
+    /// `rgba` in upload memory of its own.
+    pub(super) fn rows(host: &crate::host::Host, rgba: &[[u8; 4]]) -> Option<ID3D12Resource> {
+        let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, rgba.len() as u64 * 4)?;
+        // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+        unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+        Some(resource)
+    }
+
     /// [`record`] for the panel at `place`.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
@@ -1165,12 +1402,15 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let for_output = super::painted::Output { width, height, squeeze: sq };
+        if let Some((number, drawing, inset)) = picture(place, d.number, for_output, draw) {
+            let picture = drawing.picture();
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+                let resource = match drawing.rows() {
+                    Some(rows) => rows.clone(),
+                    None => rows(host, rgba)?,
+                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1203,7 +1443,7 @@ mod copy {
             };
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
+            unsafe { encode(picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
@@ -1268,8 +1508,156 @@ mod copy {
 }
 
 #[cfg(test)]
+mod ready_tests;
+/// Held by a test that shows something at [`Place::Top`].
+#[cfg(test)]
+static TOP: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+    use super::{Content, Drawing, Place, Ready, painted, picture, put_content, shaped};
+
+    /// A painted strip of `w` x `h` with every pixel its own.
+    fn strip(w: u32, h: u32) -> (u32, u32, Vec<[u8; 4]>) {
+        let mut v = 7u32;
+        let mut next = || {
+            v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (v >> 24) as u8
+        };
+        (w, h, (0..w * h).map(|_| [next(), next(), next(), next()]).collect())
+    }
+
+    /// A picture made ready before the present is the one the present would have made of the same
+    /// strip, handed over as it is; at another output it does not show, and the output asked for
+    /// is told to the painter.
+    #[test]
+    fn a_ready_picture_is_the_presents_own_and_only_for_its_output() {
+        let _top = super::TOP.lock().unwrap_or_else(|e| e.into_inner());
+        for squeeze in [(4096, 4096), (3072, 4096), (4096, 3000)] {
+            let output = painted::Output { width: 2560, height: 1440, squeeze };
+            let none = |_: &Panel| None;
+            put_content(Place::Top, Content::Painted(std::sync::Arc::new(|_, _| Some(strip(301, 97)))));
+            let (_, at_present, _) = picture(Place::Top, 0, output, none).expect("painted at the present");
+            let ready = std::sync::Arc::new(Ready { output, picture: shaped(strip(301, 97), output).unwrap(), rows: None });
+            let number = put_content(Place::Top, Content::Ready(ready.clone()));
+            let (n, taken, _) = picture(Place::Top, 0, output, none).expect("made for this output");
+            assert_eq!(n, number);
+            assert!(matches!(&taken, Drawing::Ready(r) if std::sync::Arc::ptr_eq(r, &ready)), "copied");
+            let (a, b) = (at_present.picture(), taken.picture());
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(a.pixels == b.pixels && a.rgba == b.rgba, "another picture");
+            assert!(picture(Place::Top, number, output, none).is_none(), "drawn already");
+            let other = painted::Output { width: 1920, ..output };
+            assert!(picture(Place::Top, 0, other, none).is_none(), "made for another output");
+            assert_eq!(painted::output(), other, "the painter was not told");
+            // The window's shape alone changed: shown until the next one, which is made for it.
+            let dragged = painted::Output { squeeze: (3500, 4096), ..output };
+            assert!(picture(Place::Top, 0, dragged, none).is_some(), "gone while the window is dragged");
+            assert_eq!(painted::output(), dragged, "the painter was not told of the shape");
+        }
+        super::take_away(Place::Top);
+    }
+
+    const MENU_OUTPUT: painted::Output = painted::Output { width: 2560, height: 1440, squeeze: (4096, 4096) };
+
+    /// A menu whose picture says which press it is of (its red), painted in `ms`.
+    fn menu_of(press: u8, ms: u64) -> super::Painter {
+        std::sync::Arc::new(move |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            Some((2, 2, vec![[press, 0, 0, 255]; 4]))
+        })
+    }
+
+    /// What presents to `output` show in the middle until `until`: each press shown once, in the
+    /// order they came; and the longest any present took.
+    fn presents(output: painted::Output, until: impl Fn(&[u8]) -> bool) -> (Vec<u8>, std::time::Duration) {
+        use std::time::{Duration, Instant};
+        let (mut seen, mut drawn, mut longest, from) = (Vec::new(), 0, Duration::ZERO, Instant::now());
+        while !until(&seen) {
+            assert!(from.elapsed() < Duration::from_secs(20), "never shown: {seen:?}");
+            let began = Instant::now();
+            super::output_is(output.width, output.height);
+            if super::SLOTS[Place::Middle as usize].shown.load(super::Ordering::Acquire)
+                && let Some((number, drawing, _)) = picture(Place::Middle, drawn, output, |_| None)
+            {
+                drawn = number;
+                seen.push(drawing.picture().pixels[0][0]);
+            }
+            longest = longest.max(began.elapsed());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (seen, longest)
+    }
+
+    /// A menu that takes 150 ms to paint holds no present; the last picture shows until the new
+    /// one is there; a fast run of presses ends on the last, none out of order; closing is at once
+    /// and nothing painted for the menu that closed comes after.
+    #[test]
+    fn a_menu_painted_in_150_ms_holds_no_present_and_ends_on_the_last_press() {
+        use std::time::{Duration, Instant};
+        // (With the other tests that change the output the painters are told.)
+        let _top = super::TOP.lock().unwrap_or_else(|e| e.into_inner());
+        super::output_is(MENU_OUTPUT.width, MENU_OUTPUT.height);
+        let quick = Duration::from_millis(100);
+        // Asking does not wait for the painting either.
+        let began = Instant::now();
+        assert!(super::show_painted(menu_of(1, 150)));
+        assert!(began.elapsed() < quick, "asking took {:?}", began.elapsed());
+        let (seen, longest) = presents(MENU_OUTPUT, |s| s.last() == Some(&1));
+        assert_eq!(seen, [1]);
+        assert!(longest < quick, "a present took {longest:?}");
+        // Twenty presses, one each 20 ms, from a thread of their own as the pad's are.
+        let presses = std::thread::spawn(|| {
+            for press in 2..=21 {
+                assert!(super::show_painted(menu_of(press, 150)));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (seen, longest) = presents(MENU_OUTPUT, |s| s.last() == Some(&21));
+        presses.join().expect("the presses");
+        assert!(longest < quick, "a present took {longest:?}");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "out of order: {seen:?}");
+        assert!(seen.len() < 20, "each one painted, the last far behind the press: {seen:?}");
+        // Another output: painted anew for it with no press.
+        let smaller = painted::Output { width: 1920, height: 1080, squeeze: (4096, 4096) };
+        assert_eq!(presents(smaller, |s| s.last() == Some(&21)).0, [21]);
+        // Closing: at once, while one is being painted, and that one never shows.
+        assert!(super::show_painted(menu_of(30, 150)));
+        std::thread::sleep(Duration::from_millis(20));
+        let began = Instant::now();
+        super::hide();
+        assert!(began.elapsed() < quick, "closing took {:?}", began.elapsed());
+        let shows = || super::SLOTS[Place::Middle as usize].shown.load(super::Ordering::Acquire);
+        // Opened again meanwhile: only the new one shows.
+        assert!(!shows());
+        assert!(super::show_painted(menu_of(31, 150)));
+        assert_eq!(presents(smaller, |s| s.last() == Some(&31)).0, [31]);
+        super::hide();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!shows(), "shown after it closed");
+    }
+
+    /// What a refresh of the panel costs the thread that presents, made there and made ready:
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "prints times"]
+    fn what_a_refresh_costs_the_present() {
+        let _top = super::TOP.lock().unwrap_or_else(|e| e.into_inner());
+        for squeeze in [(4096, 4096), (3072, 4096)] {
+            let output = painted::Output { width: 2560, height: 1440, squeeze };
+            let (w, h, pixels) = super::perf::sample_card(1440);
+            let best = |f: &mut dyn FnMut()| {
+                (0..20).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min)
+            };
+            let here = best(&mut || drop(std::hint::black_box(shaped((w, h, pixels.clone()), output))));
+            let ready = std::sync::Arc::new(Ready { output, picture: shaped((w, h, pixels.clone()), output).unwrap(), rows: None });
+            let number = put_content(Place::Top, Content::Ready(ready));
+            let taken = best(&mut || drop(std::hint::black_box(picture(Place::Top, number - 1, output, |_| None))));
+            println!("card {w} x {h}, squeezed by {squeeze:?}: at the present {here:.3} ms, made ready {taken:.4} ms");
+        }
+        super::take_away(Place::Top);
+    }
 
     /// A toast is its text on one row, as wide as the text.
     #[test]

@@ -283,4 +283,52 @@
     // y mod 8 = 0 or 4 to 6). As the console runs it, two console lanes to a host thread, one
     // reservation covers the whole group and none is lost.
     (0x1aa2_47ed_3653_b616, Rule::LanePairs),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (64 x 1 x 1: one console wave an 8 x 8-pixel tile; the alpha one for glass).
+    // Both run at every setting, ray tracing on or off. Without a rule, on a host of 32-lane
+    // waves both stop where not every lane runs and are taken in a stripped form
+    // (`ir::without_skips`: 54 and 20 skips left out, the two host waves exchanging, with
+    // `STRIPPED_GONE`'s marks). In that form their ray masks came out in 4 x 4 stair-steps,
+    // small square blocks in the reflections on car paint and glass (larpcity/larp #2935).
+    // Run as the console runs them, every skip kept and the per-lane branches around their
+    // cross-lane code taken by the whole console wave, the squares were gone in every capture
+    // (RTX 4080, native Windows D3D12); with both passes left out the squares went too and so
+    // did nearly every reflection, and with the ray-traced reflection traces left out instead
+    // the squares stayed (Fidelity's notes for larpcity/larp #4059).
+    // Their entries in `STRIPPED_GONE` and `IDLE_LDS_READS` stay. A WaveWide rule is tried
+    // before the stripped forms, and `STRIPPED_GONE` reaches only those, so it changes nothing
+    // here unless this form is refused, when the stripped form keeps its marks. The idle-LDS-read
+    // rule applies to whichever form is lowered: it only moves the LDS reads of lanes outside
+    // EXEC, whose results are dropped, to dword 0, so it changes no value in this form.
+    // From Fidelity (808squigg, with eipastel, ParkerMcI, Pyiner, Affluentlizard and mr-zetra),
+    // which ports larpcity/larp #4059 unchanged.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // CS_RayBudgeting_Cull_RayBinning, which bins the rays the pre-passes above start into the
+    // lists the ray-traced reflections and their resolve walk. Without a rule, on a host of
+    // 32-lane waves it was taken in a stripped form (`ir::without_early_outs`: 3 branches left
+    // out, with `STRIPPED_GONE`'s marks), the one program of that chain not run as the console
+    // runs it. At global illumination ultra with ray tracing on, its resolve
+    // (CS_RaytracingResolve 87479c005e2b4043 and the other a26571a0 / a8cec51c / c2566347 ones)
+    // drew specks of purple, green and pink on every reflective surface (12-20). Its
+    // `STRIPPED_GONE` and `IDLE_LDS_READS` entries stay, as the pre-passes' do.
+    (0x03e3_e267_83a5_799b, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace (64 x 1 x 1: one console wave an
+    // 8 x 8-pixel tile, 214 x 120 groups at 1707 x 960, every frame). Its first branch leaves
+    // a tile without hair (bit 6 of the tile's flag word, 0x64-0x7c; then the tile's light
+    // mask words, 0xc0-0xd4, and the screen's edge, 0xf8-0x114). As two host waves exchanging
+    // (145 group barriers) that test is a select: a tile without hair walks the barriers up to
+    // the light loop's head before it finds nothing to do, 0.17 to 0.18 ms a frame on an RTX
+    // 4080 SUPER with no hair on screen. As lane pairs the one host wave leaves at the
+    // console's branch. Its wave-wide values (the tile words through `v_readlane_b32` at the
+    // first lane with work, 0x98-0xcc; `s_bcnt1_i32_b64` counts choosing the paths, 0x1c6c-
+    // 0x70d0; two float sums, 0x4be8-0x4c78; the reservations and LDS[0], 0x4d60-0x4fcc, all
+    // made by lane 0 and read by the wave) are the whole console wave's with no exchange.
+    // Measured 2026-12-24 (crates/larp-gpu/tests/hair_masks_lane_pairs.rs; both forms with
+    // root constants and LICM, 25,680 groups, four lights a tile, in turns): no hair 0.250 ms
+    // a dispatch to 0.016, 6 % of the tiles hair 0.338 to 0.078, half 0.792 to 0.470, every
+    // tile 1.203 to 0.639; 24 seeded scenes, 1,801,242 words, none different (the blocks a
+    // tile reserves compared as the permutation they are). The rig's lights take the two
+    // screen-space marches and the path without a shadow term, not the shadow-map paths.
+    (0x888a_f37a_584a_cf98, Rule::LanePairs),
 ]

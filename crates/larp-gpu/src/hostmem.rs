@@ -563,6 +563,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         tracing::info!("the process heap: {}", crate::heapcount::line());
         #[cfg(not(feature = "diagnostics"))]
         tracing::info!("texture slots: {}", crate::texevents::hold_line());
+        tracing::info!("kept mip textures: {}", crate::mips::asked_line());
+        tracing::info!("{}", crate::copyslab::line());
         #[cfg(not(feature = "diagnostics"))]
         if let Some(sites) = crate::heapcount::sites::line() {
             tracing::info!("heap sites (sampled):{sites}");

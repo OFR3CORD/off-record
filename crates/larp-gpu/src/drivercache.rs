@@ -42,7 +42,7 @@
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
@@ -104,7 +104,12 @@ fn run(every: u64) {
     loop {
         std::thread::sleep(Duration::from_secs(every));
         looks = looks.saturating_add(1);
-        let found = find();
+        // From before the search on: to ask the system for the length of a view of 32 GB already keeps
+        // the process's memory locked for long. The watch of late frames stops no thread meanwhile; one
+        // it has stopped just now is let go before the search begins.
+        let trim = larp_core::trimming::begin();
+        std::thread::sleep(Duration::from_millis(20));
+        let (found, walk) = find();
         let views = fresh(found.clone(), &done);
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) {
@@ -113,17 +118,20 @@ fn run(every: u64) {
             (views, false)
         };
         if views.is_empty() {
+            drop(trim);
+            tracing::info!("driver shader cache: {walk}; nothing to take out");
             continue;
         }
         let before = working_set();
         for &(base, len) in &views {
             take_out(base, len, Duration::from_millis(2));
         }
+        drop(trim);
         let after = working_set();
         let mb = |b: u64| b >> 20;
         if again {
             tracing::info!(
-                "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
+                "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB; {walk}",
                 mb(available),
                 views.len(),
                 mb(views.iter().map(|v| v.1 as u64).sum()),
@@ -133,7 +141,7 @@ fn run(every: u64) {
         } else {
             done.extend(views.iter().map(|v| v.0));
             tracing::info!(
-                "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
+                "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB; {walk}",
                 views.len(),
                 mb(views.iter().map(|v| v.1 as u64).sum()),
                 if looks > LOOKS { " (mapped late)" } else { "" },
@@ -149,21 +157,41 @@ fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
     found.into_iter().filter(|v| !done.contains(&v.0)).collect()
 }
 
+/// What a search for the views cost.
+#[derive(Default)]
+struct Walk {
+    regions: u32,
+    took: Duration,
+    /// The longest single call: the process's memory is locked for that long at a time.
+    longest: Duration,
+}
+
+impl std::fmt::Display for Walk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        write!(f, "looked for in {:.0} ms over {} regions, the longest call {:.1} ms", ms(self.took), self.regions, ms(self.longest))
+    }
+}
+
 /// The views of the driver's shader cache in the process: base and length.
-fn find() -> Vec<(usize, usize)> {
+fn find() -> (Vec<(usize, usize)>, Walk) {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut views = Vec::new();
+    let (began, mut walk) = (Instant::now(), Walk::default());
     let mut at = 0usize;
     let mut name = [0u16; 1024];
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let call = Instant::now();
         // SAFETY: a valid out pointer of the right size.
         if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
             break;
         }
+        walk.regions += 1;
+        walk.longest = walk.longest.max(call.elapsed());
         let base = m.BaseAddress as usize;
         // One entry per view: its first region (a view's regions share its allocation base).
         if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
@@ -185,7 +213,8 @@ fn find() -> Vec<(usize, usize)> {
             _ => break,
         }
     }
-    views
+    walk.took = began.elapsed();
+    (views, walk)
 }
 
 /// The length of the view at `base`: its regions while they share it as

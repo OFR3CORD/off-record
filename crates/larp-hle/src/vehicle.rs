@@ -20,7 +20,7 @@
 //!   camera is held where the player left it, its springs at rest.
 //!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
-//! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
+//! GPL-3.0-or-later, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
 //! title's entity / component state, and the auto-center bypass.
 
 use std::cell::RefCell;
@@ -70,6 +70,9 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+/// The types of boats (9 to 11) and of bicycles (8), after Darner f793db13.
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
+const VEH_TYPE_BICYCLE_MASK: u32 = 0x0100;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -638,9 +641,18 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 /// # Safety
 /// `veh` may be any value.
 unsafe fn is_aircraft(veh: u64) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { vehicle_type(veh) }.is_some_and(|t| t <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0)
+}
+
+/// The type of vehicle `veh`, as its model info has it; none where it has no model info.
+///
+/// # Safety
+/// `veh` may be any value.
+unsafe fn vehicle_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -648,10 +660,35 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Whether a vehicle of this type has a gearbox: a car, a quad, a motorbike, and what is not known.
+fn has_gears(veh_type: Option<u32>) -> bool {
+    let none = VEH_TYPE_AIRCRAFT_MASK | VEH_TYPE_BOAT_MASK | VEH_TYPE_BICYCLE_MASK;
+    veh_type.is_none_or(|t| t > 31 || (none >> t) & 1 == 0)
+}
+
+/// Whether the local player drives the vehicle they are in, and whether it has a gearbox
+/// (`crate::impulse`: a passenger's triggers are no pedals). None where no vehicle of theirs is
+/// found. Unlike [`seat`], whatever features are on.
+///
+/// # Safety
+/// `base` is the supported build's image; on the title's script thread.
+pub(crate) unsafe fn at_the_wheel(base: usize) -> Option<(bool, bool)> {
+    // SAFETY: the image's local player, then its entity state, each pointer checked before it is
+    // read through (as in [`seat`]).
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let veh = vehicle_ped_is_in(base, player, handle)?;
+        Some((is_driver_of(base, veh, player), has_gears(vehicle_type(veh))))
     }
 }
 
@@ -729,6 +766,13 @@ mod tests {
             // SAFETY: vehicle and model cover the offsets read by is_aircraft.
             assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
         }
+    }
+
+    #[test]
+    fn what_has_no_gearbox_is_told_by_its_type() {
+        // A car, a quad, a motorbike and what is not known; aircraft, a bicycle and boats.
+        assert!([Some(0), Some(2), Some(7), Some(99), None].into_iter().all(has_gears));
+        assert!([1, 5, 6, 8, 9, 10, 11].into_iter().all(|t| !has_gears(Some(t))));
     }
 
     #[test]

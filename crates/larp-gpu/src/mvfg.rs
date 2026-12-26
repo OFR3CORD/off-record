@@ -143,8 +143,27 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
+
+/// Whether the passes are made, or failed to be: the first call has them made on a thread of its own,
+/// for the title's thread would stand still meanwhile. Until then its frames are shown alone.
+pub(crate) fn prepared() -> bool {
+    static BEGUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHARED.get().is_none() && !BEGUN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let work = || {
+            if let Some(host) = crate::host::host() {
+                let _ = shared(&host.device);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("larp-mvfg-passes".into()).spawn(work) {
+            tracing::debug!("MVFG frame generation: its passes are made on the title's thread, no thread of their own ({e})");
+            work();
+        }
+    }
+    SHARED.get().is_some()
+}
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
@@ -584,9 +603,9 @@ impl Context {
     }
 }
 
-/// Whether [`interface`] can run: its shader compiled (the first call compiles it).
+/// Whether [`interface`] can run: its shader compiled (the first call has it compiled, [`prepared`]).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    prepared() && crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:

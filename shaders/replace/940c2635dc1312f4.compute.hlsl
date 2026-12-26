@@ -31,6 +31,13 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
+#include "table_constants.hlsli"
+// The constant views read at fixed places, on root SRVs of their own in the direct form (the title's
+// table at root parameter 0 is tab0, at 1 tab1; an entry is 32 bytes of the table).
+LARP_DIRECT_VIEW(128, 1, 18, 512); // tab1 + 576: the pass's constants
+LARP_DIRECT_VIEW(129, 0, 123, 2896); // tab0 + 3936: the frame's constants
+LARP_DIRECT_VIEW(130, 1, 17, 208); // tab1 + 544: the camera's constants
+
 
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
@@ -74,6 +81,15 @@ uint raw_off(uint base_off, uint off)
     uint sum = base_off + off;
     return min(select(sum < base_off, off, sum), RAW_MAX_OFFSET);
 }
+
+// x to the power p as the console has it: its multiply (v_mul_legacy_f32) gives 0 for 0 times anything,
+// so a power of 0 is 1 for x = 0 too, where exp2(p * log2(x)) is no number. (Darner 024aed9c by
+// trustno1-coder, GPL-3.0-or-later.)
+float pow_or_one(float x, float p) { return p == 0.0f ? 1.0f : exp2(p * log2(x)); }
+
+// normalize(v), and 0 for a zero vector, as the same multiply gives on the console: there normalize is
+// no number.
+float3 normalize_or_zero(float3 v) { return select(dot(v, v) == 0.0f, float3(0.0f, 0.0f, 0.0f), normalize(v)); }
 
 float3 decode_oct24(float3 rgb)
 {
@@ -180,7 +196,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float4 cam68 = asfloat(camBuf.Load4(raw_off(camBase, 68u)));
 
     uint cbMainBase;
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbMain = larp_direct_128; cbMainBase = 0u;
+#else
     ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 576u), cbMainBase);
+#endif
     uint4 cbMain496 = cbMain.Load4(min(cbMainBase + 496u, RAW_MAX_OFFSET));
     const int   maxLayers        = asint(cbMain496.y);
     const uint  checkerboardMode = cbMain496.z;
@@ -221,7 +241,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (!doClear)
     {
         cbTileWord = table_word_at(t0Base, 3936u);
+#ifdef LARP_DIRECT_CONSTANTS
+        ByteAddressBuffer cbTileCheck = larp_direct_129; cbTileBase = 0u;
+#else
         ByteAddressBuffer cbTileCheck = open_cbv_word(cbTileWord, cbTileBase);
+#endif
         uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
@@ -245,8 +269,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         return;
     }
+#ifdef LARP_DIRECT_CONSTANTS
+
+    ByteAddressBuffer cbTile = larp_direct_129; cbTileBase = 0u;
+#else
 
     ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
+#endif
 
     // 3. Reconstruct camera ray, full-res depth, world position, and G-buffer flags.
     uint2 tab1_128 = t_tables.Load2(t1Base + 16u); // +128 transProbeBuf, +160 gbufNormRoughTex
@@ -277,7 +306,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 posRel    = rayDir * linearZ;
 
     uint cbCamBase;
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbCam = larp_direct_130; cbCamBase = 0u;
+#else
     ByteAddressBuffer cbCam = open_cbv_word(tab1_448.w, cbCamBase);
+#endif
     float3 camNegPos = asfloat(cbCam.Load3(min(cbCamBase + 192u, RAW_MAX_OFFSET)));
     float3 worldPos  = posRel - camNegPos;
 
@@ -322,7 +355,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (any(sssRGB > 0.0f))
             {
                 float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
-                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
+                float d = lerp(p36.y, p36.z, pow_or_one(1.0f - sssThick, p36.x));
                 float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
                 transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
             }
@@ -541,7 +574,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
     float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
     float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
+    float3 bentVec = normalize_or_zero(bnAvg) * bnLenAvg;
     float  bentLen = length(bentVec);
 
     float4 cbMain224 = asfloat(cbMain.Load4(min(cbMainBase + 224u, RAW_MAX_OFFSET)));
@@ -553,7 +586,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float camScale = asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET))); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = pow_or_one(bentLen, pExp);
 
         float aoWeight = asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET))); // +208 .w
         if (hasTrans)
@@ -700,7 +733,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float4 skyUVXform = asfloat(cbTile.Load4(min(cbTileBase + 2224u, RAW_MAX_OFFSET)));
         float3 envSkyTint = asfloat(envBuf.Load3(raw_off(envBase, 1276u)));
 
-        float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
+        float hTerm  = pow_or_one(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y)), skyExp);
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
         float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
 
@@ -742,7 +775,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_VIEW_SLOT)];
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
-    float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
+    float ageVal  = pow_or_one(mad(-0.00392156886f, (float)ageByte, 1.0f), agePow);
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);
@@ -849,7 +882,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     ? asfloat(cbMain.Load2(min(cbMainBase + 240u, RAW_MAX_OFFSET)))
                     : cbMain224.zw;
                 float aoExp   = max(specAo.x, specAo.y * (th * th));
-                float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+                float aoScale = pow_or_one(saturate(bentDotN), aoExp);
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
             }
             else

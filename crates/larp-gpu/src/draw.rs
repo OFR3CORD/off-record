@@ -94,21 +94,10 @@ thread_local! {
     };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
-    // PS_BakeDecorations_*
-    "c0a7fe77b1862e10",
-    "0d1575a396dfe513",
-    "b7cfd8dda91ebb6b",
-    "280967ad158cee0b",
-    // PS_DecorationBlend_* (one-time character decoration passes, #335)
-    "fcee612943c008e0",
-    "d126bcae5d5d8d26",
-    // One-time env BRDF / area light / hair phase LUT integration (e4d137db, #335):
-    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+/// The title's one-time lookup-table passes (env BRDF, area light, hair phase; e4d137db,
+/// #335), by the first 16 hex digits of their pixel shaders' hash as the frame listings
+/// print it. Dropped once, their targets stay zeroed (black skin, crushed interiors).
+pub(crate) const TABLE_PIXEL_SHADERS: [&str; 6] = [
     "a467d848ace5810d",
     "8992ac65c3b6b5eb",
     "f9b6e2728e0628b0",
@@ -116,6 +105,19 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
     "8919e24c5ce2816a",
     "2a0d503ba0532798",
 ];
+
+/// The title's decoration passes, by the start of their pixel programs' names: makeup,
+/// tattoos and dirt drawn once into a character's own textures while it loads. Dropped once,
+/// the character keeps a bare or half-made skin. By name, not by hash: the two passes have 31
+/// and 16 forms, and the title ships up to 16 builds of a form, 338 programs in all, of which
+/// six were named here by hash before. (Darner c979c189, trustno1-coder, names 42 more by hash.)
+const DECORATION_PASSES: [&[u8]; 2] = [b"\0PS_BakeDecorations_", b"\0PS_DecorationBlend_"];
+
+/// Whether a pixel shader's container is one of [`DECORATION_PASSES`] (its name is a
+/// zero-ended text of its `PSV0` part).
+pub(crate) fn is_decoration_pass(container: &[u8]) -> bool {
+    DECORATION_PASSES.iter().any(|name| container.windows(name.len()).any(|at| at == *name))
+}
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -503,6 +505,13 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The views of the fed heap's bytes the list made at single slots of
+    /// its own, by the record each was made from ([`ByteViews`],
+    /// `LARP_BYTE_VIEWS_KEPT=1`).
+    byte_views: ByteViews,
+    /// The root views the binds before resolved, by root parameter
+    /// ([`RootSame`], `LARP_ROOT_SAME=1`).
+    root_same: RootSame,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -608,9 +617,11 @@ const MEMO_SLOTS: usize = 64;
 /// memory outside buffers from being let go once its list has run
 /// (`crate::shadow::let_go_idle` lets one go only when nothing else holds
 /// it).
-#[derive(Default)]
-struct Memo {
-    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+///
+/// `C`: the copy (another only in the tests of the slots, which make no host
+/// buffer).
+struct Memo<C = crate::shadow::Shadow> {
+    slots: Vec<Option<(u64, u64, std::sync::Arc<C>)>>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -618,7 +629,48 @@ struct Memo {
     frame: u64,
 }
 
-impl Memo {
+impl<C> Default for Memo<C> {
+    fn default() -> Self {
+        Memo { slots: Vec::new(), filled: 0, seq: 0, frame: 0 }
+    }
+}
+
+/// A copy [`Memo::find`] gives. Lent (`LARP_MEMO_LEND=1`,
+/// `crate::perf_flags::memo_lend`): the memo's own hold of it, or the feed's
+/// of the fed heap's one copy, with no count taken on the copy: the fed
+/// heap's copy answers every constant view and root view in the heap on
+/// every recording thread, and a count taken and given back at each ask is
+/// one line of memory all of them write (as `crate::shadow::Found` says of
+/// the table's answers). Counted: the copy counted on itself, as every
+/// answer was before. What outlives the ask takes its own count
+/// ([`Lent::shared`]).
+enum Lent<'a, C = crate::shadow::Shadow> {
+    Kept(&'a std::sync::Arc<C>),
+    Counted(std::sync::Arc<C>),
+}
+
+impl<C> std::ops::Deref for Lent<'_, C> {
+    type Target = std::sync::Arc<C>;
+
+    fn deref(&self) -> &std::sync::Arc<C> {
+        match self {
+            Lent::Kept(copy) => copy,
+            Lent::Counted(copy) => copy,
+        }
+    }
+}
+
+impl<C> Lent<'_, C> {
+    /// The copy, counted on itself.
+    fn shared(self) -> std::sync::Arc<C> {
+        match self {
+            Lent::Kept(copy) => std::sync::Arc::clone(copy),
+            Lent::Counted(copy) => copy,
+        }
+    }
+}
+
+impl<C> Memo<C> {
     fn clear(&mut self) {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
@@ -626,14 +678,50 @@ impl Memo {
         }
     }
 
+    /// The slot of (`address`, `len`) under the count of changes `seq` in
+    /// frame `frame`, and whether it holds that ask's answer. A count or a
+    /// frame other than the answers were given at empties every slot first:
+    /// no answer is given past a change told or into another frame.
+    fn slot(&mut self, address: u64, len: u64, seq: u64, frame: u64) -> (usize, bool) {
+        if seq != self.seq || frame != self.frame {
+            self.clear();
+            self.seq = seq;
+            self.frame = frame;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(MEMO_SLOTS, || None);
+        }
+        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let holds = matches!(&self.slots[i], Some((a, l, _)) if *a == address && *l == len);
+        (i, holds)
+    }
+
+    /// Slot `i` takes the answer `copy` of (`address`, `len`).
+    fn keep(&mut self, i: usize, address: u64, len: u64, copy: std::sync::Arc<C>) {
+        if self.slots[i].is_none() {
+            self.filled += 1;
+        }
+        self.slots[i] = Some((address, len, copy));
+    }
+
+    /// The answer slot `i` holds: lent (`lend`), or counted on itself.
+    fn given(&self, i: usize, lend: bool) -> Option<Lent<'_, C>> {
+        let (_, _, copy) = self.slots.get(i)?.as_ref()?;
+        Some(if lend { Lent::Kept(copy) } else { Lent::Counted(copy.clone()) })
+    }
+}
+
+impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept ([`Lent`]).
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<Lent<'_>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
+        let lend = crate::perf_flags::memo_lend();
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
         // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
@@ -654,27 +742,16 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            // (The feed holds it for the run: `crate::heapfeed::copy_holding`.)
+            return Some(if lend { Lent::Kept(fed) } else { Lent::Counted(fed.clone()) });
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
-            self.clear();
-            self.seq = seq;
-            self.frame = frame;
-        }
-        if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
-        }
-        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        let (i, holds) = self.slot(address, len, seq, frame);
+        if holds {
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some((_, _, shadow)) = &self.slots[i] {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
@@ -688,8 +765,9 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            shadow.used_again();
-            return Some(shadow.clone());
+            let given = self.given(i, lend)?;
+            given.used_again();
+            return Some(given);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -699,14 +777,121 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
+        let found = crate::shadow::find(address, len)?;
+        if !lend {
+            // (As before the switch: the slot's count and the answer's.)
+            self.keep(i, address, len, found.clone());
+            return Some(Lent::Counted(found));
         }
-        found
+        self.keep(i, address, len, found);
+        self.given(i, true)
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::{Lent, MEMO_SLOTS, Memo, counted_together};
+    use std::sync::Arc;
+
+    /// A changed buffer (a change told: the count moves) or another frame
+    /// empties the memo: no answer given before is given again.
+    #[test]
+    fn a_change_told_or_another_frame_leaves_no_answer() {
+        let mut memo: Memo<u32> = Memo::default();
+        let (i, holds) = memo.slot(0x1000, 64, 7, 3);
+        assert!(!holds);
+        memo.keep(i, 0x1000, 64, Arc::new(1));
+        assert_eq!(memo.slot(0x1000, 64, 7, 3), (i, true));
+        // Control: the same key under the same counts is answered.
+        assert_eq!(memo.given(i, true).map(|c| **c), Some(1));
+        // A change told.
+        let (i, holds) = memo.slot(0x1000, 64, 8, 3);
+        assert!(!holds, "an answer from before a change told was given");
+        assert!(memo.given(i, true).is_none());
+        memo.keep(i, 0x1000, 64, Arc::new(2));
+        assert_eq!(memo.given(i, true).map(|c| **c), Some(2));
+        // Another frame.
+        let (i, holds) = memo.slot(0x1000, 64, 8, 4);
+        assert!(!holds, "an answer of the frame before was given");
+        assert!(memo.given(i, false).is_none());
+        assert_eq!(memo.filled, 0);
+    }
+
+    /// An answer is its own key's alone: another address or length in the
+    /// same slot is not answered with it, and takes the slot.
+    #[test]
+    fn a_slot_answers_only_its_own_address_and_length() {
+        let mut memo: Memo<u32> = Memo::default();
+        let (i, _) = memo.slot(0x2000, 16, 1, 1);
+        memo.keep(i, 0x2000, 16, Arc::new(5));
+        let mut same_slot = 0;
+        for k in 1..4096u64 {
+            for (address, len) in [(0x2000 + k * 16, 16), (0x2000, 16 + k)] {
+                let (j, holds) = memo.slot(address, len, 1, 1);
+                assert!(j < MEMO_SLOTS);
+                assert!(!holds, "{address:#x}+{len} was answered with another key's copy");
+                same_slot += u32::from(j == i);
+            }
+        }
+        // (The test met the case it is for.)
+        assert!(same_slot > 0, "no other key fell into the slot");
+        let (j, _) = memo.slot(0x9000, 8, 1, 1);
+        memo.keep(j, 0x9000, 8, Arc::new(6));
+        assert_eq!(memo.slot(0x9000, 8, 1, 1), (j, true));
+        assert_eq!(memo.filled, if j == i { 1 } else { 2 });
+    }
+
+    /// Lent, an answer takes no count on the copy; counted, one, given back
+    /// when the answer goes; what outlives the ask counts for itself.
+    #[test]
+    fn a_lent_answer_takes_no_count_and_a_counted_one_does() {
+        let mut memo: Memo<u32> = Memo::default();
+        let copy = Arc::new(9);
+        let (i, _) = memo.slot(0x3000, 4, 1, 1);
+        memo.keep(i, 0x3000, 4, copy.clone());
+        assert_eq!(Arc::strong_count(&copy), 2);
+        {
+            let lent = memo.given(i, true).expect("kept");
+            assert!(matches!(lent, Lent::Kept(_)));
+            assert!(Arc::ptr_eq(&*lent, &copy));
+            assert_eq!(Arc::strong_count(&copy), 2, "a lent answer took a count");
+            let own = lent.shared();
+            assert_eq!(Arc::strong_count(&copy), 3);
+            drop(own);
+        }
+        {
+            let counted = memo.given(i, false).expect("kept");
+            assert!(matches!(counted, Lent::Counted(_)));
+            assert!(Arc::ptr_eq(&*counted, &copy));
+            assert_eq!(Arc::strong_count(&copy), 3);
+            let own = counted.shared();
+            assert_eq!(Arc::strong_count(&copy), 3, "a counted answer was counted twice");
+            drop(own);
+        }
+        assert_eq!(Arc::strong_count(&copy), 2);
+        memo.clear();
+        assert_eq!(Arc::strong_count(&copy), 1, "an emptied memo held its copy");
+    }
+
+    /// The threads' counts reach the total whole: every `together` calls add
+    /// `together`, none in between.
+    #[test]
+    fn counts_added_together_lose_none() {
+        let (mut held, mut total) = (0u64, 0u64);
+        for call in 1..=1000u64 {
+            match counted_together(held, 256) {
+                Some(n) => {
+                    assert_eq!(n, 256);
+                    total += n;
+                    held = 0;
+                }
+                None => held += 1,
+            }
+            assert_eq!(total + held, call);
+        }
+        assert_eq!(total, 768);
+        // Control: one at a time adds each call.
+        assert_eq!(counted_together(0, 1), Some(1));
     }
 }
 
@@ -803,12 +988,16 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::direct_bound`]: where the stage being bound reads its tables' constant
+    /// views through root constant buffers below them, by root slot.
+    direct: Vec<(u8, Option<u64>)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, direct } = self;
+        direct.reuse();
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -899,6 +1088,9 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        // (Their slots were given back above.)
+        self.byte_views.clear();
+        self.root_same.clear();
         self.tables_gone = true;
     }
 }
@@ -1449,6 +1641,347 @@ impl Bits {
     }
 }
 
+/// Where a list's views of records' bytes stand ([`ByteViews`]): the view
+/// heap their slots are of, the host list ([`HostList::id`]: another after
+/// a reset), the state's serial in the order of lists ([`State::live`]) and
+/// the part of the title's list ([`State::replay`]), as a table's list
+/// stands ([`Built`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct ByteViewsUnder {
+    heap: usize,
+    list: u64,
+    live: u64,
+    part: u64,
+}
+
+/// The views a list made at single slots of its own of bytes of the fed
+/// heap a record carries ([`State::view_entry`]: an entry named by its
+/// bytes' place, for a stage whose program takes the entry as a slot
+/// alone), by the record they were made from: its two words, the view's
+/// number and its generation (`crate::descriptor::Record`). A bind of such
+/// a stage made every such view anew, at a new slot, though the list had
+/// made the same view of the same record at a slot it still holds (2,300 to
+/// 2,800 makings a frame in heavy windows).
+///
+/// Why a slot made before shows what a making now would: a record's two
+/// words name one view for good (a view recorded anew has another
+/// generation; one that ended gives no view, asked before this); the bytes
+/// are the fed heap's, whose one copy no change replaces
+/// (`crate::heapfeed::copy_holding`), so the host view is a view of the
+/// same bytes of the same buffer; and the slot is the list's own, written
+/// by nothing else until its slots are given back (`State::tables_done`,
+/// which empties this), while the list holds what it shows (`State::held`).
+/// An answer is given only where it was put ([`ByteViewsUnder`]): anything
+/// else empties them all first.
+#[derive(Default)]
+struct ByteViews {
+    under: ByteViewsUnder,
+    made: crate::host::FastMap<u64, u32>,
+}
+
+impl ByteViews {
+    /// The key of record `r`, if it carries bytes of the fed heap
+    /// (`crate::descriptor::stage::carried_bytes`); none for any other
+    /// record: its view is made as before. `r` must be the record the view
+    /// to keep was read from, from the same read of the slot
+    /// (`crate::descriptor::view_with_record`): never the slot read again.
+    fn key(r: &crate::descriptor::Record) -> Option<u64> {
+        crate::descriptor::stage::carried_bytes(r)?;
+        Some(Self::key_of(r.i, r.generation))
+    }
+
+    /// A record's two words as one: its generation above its view's number
+    /// (as `crate::descriptor::host::HostHeap::make_from` keys a slot's making).
+    fn key_of(i: u32, generation: u32) -> u64 {
+        u64::from(generation) << 32 | u64::from(i)
+    }
+
+    /// The slot made of record `key` where the answers stand `under`.
+    fn get(&mut self, under: ByteViewsUnder, key: u64) -> Option<u32> {
+        if self.under != under {
+            self.made.clear();
+            self.under = under;
+            return None;
+        }
+        self.made.get(&key).copied()
+    }
+
+    /// Slot `index` was made of record `key`, `under`.
+    fn put(&mut self, under: ByteViewsUnder, key: u64, index: u32) {
+        if self.under != under {
+            self.made.clear();
+            self.under = under;
+        }
+        self.made.insert(key, index);
+    }
+
+    fn clear(&mut self) {
+        self.made.clear();
+        self.under = ByteViewsUnder::default();
+    }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.made.reuse();
+        self.under = ByteViewsUnder::default();
+    }
+}
+
+#[cfg(test)]
+mod byte_views_tests {
+    use super::{ByteViews, ByteViewsUnder};
+
+    const UNDER: ByteViewsUnder = ByteViewsUnder { heap: 0x1000, list: 7, live: 3, part: 1 };
+
+    /// The key of view `i` at `generation`.
+    fn k(i: u32, generation: u32) -> u64 {
+        ByteViews::key_of(i, generation)
+    }
+
+    /// A record the list made a view of is answered with that slot; another
+    /// record, or the same view's number recorded anew (another
+    /// generation), is not.
+    #[test]
+    fn only_the_record_a_view_was_made_from_is_answered() {
+        let mut views = ByteViews::default();
+        assert_eq!(views.get(UNDER, k(5, 1)), None);
+        views.put(UNDER, k(5, 1), 900);
+        // Control: the answer is given at all.
+        assert_eq!(views.get(UNDER, k(5, 1)), Some(900));
+        assert_eq!(views.get(UNDER, k(5, 2)), None, "a record written anew was answered with the old view's slot");
+        assert_eq!(views.get(UNDER, k(6, 1)), None);
+        views.put(UNDER, k(5, 2), 901);
+        assert_eq!(views.get(UNDER, k(5, 2)), Some(901));
+        assert_eq!(views.get(UNDER, k(5, 1)), Some(900));
+    }
+
+    /// Another view heap, a list reset (its new number), a state made live
+    /// again or another part of the title's list: no slot from before is
+    /// answered, there or back where it was put.
+    #[test]
+    fn nothing_is_answered_where_it_was_not_put() {
+        let others = [
+            ByteViewsUnder { heap: 0x2000, ..UNDER },
+            ByteViewsUnder { list: 8, ..UNDER },
+            ByteViewsUnder { live: 4, ..UNDER },
+            ByteViewsUnder { part: 2, ..UNDER },
+        ];
+        for other in others {
+            let mut views = ByteViews::default();
+            views.put(UNDER, k(5, 1), 900);
+            assert_eq!(views.get(UNDER, k(5, 1)), Some(900));
+            assert_eq!(views.get(other, k(5, 1)), None, "{other:?}");
+            // (And not after going back: the slots may have been given back between.)
+            assert_eq!(views.get(UNDER, k(5, 1)), None, "{other:?}");
+        }
+        // A put elsewhere empties what was put before.
+        let mut views = ByteViews::default();
+        views.put(UNDER, k(5, 1), 900);
+        views.put(others[1], k(6, 1), 10);
+        assert_eq!(views.get(others[1], k(5, 1)), None);
+        assert_eq!(views.get(others[1], k(6, 1)), Some(10));
+    }
+
+    /// The title writes the slot again between the making of a view and a
+    /// later look at the slot: the view is kept under the record it was
+    /// read from, never under what the slot holds afterwards, so the record
+    /// written since is not answered with the old view's slot.
+    #[test]
+    fn a_record_changed_after_the_view_was_read_is_not_kept_under_the_new_record() {
+        use crate::descriptor::stage::bytes_record_for_test;
+        // What one read of the slot gave: the view's record.
+        let read = bytes_record_for_test(5, 1, 0x4000_0000, 64);
+        // What the slot holds a moment later: the title wrote it again.
+        let rewritten = bytes_record_for_test(5, 2, 0x4000_0400, 64);
+        let (key, later) = (ByteViews::key(&read).expect("carries bytes"), ByteViews::key(&rewritten).expect("carries bytes"));
+        assert_ne!(key, later);
+        let mut views = ByteViews::default();
+        // The slot made from the view of `read` is kept by `read`'s key.
+        views.put(UNDER, key, 900);
+        // Control: the record it was made from is answered.
+        assert_eq!(views.get(UNDER, key), Some(900));
+        assert_eq!(views.get(UNDER, later), None, "the record written since was answered with the old view's slot");
+        // A record that carries no bytes of the heap (its words are not the
+        // carried form) has no key: its view is never kept.
+        let plain = crate::descriptor::Record { i: 5, generation: 1, carried: [0; 5] };
+        assert_eq!(ByteViews::key(&plain), None);
+        let broken = crate::descriptor::Record { carried: [read.carried[0], read.carried[1], read.carried[2], read.carried[3], read.carried[4] ^ 2], ..read };
+        assert_eq!(ByteViews::key(&broken), None, "a record whose carried words do not check has a key");
+    }
+
+    /// The list's slots given back (`State::tables_done`) or its state
+    /// cleared: nothing is answered, even for a list not live with number 0.
+    #[test]
+    fn slots_given_back_leave_no_answer() {
+        let mut views = ByteViews::default();
+        views.put(UNDER, k(5, 1), 900);
+        views.clear();
+        assert_eq!(views.get(UNDER, k(5, 1)), None);
+        views.put(UNDER, k(5, 1), 901);
+        views.reuse();
+        assert_eq!(views.get(UNDER, k(5, 1)), None);
+        // What an emptied one stands under holds nothing either.
+        assert_eq!(views.get(ByteViewsUnder::default(), k(5, 1)), None);
+    }
+}
+
+/// What a root view's resolved address rests on beside its word
+/// ([`RootSame`]). A bind may take the answer of the bind before only while
+/// all of it is as it was when that answer was resolved (read before the
+/// resolving, as [`Memo`] reads its count: a change the resolving did not
+/// see moves it after):
+/// - `list`, the host list's number and its count of refreshes emptied
+///   (`HostList::refresh_key`): in another list, after a reset or a cut, or
+///   after a title copy emptied the refreshes, the copy must be asked of
+///   the list again (held, its refresh queued);
+/// - `seq`, the count of changes of what `crate::shadow::find` answers
+///   (`stage::seq`): a copy let go or replaced has another address;
+/// - `frame`: the memo's answers are a frame's, and a window's use is noted
+///   by the frame;
+/// - `opened`, the count of write locks opened on buffer objects
+///   (`crate::bufobj::opened`): a list's read of an object's copy under a
+///   lock opened since must be noted again (`Shadow::owned_use`);
+/// - `part`, the part of the title's list (`State::replay`): an upload
+///   block's bytes are placed anew for each part;
+/// - `blocks`, the upload blocks the list handed out: a new one may hold
+///   the address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct RootUnder {
+    list: (u64, u64),
+    seq: u64,
+    frame: u64,
+    opened: u64,
+    part: u64,
+    blocks: usize,
+}
+
+/// A root view as a stage reads it: the title's word (address and the
+/// engine's size) at root slot `slot`, as a shader resource view (`srv`,
+/// `biased`: bound from the 16 bytes below) or a constant buffer view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct RootWord {
+    srv: bool,
+    biased: bool,
+    slot: u8,
+    address: u64,
+    size: u64,
+}
+
+/// The host address each root parameter's view was resolved to at the bind
+/// before, by bind point (graphics, compute) and host root parameter, with
+/// the word it was resolved from and what it rests on (`LARP_ROOT_SAME=1`).
+/// The title binds its root views anew at every draw, most of them with the
+/// word of the draw before: 30,199 of 55,421 a frame were resolved (the
+/// memo, the copy's refresh asked of the list) only to be found equal to
+/// what the list had. An equal word under an equal [`RootUnder`]
+/// resolves to the same address, and what its resolving asks of the list
+/// the list has already: the refresh of the same range since its refreshes
+/// were last emptied, the hold of the same copy, the use under the same
+/// locks. Only an address in the copy itself or in an upload block is kept
+/// (`root_view`'s flag): zeros, a copy on the card and scratch memory are
+/// each bind's own. The argument is still given to [`Sent`], which sends it
+/// unless the list has it.
+#[derive(Default)]
+struct RootSame {
+    kept: [Vec<Option<(RootUnder, RootWord, u64)>>; 2],
+}
+
+impl RootSame {
+    /// The address `word` at `param` was resolved to, if the bind before
+    /// resolved that very word there under `under`.
+    fn get(&self, compute: bool, param: u32, under: RootUnder, word: RootWord) -> Option<u64> {
+        match self.kept[usize::from(compute)].get(param as usize)? {
+            Some((u, w, gpu)) if *u == under && *w == word => Some(*gpu),
+            _ => None,
+        }
+    }
+
+    /// `word` at `param` was resolved to `gpu` under `under`.
+    fn put(&mut self, compute: bool, param: u32, under: RootUnder, word: RootWord, gpu: u64) {
+        let kept = &mut self.kept[usize::from(compute)];
+        if kept.len() <= param as usize {
+            kept.resize(param as usize + 1, None);
+        }
+        kept[param as usize] = Some((under, word, gpu));
+    }
+
+    fn clear(&mut self) {
+        self.kept.iter_mut().for_each(Vec::clear);
+    }
+}
+
+#[cfg(test)]
+mod root_same_tests {
+    use super::{RootSame, RootUnder, RootWord};
+
+    const UNDER: RootUnder = RootUnder { list: (7, 2), seq: 100, frame: 50, opened: 9, part: 1, blocks: 0 };
+    const WORD: RootWord = RootWord { srv: false, biased: false, slot: 3, address: 0x4000_1000, size: 256 };
+
+    fn kept() -> RootSame {
+        let mut same = RootSame::default();
+        same.put(false, 5, UNDER, WORD, 0xAB00);
+        same
+    }
+
+    /// Control: the same word under the same counts is answered.
+    #[test]
+    fn the_word_of_the_bind_before_is_answered() {
+        assert_eq!(kept().get(false, 5, UNDER, WORD), Some(0xAB00));
+    }
+
+    /// The unsafe cases: an equal word whose answer rests on something that
+    /// changed is resolved again. Each field alone.
+    #[test]
+    fn an_equal_word_is_resolved_again_when_what_it_rests_on_changed() {
+        let changed = [
+            ("another host list or a reset", RootUnder { list: (8, 2), ..UNDER }),
+            ("the list's refreshes emptied (a title copy)", RootUnder { list: (7, 3), ..UNDER }),
+            ("a host copy let go or replaced", RootUnder { seq: 101, ..UNDER }),
+            ("another frame", RootUnder { frame: 51, ..UNDER }),
+            ("a write lock opened on a buffer object", RootUnder { opened: 10, ..UNDER }),
+            ("another part of the title's list", RootUnder { part: 2, ..UNDER }),
+            ("an upload block handed out", RootUnder { blocks: 1, ..UNDER }),
+        ];
+        for (what, under) in changed {
+            assert_ne!(under, UNDER);
+            assert_eq!(kept().get(false, 5, under, WORD), None, "answered from the bind before after: {what}");
+        }
+    }
+
+    /// Another word (a changed buffer address, size, slot or kind of view)
+    /// is never answered with the word before's address, nor another
+    /// parameter or bind point.
+    #[test]
+    fn another_word_parameter_or_bind_point_is_not_answered() {
+        let words = [
+            RootWord { address: 0x4000_1100, ..WORD },
+            RootWord { size: 512, ..WORD },
+            RootWord { slot: 4, ..WORD },
+            RootWord { srv: true, ..WORD },
+            RootWord { srv: true, biased: true, ..WORD },
+        ];
+        for word in words {
+            assert_eq!(kept().get(false, 5, UNDER, word), None, "{word:?}");
+        }
+        assert_eq!(kept().get(false, 4, UNDER, WORD), None);
+        assert_eq!(kept().get(false, 6, UNDER, WORD), None);
+        assert_eq!(kept().get(true, 5, UNDER, WORD), None);
+    }
+
+    /// A later resolution takes the parameter's place; emptied, nothing is
+    /// answered.
+    #[test]
+    fn the_last_resolution_stands_and_clearing_leaves_none() {
+        let mut same = kept();
+        let moved = RootUnder { seq: 101, ..UNDER };
+        same.put(false, 5, moved, WORD, 0xCD00);
+        assert_eq!(same.get(false, 5, moved, WORD), Some(0xCD00));
+        assert_eq!(same.get(false, 5, UNDER, WORD), None, "an answer from before a change came back");
+        same.clear();
+        assert_eq!(same.get(false, 5, moved, WORD), None);
+    }
+}
+
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
 
@@ -1511,6 +2044,42 @@ enum Constants {
     Copied(ID3D12Resource, u64),
 }
 
+/// Counts a table's constant view read where it is in the heap view
+/// (`crate::host::CONSTANTS_IN_PLACE`, the frame-rate line's). With
+/// `LARP_MEMO_LEND=1` each thread counts for itself and adds to the total
+/// [`IN_PLACE_TOGETHER`] at a time (the line is short of what the threads
+/// still hold, under that many each): the count is taken at every such view
+/// of every bind on every recording thread, one line of memory all of them
+/// wrote.
+fn constants_in_place() {
+    if !crate::perf_flags::memo_lend() {
+        crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    thread_local! {
+        static MINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    MINE.with(|mine| {
+        if let Some(total) = counted_together(mine.get(), IN_PLACE_TOGETHER) {
+            mine.set(0);
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(total, Ordering::Relaxed);
+        } else {
+            mine.set(mine.get() + 1);
+        }
+    });
+}
+
+/// Counts a thread adds to a shared total at a time ([`constants_in_place`]).
+const IN_PLACE_TOGETHER: u64 = 256;
+
+/// One more count on a thread that holds `held` of them: the counts to add
+/// to the shared total now (`together` of them, the thread then holding
+/// none), or none while it holds fewer. No count is lost: every `together`
+/// calls add `together`.
+fn counted_together(held: u64, together: u64) -> Option<u64> {
+    (held + 1 >= together).then_some(held + 1)
+}
+
 /// Where a table's constant view of `size` bytes at `address` reads its
 /// constants for a draw of `list`: in the heap view of `host`, the title's
 /// graphics heap fed in the card's memory; the copy on the card where
@@ -1538,7 +2107,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            constants_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1612,14 +2181,14 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
         && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && let Some(at) = on_card(&*shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(&*shadow, 3)
     {
         return Some(at);
     }
@@ -1895,9 +2464,109 @@ pub(crate) fn input_report(frames: f64) {
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+/// Passes over every slot said at info in a run ([`State::heap_buffers`]).
+const WHOLE_PASSES_SAID: u64 = 200;
+/// A pass this long says where its time went ([`State::heap_buffers`]).
+const LONG_PASS: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// The calling thread's own time at a moment, for a long pass's line
+/// ([`State::heap_buffers`]): its user and kernel time (the system counts
+/// them in steps of its tick, 15.6 ms or less), its cycles
+/// (`QueryThreadCycleTime`: exact) and the clock's (`rdtsc`). A pass whose
+/// thread ran all of its time did the work itself (kernel time: pages
+/// touched first, copies made); one that ran a small share of it waited,
+/// at a lock or for a processor.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PassClock {
+    user_us: u64,
+    kernel_us: u64,
+    cycles: u64,
+    clock: u64,
+}
+
+impl PassClock {
+    pub(crate) fn now() -> PassClock {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+        }
+        // (As `crate::copystat`'s, which only diagnostics builds have.)
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let mut cycles = 0u64;
+        // SAFETY: our own thread and valid out pointers.
+        unsafe {
+            GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user);
+            // (The calling thread's pseudo handle, -2.)
+            QueryThreadCycleTime(-2isize as *mut core::ffi::c_void, &mut cycles);
+        }
+        let micros = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10;
+        let (user_us, kernel_us) = (micros(user), micros(kernel));
+        // SAFETY: reads the time-stamp counter.
+        let clock = unsafe { core::arch::x86_64::_rdtsc() };
+        PassClock { user_us, kernel_us, cycles, clock }
+    }
+
+    /// What passed since `self`.
+    pub(crate) fn since(self) -> PassClock {
+        Self::now().less(self)
+    }
+
+    fn less(self, before: PassClock) -> PassClock {
+        PassClock {
+            user_us: self.user_us.saturating_sub(before.user_us),
+            kernel_us: self.kernel_us.saturating_sub(before.kernel_us),
+            cycles: self.cycles.saturating_sub(before.cycles),
+            clock: self.clock.saturating_sub(before.clock),
+        }
+    }
+
+    /// Of a difference: the share of the clock's time the thread ran, 0 to
+    /// 1 (0 with no time passed).
+    pub(crate) fn share(self) -> f64 {
+        if self.clock == 0 { 0.0 } else { (self.cycles as f64 / self.clock as f64).min(1.0) }
+    }
+}
+
+#[cfg(test)]
+mod pass_clock_tests {
+    use super::PassClock;
+
+    #[test]
+    fn a_difference_is_what_passed_and_its_share_stays_within_one() {
+        let before = PassClock { user_us: 10, kernel_us: 5, cycles: 1_000, clock: 10_000 };
+        let after = PassClock { user_us: 40, kernel_us: 5, cycles: 3_000, clock: 18_000 };
+        let d = after.less(before);
+        assert_eq!((d.user_us, d.kernel_us, d.cycles, d.clock), (30, 0, 2_000, 8_000));
+        assert!((d.share() - 0.25).abs() < 1e-9);
+        // A thread that waited the whole time ran none of it; no time, no share.
+        assert_eq!(PassClock { clock: 500, ..PassClock::default() }.share(), 0.0);
+        assert_eq!(PassClock::default().share(), 0.0);
+        // Cycles counted past the clock's (another core's counter) are not over one.
+        assert_eq!(PassClock { cycles: 9, clock: 3, ..PassClock::default() }.share(), 1.0);
+    }
+
+    /// The clocks read on this thread go forward, and a busy stretch is
+    /// mostly run.
+    #[test]
+    fn a_busy_thread_ran_its_time() {
+        let before = PassClock::now();
+        let mut x = 1u64;
+        for i in 0..20_000_000u64 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+        }
+        let d = before.since();
+        assert!(d.clock > 0 && d.cycles > 0, "{x}");
+        assert!(d.share() > 0.2, "a busy loop ran {:.2} of its time", d.share());
+    }
+}
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Slots those passes looked at since the start: what of it a long frame had ([`crate::jumps`]).
+pub(crate) static HEAP_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -2286,6 +2955,23 @@ pub(crate) fn dispatched() -> u64 {
 /// making of one not made); a draw inside an open occlusion query is
 /// recorded as before. Indirect executions, whose counts the card reads,
 /// are left alone.
+/// `LARP_SAMPLER_TABLE_ONCE` (on unless `0` or `off`): the immediate samplers' table
+/// (`pipeline::table`) goes through the list's sent root arguments ([`Sent::set`]) as
+/// every other root argument does, so a draw whose table the list already has at that
+/// parameter sends nothing. Before, each stage of each draw set it again (two calls a
+/// draw, 6,000 to 8,000 draws a frame), all with the one value.
+fn sampler_table_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on_unless_off(std::env::var_os("LARP_SAMPLER_TABLE_ONCE").as_deref());
+        tracing::info!(
+            on,
+            "the immediate samplers' table sent once per root signature set (LARP_SAMPLER_TABLE_ONCE; =0 sends it with every draw)"
+        );
+        on
+    })
+}
+
 fn skip_empty() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2331,11 +3017,15 @@ static EMPTY_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+///
+/// With the address, whether it stands for a later bind of the same word
+/// ([`RootSame`]): the address in the copy itself. Not the buffer of zeros
+/// (cheap to find), a copy on the card or scratch memory (each bind's own).
+fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<(u64, bool)> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
-        return crate::shadow::zeros();
+        return crate::shadow::zeros().map(|zeros| (zeros, false));
     }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
     let len = shadow.left(address).min(1 << 16);
@@ -2344,7 +3034,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
-        return Some(gpu);
+        return Some((gpu, true));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
@@ -2352,13 +3042,13 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(gpu);
+            return Some((gpu, false));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+    Some((gpu, false))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -2529,12 +3219,10 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        if !self.note(compute, param, kind, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2551,6 +3239,18 @@ impl Sent {
                 (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
             }
         }
+    }
+
+    /// Notes the view or table `value` at root parameter `param`; whether the list has
+    /// to be sent it (it had another argument there, or none since the root signature
+    /// was set).
+    fn note(&mut self, compute: bool, param: u32, kind: Arg, value: u64) -> bool {
+        let had = self.at(compute, param);
+        if (had.kind, had.value) == (kind as u8, value) {
+            return false;
+        }
+        (had.kind, had.value) = (kind as u8, value);
+        true
     }
 
     /// Update the same per-list state used by begin and forget, returning
@@ -2629,6 +3329,208 @@ fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
     match *view {
         View::Constant(address, size) => Some((address, size)),
         _ => crate::descriptor::host::buffer_range(view).map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
+    }
+}
+
+/// The kind of root view that reads a table's constant view's bytes
+/// ([`State::direct_constants`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectAs {
+    /// A root SRV (a raw buffer): it reads from any address on 16 bytes.
+    Srv,
+    /// A root constant buffer (`larp_shader::emit::rooted_constants`): it begins on 256 bytes.
+    Cbv,
+    /// A root constant buffer of a program that adds the rows its buffer begins before the
+    /// view (`larp_shader::emit::rooted_in_place`, `USER_DIRECT_ROWS`): bound at the 256
+    /// bytes below a view on 16 bytes, which it reads where it lies.
+    Rows,
+}
+
+impl DirectAs {
+    /// `end` (at most 65,536) with the kind, for [`DirectMemo`]'s key: a place found for a
+    /// root SRV may lie off 256 bytes, where no root constant buffer reads.
+    fn keyed(self, end: u32) -> u32 {
+        end | (self as u32) << 28
+    }
+}
+
+/// How the bytes [`direct_plan`] planned (`planned`, for `size` bytes of view read to `end`
+/// from `source`) are read by a root view of kind `bound` at host address `at`, and which of
+/// `crate::host::ROOTED` counts it (none for a root SRV).
+///
+/// A root SRV reads them as planned: in place wherever they lie. Only a root constant
+/// buffer needs its first byte on 256 bytes, and only for it are bytes that lie elsewhere
+/// read from a copy, as those read past what a list read are: made on the card of a host
+/// copy's bytes (it has the copy to read), filled from title memory for the fed heap's.
+/// (Before, every root view of a table's constant view took that copy once root constant
+/// buffers were on, the root SRVs of replacements' direct forms too: a copy a frame for
+/// each of their views off 256 bytes, and a snapshot of title memory at the submission in
+/// place of the fed heap's bytes when the card runs the draw.)
+fn direct_for(
+    bound: DirectAs,
+    source: DirectSource,
+    planned: DirectPlan,
+    at: u64,
+    size: u32,
+    end: u32,
+) -> (DirectPlan, Option<usize>) {
+    match bound {
+        DirectAs::Srv => (planned, None),
+        _ if planned != DirectPlan::InPlace => (planned, Some(2)),
+        _ if at.is_multiple_of(256) => (planned, Some(0)),
+        // Off 256 bytes, read where it lies from the 256 bytes below: the same bytes at the
+        // same moment as a root SRV's, the card's own read when it runs the draw.
+        DirectAs::Rows if larp_shader::emit::direct_rows(at, end).is_some() => (planned, Some(3)),
+        _ => {
+            let on_card = matches!(source, DirectSource::Card | DirectSource::Copied);
+            (DirectPlan::Padded { copy: u64::from(size.min(end)), on_card }, Some(1))
+        }
+    }
+}
+
+/// The four bits of a stage's `larp_shader::emit::USER_DIRECT_ROWS` dword `dword` for its
+/// root constant buffer at `root_slot`, bound for a view found at host address `gpu` (None:
+/// the buffer of zeros): the rows the buffer, bound at `gpu & !0xFF`, begins before the
+/// view; 0 for a place on 256 bytes (the view's, a copy's, the zeros') and for a view of
+/// another dword.
+fn direct_rows_bits(root_slot: u8, dword: u32, gpu: Option<u64>) -> u32 {
+    let k = u32::from(root_slot - larp_shader::emit::SLOT_DIRECT_BASE);
+    match gpu {
+        Some(gpu) if k / 8 == dword => ((gpu & 0xFF) as u32 >> 4) << (4 * (k % 8)),
+        _ => 0,
+    }
+}
+
+/// A root SRV reads a table's constant view where it lies, on or off 256 bytes; a root
+/// constant buffer off 256 bytes takes the copy, filled from title memory for the fed
+/// heap's bytes and made on the card for a host copy's; a read past what a list read is a
+/// copy for both. And the two kinds never share an answer.
+#[test]
+fn only_a_root_constant_buffer_takes_the_copy_off_256_bytes() {
+    use DirectPlan::{InPlace, Padded};
+    use DirectSource::*;
+    let fed = 0x7_0000_0000u64;
+    for at in [fed, fed + 16, fed + 240, fed + 256, fed + 4080] {
+        let aligned = at.is_multiple_of(256);
+        // The root SRV: where the bytes lie, and nothing counted.
+        assert_eq!(direct_for(DirectAs::Srv, Heap, InPlace, at, 64, 48), (InPlace, None), "{at:#x}");
+        // The root constant buffer: in place only on 256 bytes.
+        let cbv = direct_for(DirectAs::Cbv, Heap, InPlace, at, 64, 48);
+        if aligned {
+            assert_eq!(cbv, (InPlace, Some(0)), "{at:#x}");
+        } else {
+            assert_eq!(cbv, (Padded { copy: 48, on_card: false }, Some(1)), "{at:#x}");
+            assert_eq!(direct_for(DirectAs::Cbv, Card, InPlace, at, 64, 48).0, Padded { copy: 48, on_card: true });
+            // A view shorter than what is read: its bytes, then zeros.
+            assert_eq!(direct_for(DirectAs::Cbv, Heap, InPlace, at, 32, 48).0, Padded { copy: 32, on_card: false });
+        }
+        // A read past what a list read stays the copy `direct_plan` planned, for both.
+        let past = Padded { copy: 16, on_card: true };
+        assert_eq!(direct_for(DirectAs::Srv, Heap, past, at, 16, 512), (past, None));
+        assert_eq!(direct_for(DirectAs::Cbv, Heap, past, at, 16, 512), (past, Some(2)));
+    }
+    // The control: were the kinds one, a root SRV off 256 bytes would take the copy.
+    assert_ne!(direct_for(DirectAs::Cbv, Heap, InPlace, fed + 16, 64, 48).0, InPlace);
+    // One view bound both ways in a list: two answers.
+    let mut memo = DirectMemo::default();
+    let (srv, cbv) = ((0x2010, 64, DirectAs::Srv.keyed(48)), (0x2010, 64, DirectAs::Cbv.keyed(48)));
+    assert_ne!(srv, cbv);
+    assert_eq!(DirectAs::Srv.keyed(1 << 16) & 0xFFF_FFFF, 1 << 16);
+    assert_eq!(memo.get((7, 0), srv), None);
+    memo.put(srv, Some(fed + 16));
+    assert_eq!(memo.get((7, 0), srv), Some(Some(fed + 16)));
+    assert_eq!(memo.get((7, 0), cbv), None, "the root SRV's place given to a root constant buffer");
+}
+
+/// A root constant buffer of a program that adds its rows is read where the view lies, on
+/// 16 bytes anywhere in its 256, as a root SRV is; it takes the copy only where no row
+/// count says the place (off 16 bytes, or a read past the 64 KiB a constant buffer view
+/// shows), and the rows told are those between the address bound and the view.
+#[test]
+fn a_root_constant_buffer_that_adds_its_rows_is_read_where_it_lies() {
+    use DirectPlan::{InPlace, Padded};
+    use DirectSource::Heap;
+    use larp_shader::emit::SLOT_DIRECT_BASE;
+    let fed = 0x7_0000_0000u64;
+    for rows in 0..16u64 {
+        let at = fed + 0x4300 + 16 * rows;
+        let (plan, counted) = direct_for(DirectAs::Rows, Heap, InPlace, at, 64, 48);
+        assert_eq!((plan, counted), (InPlace, Some(if rows == 0 { 0 } else { 3 })), "{rows} rows");
+        // The buffer is bound at the 256 bytes below; view 5's bits of dword 0, view 9's of dword 1.
+        assert_eq!((at & !0xFF) + 16 * rows, at);
+        assert_eq!(direct_rows_bits(SLOT_DIRECT_BASE + 5, 0, Some(at)), (rows as u32) << 20);
+        assert_eq!(direct_rows_bits(SLOT_DIRECT_BASE + 9, 1, Some(at)), (rows as u32) << 4);
+        assert_eq!(direct_rows_bits(SLOT_DIRECT_BASE + 9, 0, Some(at)), 0, "another dword's view");
+    }
+    // The buffer of zeros and a copy (on 256 bytes): no rows.
+    assert_eq!(direct_rows_bits(SLOT_DIRECT_BASE, 0, None), 0);
+    assert_eq!(direct_rows_bits(SLOT_DIRECT_BASE, 0, Some(fed + 0x4300)), 0);
+    // Off 16 bytes, or reading past 64 KiB from the 256 bytes below: the copy, as before.
+    let copy = |at, size, end| direct_for(DirectAs::Rows, Heap, InPlace, at, size, end);
+    assert_eq!(copy(fed + 0x4304, 64, 48), (Padded { copy: 48, on_card: false }, Some(1)));
+    assert_eq!(copy(fed + 0x43F0, 1 << 16, 1 << 16), (Padded { copy: 1 << 16, on_card: false }, Some(1)));
+    assert_eq!(copy(fed + 0x43F0, 1 << 16, (1 << 16) - 240), (InPlace, Some(3)));
+    // A read past what a list read stays `direct_plan`'s copy.
+    let past = Padded { copy: 16, on_card: true };
+    assert_eq!(direct_for(DirectAs::Rows, Heap, past, fed + 0x4310, 16, 512), (past, Some(2)));
+    // The control: without the rows the same view is the copy.
+    assert_ne!(direct_for(DirectAs::Cbv, Heap, InPlace, fed + 0x4310, 64, 48).0, InPlace);
+    // And its answer is its own kind's.
+    assert_ne!(DirectAs::Rows.keyed(48), DirectAs::Cbv.keyed(48));
+    assert_ne!(DirectAs::Rows.keyed(48), DirectAs::Srv.keyed(48));
+}
+
+/// The fault the copy was open to, and what reading in place does with it: the title
+/// writes a view's memory again between the bind and the list's submission, without an
+/// announcement (the bytes are a later frame's). The card buffer still holds what was
+/// announced, which is what the console's card would have read for this draw.
+/// The draw through a root constant buffer below its view reads those bytes, row by row;
+/// the copy for a root constant buffer on 256 bytes, filled from title memory at the
+/// submission, reads the later ones (the control: the model can tell them apart).
+#[test]
+fn a_view_written_again_before_the_submission_is_drawn_with_the_bytes_announced() {
+    use DirectPlan::{InPlace, Padded};
+    use DirectSource::Heap;
+    use larp_shader::emit::SLOT_DIRECT_BASE;
+    // The fed heap: title memory, and its card buffer as the announcements left it.
+    let mut title: Vec<u8> = (0..1024u32).flat_map(|i| (0x1000_0000 + i).to_le_bytes()).collect();
+    let card = title.clone();
+    let dword = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let card_gpu = 0x7_0000_0000u64;
+    // A view of 64 bytes, read to 48, at byte 0x130 of the heap: off 256 bytes, on 16.
+    let (view, size, end) = (0x130usize, 64u32, 48u32);
+    let at = card_gpu + view as u64;
+    let announced: Vec<u32> = (0..end as usize / 4).map(|i| dword(&card, view + 4 * i)).collect();
+
+    // The bind, with the program adding its rows: in place, bound at the 256 bytes below.
+    assert_eq!(direct_for(DirectAs::Rows, Heap, InPlace, at, size, end), (InPlace, Some(3)));
+    let bound = at & !0xFF;
+    let rows = (direct_rows_bits(SLOT_DIRECT_BASE + 1, 0, Some(at)) >> 4 & 15) as usize;
+    assert_eq!(rows, 3);
+    // The bind, without: a copy of `copy` bytes, filled from title memory at the submission.
+    let (copied, _) = direct_for(DirectAs::Cbv, Heap, InPlace, at, size, end);
+    let Padded { copy, on_card: false } = copied else {
+        panic!("{copied:?}");
+    };
+
+    // Between the bind and the submission the title writes the view again; nothing is
+    // announced, so the card buffer keeps its bytes.
+    for (i, b) in title[view..view + size as usize].iter_mut().enumerate() {
+        *b = 0xE0 | (i as u8 & 0xF);
+    }
+
+    // The submission's fill (`Step::Fill`), then the draws.
+    let filled = title[view..view + copy as usize].to_vec();
+    assert_eq!(announced.len(), 12);
+    for (i, &want) in announced.iter().enumerate() {
+        let (row, lane) = (i / 4, i % 4);
+        // `cbufferLoadLegacy(buffer, row + rows)` of the buffer bound below the view.
+        let in_place = dword(&card, (bound - card_gpu) as usize + 16 * (row + rows) + 4 * lane);
+        assert_eq!(in_place, want, "dword {i}: read in place");
+        // `cbufferLoadLegacy(copy, row)`.
+        let from_copy = dword(&filled, 16 * row + 4 * lane);
+        assert_ne!(from_copy, want, "dword {i}: the copy shows the later write");
+        assert_eq!(from_copy & 0xE0E0_E0E0, 0xE0E0_E0E0);
     }
 }
 
@@ -3194,6 +4096,41 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
+mod sampler_table_once_tests {
+    use super::{Arg, State};
+
+    /// The immediate samplers' table is one value for every draw of a root signature:
+    /// sent with the first, not again; again after the root signature is set again
+    /// (which a change of the descriptor heaps forces), for another table, and apart
+    /// for graphics and compute.
+    #[test]
+    fn a_table_the_list_has_is_not_sent_again() {
+        let mut state = State::default();
+        state.bind_root_if_changed(false, 1, || {});
+        assert!(state.sent.note(false, 3, Arg::Table, 0x1000));
+        for _ in 0..3 {
+            assert!(!state.sent.note(false, 3, Arg::Table, 0x1000));
+        }
+        // Another parameter (the second stage's table) is its own argument.
+        assert!(state.sent.note(false, 7, Arg::Table, 0x1000));
+        assert!(!state.sent.note(false, 7, Arg::Table, 0x1000));
+        // Another heap's table at the same parameter.
+        assert!(state.sent.note(false, 3, Arg::Table, 0x2000));
+        // A view's address of the same number is not the table.
+        assert!(state.sent.note(false, 3, Arg::Srv, 0x2000));
+        assert!(state.sent.note(false, 3, Arg::Table, 0x2000));
+        // The compute bind point has its own arguments.
+        state.bind_root_if_changed(true, 1, || {});
+        assert!(state.sent.note(true, 3, Arg::Table, 0x2000));
+        assert!(!state.sent.note(false, 3, Arg::Table, 0x2000));
+        // The root signature set again: the list has no argument.
+        state.bind_root_if_changed(false, 2, || {});
+        assert!(state.sent.note(false, 3, Arg::Table, 0x2000));
+        assert!(!state.sent.note(true, 3, Arg::Table, 0x2000));
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -3272,6 +4209,45 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// A root shader resource view with fewer than `tail` bytes behind `address` in the buffer it
+/// would be bound in ([`State::root_srv`], `larp_shader::emit::ROOT_VIEW_TAIL`): the `left`
+/// bytes there are, then zeros up to `tail`, in memory of the list's, as [`root_view`] copies
+/// a constant buffer that is not on 256 bytes: on the card for memory the card owns (title
+/// memory may not have its bytes yet), filled from title memory otherwise and for a block the
+/// list handed out (`shadow`: none). For a shader that adds the `bias` bytes its view begins
+/// early by (`biased`), the copy begins that early, as the view in place does; None, for
+/// zeros, for one that adds nothing to a view not on 16 bytes.
+fn root_srv_padded(
+    list: &HostList,
+    shadow: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+    address: u64,
+    left: u64,
+    tail: u64,
+    biased: bool,
+    bias: u64,
+) -> Option<u64> {
+    if bias != 0 && !biased {
+        once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
+        return None;
+    }
+    once!("root SRV: fewer bytes behind it than a translation may read above its loop, it is bound as a copy with zeros after");
+    // (The `bias` bytes before the address are the host copy's, as in place.)
+    if let Some(s) = shadow
+        && s.owned()
+        && let Some(gpu) = list.card_constants_padded(s, address - bias, left + bias, tail + bias)
+    {
+        return Some(gpu);
+    }
+    let (gpu, to) = list.scratch(tail + bias)?;
+    // SAFETY: `tail + bias` bytes of the list's scratch memory, which it holds until its
+    // reset; `left` is less than `tail`.
+    unsafe {
+        std::ptr::write_bytes(to, 0, (tail + bias) as usize);
+        list.defer_fill(to.add(bias as usize), address as *const u8, left as usize, crate::host::StepFrom::FillRoot);
+    }
+    Some(gpu)
 }
 
 /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
@@ -3409,6 +4385,8 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
+            root_same,
             tables_gone,
             upload_blocks,
             part,
@@ -3481,6 +4459,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
+        root_same.clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3735,6 +4715,7 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        let address = crate::heapsplit::title_address(address, crate::heapsplit::By::Root);
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
@@ -3758,6 +4739,7 @@ impl State {
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
+                slot.address = crate::heapsplit::title_address(v.address, crate::heapsplit::By::Vertices);
             }
         }
     }
@@ -3772,6 +4754,7 @@ impl State {
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.input_index = None;
         self.index = view.copied().unwrap_or_default();
+        self.index.address = crate::heapsplit::title_address(self.index.address, crate::heapsplit::By::Indices);
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -4183,6 +5166,21 @@ impl State {
         ready
     }
 
+    /// Where `p` is the title's hair resolve, the tables of the hair's colours it is about to
+    /// read (`crate::hairtables`; ported from Vertex 5523844 by proneon, larpcity/larp#3450,
+    /// VODKA #1881, GPL-3.0-or-later).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(
+                crate::hairtables::VIEWS_AT
+                    .map(|at| self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))),
+            );
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4343,7 +5341,7 @@ impl State {
                     StrideInBytes: v.stride,
                 };
                 self.input_copies
-                    .push((false, shadow, v.address, u64::from(size)));
+                    .push((false, shadow.shared(), v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -4387,7 +5385,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.input_copies
-                .push((true, shadow, v.address, u64::from(size)));
+                .push((true, shadow.shared(), v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -4569,7 +5567,11 @@ impl State {
                 // SAFETY: an open list; the table lies in the bound sampler
                 // heap, which the list holds.
                 unsafe {
-                    if compute {
+                    if sampler_table_once() {
+                        // The table's start is the same for every pipeline while the
+                        // sampler heap stays: sent once per root signature set.
+                        self.sent.set(list, compute, param, Arg::Table, table.ptr);
+                    } else if compute {
                         l.SetComputeRootDescriptorTable(param, table);
                     } else {
                         l.SetGraphicsRootDescriptorTable(param, table);
@@ -4653,15 +5655,25 @@ impl State {
             } else {
                 None
             };
+            // Whether the stage's root constant buffers of table constant views are bound
+            // below their views, with the rows in its user data
+            // (`larp_shader::emit::USER_DIRECT_ROWS`).
+            let mut rows_form = false;
+            self.scratch.direct.clear();
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(larp_shader::emit::USER_DIRECT_ROWS) {
+                        rows_form = true;
+                        values[u.index as usize] = self.direct_rows_word(list, compute, &plan.direct, u.dword);
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find(a, 1, Asker::ViewBias).map(|copy| copy.shared())
                         });
                         continue;
                     }
@@ -4677,6 +5689,19 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                // (the raw sun shadow for Ray Reconstruction: two dwords its programs read nowhere else)
+                if compute
+                    && (crate::dlss::rr::asked() || crate::dlss::rr::sun::own_asked())
+                    && let Some(words) = crate::dlss::rr::sun::words(&stage.shader.hash, |dword| {
+                        t.host.user_data.iter().any(|u| u.index == dword)
+                    })
+                {
+                    for (dword, word) in words {
+                        if let Some(value) = values.get_mut(dword) {
+                            *value = word;
+                        }
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -4734,16 +5759,26 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && larp_shader::emit::is_direct_constant_slot(slot) {
+                    if larp_shader::emit::is_direct_constant_slot(slot) {
                         // Ours: the constants of a table's constant view the shader reads at
                         // fixed offsets (`larp_shader::emit::DirectConstant`); none, the buffer
-                        // of zeros, for the null view or no view.
-                        let gpu = plan
-                            .direct
-                            .iter()
-                            .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d));
-                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
+                        // of zeros, for the null view or no view. A root SRV, which reads the
+                        // bytes where they lie, or a root constant buffer
+                        // (`larp_shader::emit::rooted_constants`), which begins on 256 bytes
+                        // ([`direct_for`]).
+                        let found = plan.direct.iter().find(|d| d.root_slot == slot).copied();
+                        let gpu = if srv {
+                            found.and_then(|d| self.direct_constants(list, compute, d, DirectAs::Srv))
+                        } else if rows_form {
+                            // Bound at the 256 bytes below the view: the program adds the rows
+                            // its user data names ([`State::direct_rows_word`], which found
+                            // the same place).
+                            found.and_then(|d| self.direct_bound(list, compute, d)).map(|gpu| gpu & !0xFF)
+                        } else {
+                            found.and_then(|d| self.direct_constants(list, compute, d, DirectAs::Cbv))
+                        };
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, gpu, param, compute) {
                             return false;
                         }
                         continue;
@@ -4798,7 +5833,25 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let biased = plan.biased(slot);
+                        // The same word as at the bind before, with nothing
+                        // changed that its answer rests on ([`RootSame`]):
+                        // not resolved again.
+                        let word = RootWord { srv: true, biased, slot, address, size };
+                        let under = self.root_under(list);
+                        let gpu = match under.and_then(|under| self.root_same.get(compute, param, under, word)) {
+                            Some(gpu) => {
+                                crate::tablefill::add(crate::tablefill::N::RootViewsKept, 1);
+                                Some(gpu)
+                            }
+                            None => {
+                                let gpu = self.root_srv(list, address, size, biased);
+                                if let (Some(under), Some(gpu)) = (under, gpu) {
+                                    self.root_same.put(compute, param, under, word, gpu);
+                                }
+                                gpu
+                            }
+                        };
                         if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
@@ -4808,11 +5861,31 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    let word = RootWord { srv: false, biased: false, slot, address, size };
+                    let under = self.root_under(list);
+                    let gpu = match under.and_then(|under| self.root_same.get(compute, param, under, word)) {
+                        Some(gpu) => {
+                            crate::tablefill::add(crate::tablefill::N::RootViewsKept, 1);
+                            Some(gpu)
+                        }
+                        None => {
+                            let block = self
+                                .upload_view(list, address)
+                                .map(|(_, _, gpu, _)| gpu)
+                                .filter(|gpu| gpu % 256 == 0);
+                            let (gpu, stands) = match block {
+                                Some(gpu) => (Some(gpu), true),
+                                None => match root_view(list, &mut self.memo, address, size) {
+                                    Some((gpu, stands)) => (Some(gpu), stands),
+                                    None => (None, false),
+                                },
+                            };
+                            if let (Some(under), Some(gpu), true) = (under, gpu, stands) {
+                                self.root_same.put(compute, param, under, word, gpu);
+                            }
+                            gpu
+                        }
+                    };
                     if gpu.is_none() {
                         // No host copy of the address, or no scratch memory for its bytes.
                         once!(
@@ -4969,8 +6042,16 @@ impl State {
     /// read there ([`direct_bytes`], [`table_constants`]), `d.end` bytes
     /// readable, found once per host list refresh epoch ([`DirectMemo`]); none (the buffer of
     /// zeros) for no view, the null view, a view of no buffer, or no memory for
-    /// the bytes (said once).
-    fn direct_constants(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
+    /// the bytes (said once). `bound`: the kind of root view that reads them, which
+    /// says whether they must begin on 256 bytes ([`direct_for`]); an answer is kept
+    /// for its kind alone.
+    fn direct_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+        bound: DirectAs,
+    ) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
@@ -5000,7 +6081,7 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_NULL, 1);
             return None;
         }
-        let key = (address, size, d.end);
+        let key = (address, size, bound.keyed(d.end));
         if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
             return gpu;
         }
@@ -5011,7 +6092,7 @@ impl State {
         // `direct_place` made) is of the bytes where the list stands: the list's shaders or
         // copies may write them before another bind.
         let mut keep = !matches!(at, Some(Constants::Copied(..)));
-        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size)).map(|(gpu, snapshot)| {
+        let gpu = at.and_then(|at| self.direct_place(list, d, bound, at, address, size)).map(|(gpu, snapshot)| {
             keep &= !snapshot;
             gpu
         });
@@ -5024,6 +6105,39 @@ impl State {
         gpu
     }
 
+    /// [`Self::direct_constants`] for a root constant buffer bound below its view
+    /// ([`DirectAs::Rows`]), found once for the stage being bound (`Scratch::direct`): its
+    /// user data's rows and its root view are of the same place, also where the answer is
+    /// not kept for the list (a copy on the card is made anew at every ask).
+    fn direct_bound(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
+        if let Some(&(_, gpu)) = self.scratch.direct.iter().find(|found| found.0 == d.root_slot) {
+            return gpu;
+        }
+        let gpu = self.direct_constants(list, compute, d, DirectAs::Rows);
+        self.scratch.direct.push((d.root_slot, gpu));
+        gpu
+    }
+
+    /// The stage's `larp_shader::emit::USER_DIRECT_ROWS` dword `dword`: for each of its
+    /// tables' constant views `direct`, the rows its root constant buffer begins before
+    /// the view ([`direct_rows_bits`]).
+    fn direct_rows_word(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        direct: &[larp_shader::emit::DirectConstant],
+        dword: u32,
+    ) -> u32 {
+        let mut word = 0;
+        for &d in direct {
+            if u32::from(d.root_slot - larp_shader::emit::SLOT_DIRECT_BASE) / 8 == dword {
+                let gpu = self.direct_bound(list, compute, d);
+                word |= direct_rows_bits(d.root_slot, dword, gpu);
+            }
+        }
+        word
+    }
+
     /// [`Self::direct_constants`]'s place of `size` bytes at `address`, read at `at`
     /// ([`direct_plan`]), and whether it is a copy on the card of the bytes where the
     /// list stands (not to be kept for another bind).
@@ -5031,6 +6145,7 @@ impl State {
         &mut self,
         list: &HostList,
         d: larp_shader::emit::DirectConstant,
+        bound: DirectAs,
         at: Constants,
         address: u64,
         size: u32,
@@ -5058,7 +6173,14 @@ impl State {
         let end = u64::from(d.end);
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-        match direct_plan(source, width.saturating_sub(offset), size, d.end) {
+        let planned = direct_plan(source, width.saturating_sub(offset), size, d.end);
+        // A root constant buffer begins on 256 bytes; a root SRV (a replacement's direct form,
+        // a program that keeps its root SRVs) reads the bytes where they lie ([`direct_for`]).
+        let (planned, counted) = direct_for(bound, source, planned, gpu + offset, size, d.end);
+        if let Some(n) = counted {
+            crate::host::ROOTED[n].fetch_add(1, Ordering::Relaxed);
+        }
+        match planned {
             DirectPlan::InPlace => Some((gpu + offset, false)),
             // Read past what a list read: the view's bytes, then zeros up to `end`.
             DirectPlan::Padded { copy, on_card: false } => {
@@ -5069,6 +6191,17 @@ impl State {
                 // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
                 unsafe { std::ptr::write_bytes(to, 0, end as usize) };
                 list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
+                // `LARP_COPY_CHECK`: the fed heap's bytes copied because they lie off 256
+                // bytes, against the card buffer the card read them in before.
+                if counted == Some(1) && source == DirectSource::Heap {
+                    let pipeline = self.pipeline;
+                    list.copy_checked(address, size, d.end, copy as usize, to, (d.table_param, d.entry), || {
+                        crate::pipeline::host_pipeline(pipeline as This)
+                            .and_then(|p| p.stages.iter().find(|s| s.plan.direct.contains(&d)).map(|s| s.shader.hash.to_string()))
+                            .and_then(|hash| u64::from_str_radix(&hash, 16).ok())
+                            .unwrap_or(0)
+                    });
+                }
                 Some((gpu, false))
             }
             // Bytes on the card, which title memory may not have yet: copied on the card.
@@ -5113,12 +6246,21 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return None;
         }
+        // The bytes kept inside the bound buffer behind the view's address, for translations
+        // that read it at a fixed offset on a path their program does not take
+        // (`larp_shader::emit::ROOT_VIEW_TAIL`; 0 unless `LARP_MESH_CARRY=safe`).
+        let tail = larp_shader::emit::root_view_tail();
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((buffer, offset, gpu, left)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
+            // (The block's bytes, or what the list's upload buffer has behind them.)
+            // SAFETY: a live buffer.
+            if left < tail && unsafe { buffer.GetDesc().Width }.saturating_sub(offset) < tail {
+                return root_srv_padded(list, None, address, left, tail, biased, offset & 15);
+            }
             (gpu, offset)
         } else {
             let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
@@ -5126,10 +6268,15 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            let left = s.left(address);
+            refresh_root_srv(list, &s, address, size, left);
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            let offset = s.gpu(address) - base;
+            if left < tail {
+                return root_srv_padded(list, Some(&s), address, left, tail, biased, offset & 15);
+            }
+            (s.gpu(address), offset)
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -5141,6 +6288,20 @@ impl State {
                 None
             }
         }
+    }
+
+    /// What a root view's kept answer stands under now ([`RootUnder`]);
+    /// none with the switch off, and in a diagnostics build, whose counts
+    /// and checks follow every resolution.
+    fn root_under(&self, list: &HostList) -> Option<RootUnder> {
+        (!cfg!(feature = "diagnostics") && crate::perf_flags::root_same()).then(|| RootUnder {
+            list: list.refresh_key(),
+            seq: crate::descriptor::stage::seq(),
+            frame: crate::frame::current(),
+            opened: crate::bufobj::opened(),
+            part: self.part,
+            blocks: self.upload_blocks.len(),
+        })
     }
 
     /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
@@ -5253,8 +6414,10 @@ impl State {
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
+            crate::latewrites::list();
             return Some(gpu);
         };
+        crate::latewrites::pass_begins();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -5280,6 +6443,13 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        // Why this pass looks at every slot, if it does (said below).
+        let whole = match (picks.passes, &changes, &entries) {
+            (0, ..) => Some("the heap's first pass"),
+            (_, None, _) => Some("more changes of host copies since the last pass than their log keeps"),
+            (_, _, None) => Some("more views ended since the last pass than their log keeps"),
+            _ => None,
+        };
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -5346,7 +6516,17 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // For the line of a long pass: when the looks began, and the
+        // committed buffers made so far (by any thread).
+        let (looks_began, buffers_before) = (std::time::Instant::now(), crate::hitch::new_buffers());
+        let objects_before = crate::shadow::uploaded_made();
+        // For the same line: this thread's own time over the looks (user,
+        // kernel, and its cycles against the clock's: the share of the
+        // looks' time it ran), and the longest single look with its slot.
+        let ran_before = PassClock::now();
+        let mut longest = (std::time::Duration::ZERO, 0);
         for (n, &index) in slots.iter().enumerate() {
+            let look_began = std::time::Instant::now();
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -5437,10 +6617,18 @@ impl State {
                 }
             }
             picks.update(index, now);
+            let took = look_began.elapsed();
+            if took > longest.0 {
+                longest = (took, index);
+            }
         }
+        let ran = ran_before.since();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
+        let (looks, buffers_after, refresh_began) =
+            (looks_began.elapsed(), crate::hitch::new_buffers(), std::time::Instant::now());
+        let objects_after = crate::shadow::uploaded_made();
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
@@ -5457,10 +6645,61 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
+        crate::latewrites::pass_ended(frame);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_LOOKS.fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::hitch::cost(crate::hitch::Cost::HeapPass, started.elapsed().as_micros() as u64);
+        // A long pass says where its time went: the first of a run.
+        if started.elapsed() >= LONG_PASS {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < WHOLE_PASSES_SAID {
+                tracing::info!(
+                    "buffer views picked by index: a long pass, {:.1} ms: {} slots looked at ({} written, {} whose view \
+                     ended, {} whose copies changed, {} as every slot) in {:.1} ms, while {} committed host buffers \
+                     were made in {:.1} ms (any thread; buffer objects' copies made meanwhile: {} placed in shared \
+                     heaps, {} committed); {} host copies refreshed in {:.1} ms; over the looks this thread had {:.1} ms \
+                     of user and {:.1} ms of kernel time (in steps of the system's tick) and ran {:.0} % of their time \
+                     by its cycles; the longest look {:.2} ms, slot {}",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    slots.len(),
+                    why[0],
+                    why[1],
+                    why[2],
+                    why[3],
+                    looks.as_secs_f64() * 1e3,
+                    buffers_after.0 - buffers_before.0,
+                    (buffers_after.1 - buffers_before.1) as f64 / 1e3,
+                    objects_after[0] - objects_before[0],
+                    objects_after[1] - objects_before[1],
+                    spans.len(),
+                    refresh_began.elapsed().as_secs_f64() * 1e3,
+                    ran.user_us as f64 / 1e3,
+                    ran.kernel_us as f64 / 1e3,
+                    ran.share() * 100.0,
+                    longest.0.as_secs_f64() * 1e3,
+                    longest.1,
+                );
+            }
+        }
+        // A pass over every slot is the slow one (tens of milliseconds on
+        // the thread that records the list): each of the first of a run is
+        // said with its cause and time, the rest counted in the last line.
+        if let Some(whole) = whole {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if said <= WHOLE_PASSES_SAID {
+                tracing::info!(
+                    "buffer views picked by index: a pass over every slot ({whole}): {} slots, {} host copies \
+                     refreshed, {:.1} ms (pass {said} of this kind; the first {WHOLE_PASSES_SAID} are said)",
+                    slots.len(),
+                    spans.len(),
+                    started.elapsed().as_secs_f64() * 1e3,
+                );
+            }
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -5638,6 +6877,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        // (bottom-level builds held back on this list go before a dispatch: it may write
+        // vertices a held build reads, or trace what one writes)
+        crate::rt::between(list, crate::rt_tune::Between::Dispatch);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
@@ -5673,6 +6915,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.nan_who(list, "dispatch", [x, y, z, 0], true);
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        self.note_hair_tables(p);
         // Nothing to run (its pipeline looked up above, as for any).
         if skip_empty() && nothing_to_dispatch([x, y, z]) {
             #[cfg(feature = "diagnostics")]
@@ -6021,6 +7266,104 @@ impl State {
                 crate::dlss::rr::note_view(&bytes, None, depth);
             }
         }
+    }
+
+    /// `LARP_NAN_WHO` (`crate::dlss::nanwho`), before a draw or dispatch is prepared: the
+    /// count of the motion vectors' non-finite texels where one is due on this list. A count
+    /// leaves the list in a state of its own, as NGX does.
+    /// Off (the default), this is one load and one branch in the caller: nothing is called.
+    #[inline(always)]
+    fn nan_who(&mut self, list: &HostList, kind: &'static str, counts: [u32; 4], compute: bool) {
+        if crate::dlss::nanwho::counting() {
+            self.nan_who_count(list, kind, counts, compute);
+        }
+    }
+
+    /// [`Self::nan_who`] while counts are taken inside the frame.
+    #[cold]
+    #[inline(never)]
+    fn nan_who_count(&mut self, list: &HostList, kind: &'static str, counts: [u32; 4], compute: bool) {
+        let writes = !compute && self.targets.iter().any(|&t| crate::dlss::nanwho::is_vectors(t));
+        let taken = crate::dlss::nanwho::before(
+            list,
+            || crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.to_string()),
+            kind,
+            counts,
+            writes,
+            || self.nan_who_bound(kind, compute),
+        );
+        if taken {
+            self.after_foreign(list);
+        }
+    }
+
+    /// What a suspect's command has bound, for [`Self::nan_who`]: with diagnostics the
+    /// command as the device-removed report has it and the first bytes of each constant view
+    /// its tables name (the title's bytes now, 1,024 at most; the card may read a copy); without, its targets.
+    #[cfg(feature = "diagnostics")]
+    fn nan_who_bound(&self, kind: &str, compute: bool) -> String {
+        use std::fmt::Write;
+        let mut text = self.op_text(kind.to_owned(), compute);
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return text };
+        for named in self.record_views(p, compute) {
+            let View::Constant(address, size) = named.view else { continue };
+            let mut bytes = vec![0u8; (size as usize).min(1024)];
+            if !crate::host::read_into(address as *const u8, &mut bytes) {
+                continue;
+            }
+            let words: Vec<String> =
+                bytes.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
+            let _ = write!(text, " | constants {} t{}+{} at {address:#x} of {size}: {}", named.stage, named.slot, named.entry, words.join(" "));
+        }
+        text.push_str(&self.nan_who_zeros(compute));
+        text
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn nan_who_bound(&self, kind: &str, compute: bool) -> String {
+        format!("{kind} targets {:x?} depth {:#x}{}", self.targets, self.depth, self.nan_who_zeros(compute))
+    }
+
+    /// For a command the watch names (`crate::dlss::nanwho`): each constant view its tables
+    /// name (the entries the stages name and those picked by a root constant, as the pass
+    /// recorder takes them), with its size and which of its rows of 16 bytes are all zeros in
+    /// the title's memory now (1,024 bytes at most). Matrices of the frame before that are
+    /// zeros make a draw's motion vector zero divided by zero. No byte is said, only where
+    /// the zeros lie.
+    fn nan_who_zeros(&self, compute: bool) -> String {
+        use std::fmt::Write;
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return String::new() };
+        let roots = self.roots_ref(compute);
+        let mut text = String::new();
+        let mut said = 0;
+        for stage in &p.stages {
+            for table_plan in &stage.plan.tables {
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else { continue };
+                let mut entries: Vec<u32> =
+                    table_plan.named.iter().enumerate().filter(|(_, n)| n.is_some()).map(|(k, _)| k as u32).collect();
+                for index in &table_plan.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                entries.sort_unstable();
+                entries.dedup();
+                for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
+                    let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(k) * 32) else { continue };
+                    if said >= 24 {
+                        continue;
+                    }
+                    said += 1;
+                    let mut bytes = vec![0u8; (size as usize).min(1024)];
+                    let zeros = if crate::host::read_into(address as *const u8, &mut bytes) {
+                        crate::dlss::nanwho::zero_rows(&bytes)
+                    } else {
+                        "not read".to_owned()
+                    };
+                    let _ = write!(text, " | {} t{}+{k} of {size}: {zeros}", stage.shader.stage, table_plan.slot);
+                }
+            }
+        }
+        text
     }
 
     fn record_velocity_camera(&self) {
@@ -6841,9 +8184,11 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        crate::rt::between(list, crate::rt_tune::Between::Draw);
         if self.masked_out() {
             return;
         }
+        self.nan_who(list, "mesh", [x, 0, 0, 0], false);
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -8072,15 +9417,42 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        // The view, and with the switch the record it was read from, by ONE
+        // read of the title's slot: the title may write the slot again at
+        // any time, and a key taken from a second read could be another
+        // record's than the view the slot is made from (review 12-23).
+        let on = crate::perf_flags::byte_views_kept();
+        let read = if on {
+            crate::descriptor::view_with_record(handle)
+        } else {
+            crate::descriptor::view(handle).map(|view| (view, None))
+        };
+        let Some((view, record)) = read else {
             return Some(host.title_null());
         };
+        // The view the list made of this very record at a slot of its own
+        // ([`ByteViews`]): named again. What the read needs of the list is
+        // asked as at a making (`readable`).
+        let kept = on.then(|| {
+            let under = ByteViewsUnder { heap: heap_key, list: list.id(), live: self.live.serial(), part: self.part };
+            (under, record.as_ref().and_then(ByteViews::key))
+        });
+        if let Some((under, Some(key))) = kept
+            && let Some(index) = self.byte_views.get(under, key)
+        {
+            readable(list, kind, &view, None);
+            crate::tablefill::add(crate::tablefill::N::ByteViewsKept, 1);
+            return Some(index);
+        }
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        if let Some((under, Some(key))) = kept {
+            self.byte_views.put(under, key, index);
+        }
         Some(index)
     }
 
@@ -8285,11 +9657,13 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        crate::rt::between(list, crate::rt_tune::Between::Draw);
         if self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        self.nan_who(list, "draw", [vertices, instances, first, first_instance], false);
         if nothing_to_draw(vertices, instances) && self.skips_empty(list, false) {
             return;
         }
@@ -8582,7 +9956,9 @@ impl State {
             // whose blocks' pages are decommitted at their release
             // (`crate::pager`), which nothing orders with the submission
             // that reads them.
-            let system_copy = from != address;
+            // (So are vertices the title wrote into the card's memory itself:
+            // title memory does not have them.)
+            let system_copy = from != address || crate::heapsplit::holds(from, vertex_len);
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
@@ -8632,11 +10008,13 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        crate::rt::between(list, crate::rt_tune::Between::Draw);
         if self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        self.nan_who(list, "indexed", [indices, instances, first, first_instance], false);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU; `prepare_for` drops them).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -8716,6 +10094,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
+        crate::rt::between(list, crate::rt_tune::Between::Draw);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8733,6 +10112,7 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
         }
+        self.nan_who(list, "indirect", [kind, stride, max, arguments as u32], kind == DISPATCH);
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -8777,13 +10157,17 @@ impl State {
             ));
             return Prepare::Dropped;
         }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        // (Two answers at a time: each counted on itself, not lent.)
+        let Some(args) = self.memo.find(arguments, len, Asker::Indirect).map(|copy| copy.shared()) else {
             why("arguments outside title buffers");
             return Prepare::Dropped;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+            Some(at) => match self.memo.find(at, 4, Asker::Indirect).map(|copy| copy.shared()) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -9392,7 +10776,9 @@ fn readable(
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     let fresh;
-    let copy = match staged.and_then(crate::descriptor::stage::Taken::answer) {
+    let answer = staged.and_then(crate::descriptor::stage::Taken::answer);
+    let of_buffer = answer.is_some();
+    let copy = match answer {
         Some((resolved, _stamp, _range)) => {
             #[cfg(feature = "diagnostics")]
             {
@@ -9474,6 +10860,17 @@ fn readable(
                 }
             }
         }
+    }
+    // A staged view with a buffer's copy is a view of no texture: no texture side to look its
+    // resource up for, which the uses below begin with.
+    // Ported from larp-more-better PR #516 (8f4dde80) by xueyinsama, GPL-3.0-or-later.
+    if of_buffer {
+        #[cfg(feature = "diagnostics")]
+        {
+            debug_assert!(kept.is_none(), "a staged view of a buffer and of a texture");
+            drawstat::add(found, 1);
+        }
+        return steady;
     }
     #[cfg(feature = "diagnostics")]
     if found == drawstat::OTHER && view.is_buffer() {
@@ -9618,9 +11015,12 @@ fn describe(view: Option<&View>) -> String {
             r[11],
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
-        // The first four values, as a colour rectangle's constants are.
+        // The first four values, as a colour rectangle's constants are. (Not
+        // out of the card's memory: some 5,000 texts a frame ask.)
         Some(View::Constant(address, size))
-            if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
+            if *size >= 16
+                && !crate::heapsplit::holds(*address, 16)
+                && crate::texture::committed(*address as *const u8, 16) =>
         {
             // Read through the kernel, not in place.
             let mut bytes = [0u8; 16];

@@ -150,6 +150,8 @@ struct Functions {
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    /// Reflex's report of the last frames' times ([`reflex_card`]).
+    reflex_get_state: Option<abi::SlReflexGetState>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -690,6 +692,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -877,6 +880,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
+        if f.has_camera() {
+            let at = constants.camera_pos;
+            crate::jumps::view(at, constants.camera_fwd);
+            for ((kept, v), step) in CAMERA_NEAR.iter().zip(at).zip([50.0, 50.0, 5.0]) {
+                kept.store((v / step).round() as i32 * step as i32, Relaxed);
+            }
+            CAMERA_KNOWN.store(true, Relaxed);
+        }
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -926,10 +937,64 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    // Resting ([`pause_behind`]) leaves no sizes kept, as a menu does: the
+    // first present after it resets the generation's history.
+    switch(functions, state, tagged && !resting_behind(), wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// `LARP_FG_PAUSE_BEHIND=1` (off otherwise; read once): while the foreground
+/// window is not one of this process, frame generation is switched off the
+/// way a menu or a load switches it off ([`switch`]: `eOff` with its
+/// resources retained, the swap chain stays Streamline's), and on again at
+/// the first present with inputs once the game is in front. DLSS-G shows no
+/// made frame with the game behind and goes on working (measured: 20.16
+/// ms a frame behind, 20.15 to 20.45 in front, 18.28 with it off).
+fn pause_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PAUSE_BEHIND").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Presents in a row with the foreground window not ours, and how many of
+/// them it takes to rest: the foreground window is nobody's for a moment
+/// while windows change places, and a switch off and on for that would be a
+/// reset of the generation's history for nothing.
+static BEHIND: AtomicU32 = AtomicU32::new(0);
+const BEHIND_RESTS: u32 = 30;
+
+/// One present more with the foreground window `ours` or not, after `row`
+/// presents behind: the new row, and whether frame generation rests.
+fn behind_step(row: u32, ours: bool) -> (u32, bool) {
+    if ours {
+        return (0, false);
+    }
+    let row = row.saturating_add(1);
+    (row, row >= BEHIND_RESTS)
+}
+
+/// [`pause_behind`]: whether frame generation rests at this present.
+fn resting_behind() -> bool {
+    if !pause_behind() {
+        return false;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window.
+    let ours = unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+    };
+    let before = BEHIND.load(Relaxed);
+    let (row, rests) = behind_step(before, ours);
+    BEHIND.store(row, Relaxed);
+    if rests && before < BEHIND_RESTS {
+        tracing::info!("Streamline: the game is not in front: DLSS Frame Generation rests until it is (LARP_FG_PAUSE_BEHIND)");
+    } else if ours && before >= BEHIND_RESTS {
+        tracing::info!("Streamline: the game is in front again: DLSS Frame Generation is taken up");
+    }
+    rests
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1032,6 +1097,14 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+/// Presents in a row at which DLSS-G, switched on and given its inputs,
+/// showed the title's frame alone, and after how many that is said. It
+/// answers "ok" to every call and makes nothing while the game's window is
+/// not the foreground window (12-24: 41 of 41 bench arms that got made frames
+/// had the window in front, none of the 21 that did not).
+static NOT_MADE: AtomicU32 = AtomicU32::new(0);
+const NOT_MADE_SAID: u32 = 240;
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
@@ -1051,6 +1124,17 @@ pub(crate) fn after_present() {
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    if state.num_frames_actually_presented > 1 {
+        if NOT_MADE.swap(0, Relaxed) >= NOT_MADE_SAID {
+            tracing::info!("Streamline: DLSS Frame Generation makes frames again");
+        }
+    } else if NOT_MADE.fetch_add(1, Relaxed) + 1 == NOT_MADE_SAID {
+        tracing::warn!(
+            status = format_args!("{:#x}", state.status),
+            "Streamline: DLSS Frame Generation is switched on and has shown no made frame for {NOT_MADE_SAID} presents: \
+             it makes none while the game's window is not the one in front"
+        );
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1058,6 +1142,11 @@ pub(crate) fn after_present() {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+}
+
+/// Whether DLSS-G last said that it does not see Reflex (`crate::pace`).
+pub(crate) fn reflex_not_seen() -> bool {
+    FG_STATUS.load(Relaxed) & 2 != 0
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
@@ -1078,6 +1167,102 @@ pub(crate) fn resizing() {
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
+}
+
+/// Where the camera of the last frame given to Streamline stands, to 50 m
+/// (its height to 5): for a line of the log that tells one place from another
+/// ([`crate::holes`]). Known since the last ask only with frame generation on.
+static CAMERA_NEAR: [std::sync::atomic::AtomicI32; 3] = [const { std::sync::atomic::AtomicI32::new(0) }; 3];
+static CAMERA_KNOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn camera_near() -> Option<[i32; 3]> {
+    CAMERA_KNOWN.swap(false, Relaxed).then(|| CAMERA_NEAR.each_ref().map(|v| v.load(Relaxed)))
+}
+
+/// Of Reflex's report of the last frames (at most 64), the medians of the time the
+/// card worked on a frame and of the time from one frame to the next, in
+/// milliseconds, and the frames it had: the driver's own count, which sees through
+/// what frame generation holds our queue for. One call into Streamline; `None`
+/// without its Reflex or without a report.
+pub(crate) fn reflex_card() -> Option<(f64, f64, usize)> {
+    if !REFLEX_READY.load(Acquire) {
+        return None;
+    }
+    let get = FUNCTIONS.get()?.reflex_get_state?;
+    let mut state = Box::new(abi::ReflexState::default());
+    // (Not while the process leaves, and its end waits for this one.)
+    let _call = larp_core::leaving::driver_call()?;
+    // SAFETY: a structure of the header's size to fill.
+    let code = unsafe { get(&mut *state) };
+    if code != abi::RESULT_OK || !state.latency_report_available {
+        return None;
+    }
+    card_of(&state.frame_report)
+}
+
+/// Of the same report, the frames the card took long over, each with where its
+/// time went ([`long_frames_of`]).
+pub(crate) fn reflex_long_frames() -> Option<String> {
+    if !REFLEX_READY.load(Acquire) {
+        return None;
+    }
+    let get = FUNCTIONS.get()?.reflex_get_state?;
+    let mut state = Box::new(abi::ReflexState::default());
+    // (Not while the process leaves, and its end waits for this one.)
+    let _call = larp_core::leaving::driver_call()?;
+    // SAFETY: a structure of the header's size to fill.
+    let code = unsafe { get(&mut *state) };
+    if code != abi::RESULT_OK || !state.latency_report_available {
+        return None;
+    }
+    long_frames_of(&state.frame_report)
+}
+
+/// The frames of a report the card needed half as long again for as for the median one, and 8 ms
+/// more (the longest three, in their order): the time from the card's end of the frame before; in
+/// the driver; in Windows' queue; from the card's first work on it to its last; and how much of
+/// that the card worked. Work of ours that is long shows as active time; a stop in it (memory
+/// moved by Windows, a wait between queues, another program's turn) as time on the card that is
+/// not active; a stop before it in Windows' queue.
+fn long_frames_of(report: &[abi::ReflexReport]) -> Option<String> {
+    let mut known: Vec<&abi::ReflexReport> = report.iter().filter(|r| r.frame_id != 0 && r.gpu_frame_time_us != 0).collect();
+    known.sort_unstable_by_key(|r| r.gpu_frame_time_us);
+    let median = *known.get(known.len() / 2)?;
+    let least = (median.gpu_frame_time_us / 2 * 3).max(median.gpu_frame_time_us + 8_000);
+    let mut long: Vec<&abi::ReflexReport> = known.iter().rev().take_while(|r| r.gpu_frame_time_us >= least).take(3).copied().collect();
+    if long.is_empty() {
+        return None;
+    }
+    long.sort_unstable_by_key(|r| r.frame_id);
+    let said = |r: &abi::ReflexReport| {
+        let ms = |us: u64| us as f64 / 1e3;
+        let span = |from: u64, to: u64| ms(to.saturating_sub(from));
+        format!(
+            "{:.1} ms after the one before, driver {:.1}, Windows' queue {:.1}, on the card {:.1}, active {:.1}",
+            ms(r.gpu_frame_time_us.into()),
+            span(r.driver_start_time, r.driver_end_time),
+            span(r.os_render_queue_start_time, r.os_render_queue_end_time),
+            span(r.gpu_render_start_time, r.gpu_render_end_time),
+            ms(r.gpu_active_render_time_us.into())
+        )
+    };
+    let each: Vec<String> = long.iter().map(|r| format!("frame {}: {}", r.frame_id, said(r))).collect();
+    Some(format!("{}; the median frame of {}: {}", each.join("; "), known.len(), said(median)))
+}
+
+/// [`reflex_card`] from the report's frames; those without a number or a time do not count.
+fn card_of(report: &[abi::ReflexReport]) -> Option<(f64, f64, usize)> {
+    let mut times: Vec<[u32; 2]> = report
+        .iter()
+        .filter(|r| r.frame_id != 0 && r.gpu_frame_time_us != 0)
+        .map(|r| [r.gpu_active_render_time_us, r.gpu_frame_time_us])
+        .collect();
+    let n = times.len();
+    let mut median = |of: usize| {
+        times.sort_unstable_by_key(|t| t[of]);
+        times.get(n / 2).map(|t| f64::from(t[of]) / 1000.0)
+    };
+    Some((median(0)?, median(1)?, n))
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1133,6 +1318,63 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cards_medians_leave_out_frames_without_times() {
+        let r = |id: u64, active: u32, frame: u32| abi::ReflexReport {
+            frame_id: id,
+            gpu_active_render_time_us: active,
+            gpu_frame_time_us: frame,
+            ..Default::default()
+        };
+        let report = [r(0, 9, 9), r(1, 19_000, 25_000), r(2, 0, 0), r(3, 20_000, 24_000), r(4, 18_000, 26_000)];
+        assert_eq!(card_of(&report), Some((19.0, 25.0, 3)));
+        assert_eq!(card_of(&[r(0, 1, 1)]), None);
+    }
+
+    #[test]
+    fn a_long_frame_says_whether_the_card_worked_or_stood() {
+        let r = |id: u64, frame: u32, queue: u64, on: u64, active: u32| abi::ReflexReport {
+            frame_id: id,
+            driver_start_time: 100,
+            driver_end_time: 1_100,
+            os_render_queue_start_time: 1_000,
+            os_render_queue_end_time: 1_000 + queue,
+            gpu_render_start_time: 5_000,
+            gpu_render_end_time: 5_000 + on,
+            gpu_active_render_time_us: active,
+            gpu_frame_time_us: frame,
+            ..Default::default()
+        };
+        let calm: Vec<_> = (1..=20).map(|id| r(id, 24_000, 500, 23_500, 23_000)).collect();
+        assert_eq!(long_frames_of(&calm), None);
+        assert_eq!(long_frames_of(&[]), None);
+        let mut one = calm;
+        // The card had it for 80 ms and worked 22 of them.
+        one[7] = r(8, 81_000, 700, 80_000, 22_000);
+        assert_eq!(
+            long_frames_of(&one).unwrap(),
+            "frame 8: 81.0 ms after the one before, driver 1.0, Windows' queue 0.7, on the card 80.0, active 22.0; \
+             the median frame of 20: 24.0 ms after the one before, driver 1.0, Windows' queue 0.5, on the card 23.5, active 23.0"
+        );
+    }
+
+    #[test]
+    fn the_generation_rests_only_after_a_row_of_presents_behind() {
+        // In front: never, and the row starts again.
+        assert_eq!(behind_step(0, true), (0, false));
+        assert_eq!(behind_step(BEHIND_RESTS + 5, true), (0, false));
+        // Behind: not for a moment without a foreground window, from the
+        // thirtieth present in a row on, and it stays so.
+        let mut row = 0;
+        for present in 1..=BEHIND_RESTS + 3 {
+            let (next, rests) = behind_step(row, false);
+            assert_eq!(next, present);
+            assert_eq!(rests, present >= BEHIND_RESTS, "present {present} behind");
+            row = next;
+        }
+        assert_eq!(behind_step(u32::MAX, false), (u32::MAX, true));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

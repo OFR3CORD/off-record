@@ -4232,24 +4232,39 @@ void comp_main()
                         bool _8470 = 0.0f < _8469;
                         uint _8474 = _3664 ? asuint(mad(_5059, _5059, asfloat(_8463))) : _7803;
                         uint _8480 = _3664 ? asuint(mad(_5092, _5092, asfloat(_8474))) : _7803;
-                        float _8482 = asfloat(_3664 ? WaveReadLaneAt(_7041, _8432) : _3631);
-                        precise float _8483 = asfloat(_3664 ? WaveReadLaneAt(_7041, _8438) : _3229) - _8482;
-                        precise float _8487 = asfloat(_3664 ? WaveReadLaneAt(_7041, _8444) : _3632) - _8482;
+                        // ds_swizzle_b32 (0x2800-0x2848): a lane of the quad outside EXEC gives 0. Every lane is at these reads and
+                        // brings its value, or 0 where the console has it off; as the arm of a ?: they ran only in the lanes _3664
+                        // lets through (HLSL 2021), and read lanes that were not there.
+                        uint _7041_seen = _3664 ? _7041 : 0u;
+                        uint _7041_lane0 = WaveReadLaneAt(_7041_seen, _8432);
+                        uint _7041_lane1 = WaveReadLaneAt(_7041_seen, _8438);
+                        uint _7041_lane2 = WaveReadLaneAt(_7041_seen, _8444);
+                        uint _7039_seen = _3664 ? _7039 : 0u;
+                        uint _7039_lane0 = WaveReadLaneAt(_7039_seen, _8432);
+                        uint _7039_lane1 = WaveReadLaneAt(_7039_seen, _8438);
+                        uint _7039_lane2 = WaveReadLaneAt(_7039_seen, _8444);
+                        uint _7043_seen = _3664 ? _7043 : 0u;
+                        uint _7043_lane0 = WaveReadLaneAt(_7043_seen, _8432);
+                        uint _7043_lane1 = WaveReadLaneAt(_7043_seen, _8438);
+                        uint _7043_lane2 = WaveReadLaneAt(_7043_seen, _8444);
+                        float _8482 = asfloat(_3664 ? _7041_lane0 : _3631);
+                        precise float _8483 = asfloat(_3664 ? _7041_lane1 : _3229) - _8482;
+                        precise float _8487 = asfloat(_3664 ? _7041_lane2 : _3632) - _8482;
                         uint _8498 = tl_255_1696;
                         bool _8500 = (_8498 >> 31u) != 0u;
                         uint _8503 = min((_8500 ? HEAP_VIEW_SLOT : _8498), NULL_SLOT);
                         uint _8513 = _8500 ? (_8498 << 4u) : vs_255_1696;
                         uint _8514 = 1568u + _8513;
-                        float _8524 = asfloat(_3664 ? WaveReadLaneAt(_7039, _8432) : _3227);
-                        precise float _8525 = asfloat(_3664 ? WaveReadLaneAt(_7039, _8438) : _3231) - _8524;
-                        precise float _8529 = asfloat(_3664 ? WaveReadLaneAt(_7039, _8444) : _7964) - _8524;
+                        float _8524 = asfloat(_3664 ? _7039_lane0 : _3227);
+                        precise float _8525 = asfloat(_3664 ? _7039_lane1 : _3231) - _8524;
+                        precise float _8529 = asfloat(_3664 ? _7039_lane2 : _7964) - _8524;
                         float _8532 = asfloat(_3664 ? asuint(_8483) : _3229);
                         precise float _8533 = _8532 * _8532;
                         float _8538 = asfloat(_3664 ? asuint(_8487) : _3631);
                         precise float _8539 = _8538 * _8538;
-                        float _8545 = asfloat(_3664 ? WaveReadLaneAt(_7043, _8432) : _7965);
-                        precise float _8546 = asfloat(_3664 ? WaveReadLaneAt(_7043, _8438) : _7801) - _8545;
-                        precise float _8550 = asfloat(_3664 ? WaveReadLaneAt(_7043, _8444) : _7802) - _8545;
+                        float _8545 = asfloat(_3664 ? _7043_lane0 : _7965);
+                        precise float _8546 = asfloat(_3664 ? _7043_lane1 : _7801) - _8545;
+                        precise float _8550 = asfloat(_3664 ? _7043_lane2 : _7802) - _8545;
                         uint _8556 = _3664 ? asuint(rsqrt(asfloat(_8480))) : _7801;
                         float _8557 = asfloat(_3664 ? asuint(_8525) : _3632);
                         float _8562 = asfloat(_3664 ? asuint(_8529) : _3227);

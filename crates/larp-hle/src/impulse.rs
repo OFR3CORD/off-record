@@ -11,6 +11,10 @@
 //!   upshift (estimated from the speed), and a shake from a damaged engine;
 //! - both: a short pulse on impacts and landings.
 //!
+//! A passenger (in a taxi, say) feels the last alone: the triggers are no
+//! pedals then. What has no gearbox (a bicycle, a boat, an aircraft) shifts
+//! none, and a gear stays until the speed is well below the one it came at.
+//!
 //! The vehicle is read once per script update, on the title's script thread:
 //! an entry hook on the script update (`0x144f677a0`) takes its return, and
 //! when it returns six of the title's script functions are called (the
@@ -42,10 +46,11 @@
 //! commit `5256d9d`, GPL-3.0): the vehicle feedback model and its defaults,
 //! the script functions it reads, the call context layout and the way
 //! handlers are recognised. Ours also takes slot 0's grips from the SDL
-//! source's rumble, not only XInput's.
+//! source's rumble, not only XInput's. Passengers and gears: Darner f3b383ea
+//! and f793db13 (2026-12-25), from its `native/crates/darner-input`.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::modules::gameinput::vibration::{self, Source};
@@ -75,6 +80,8 @@ const LOOK_FOR_PAD: Duration = Duration::from_secs(2);
 
 /// The script update is hooked and the six functions were found.
 static HOOKED: AtomicBool = AtomicBool::new(false);
+/// The title image, once it is known to be the supported build (0: not).
+static BASE: AtomicUsize = AtomicUsize::new(0);
 /// An Xbox pad's four motors are ours (slot 0); see [`takes_slot`].
 static DRIVING: AtomicBool = AtomicBool::new(false);
 /// The vehicle feedback's trigger levels, f32 bits.
@@ -162,7 +169,7 @@ pub(crate) fn title_triggers(slot: usize, left: f32, right: f32) {
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(blake3_hex: &str, _base: usize) {
+pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !enabled() {
         tracing::info!("impulse triggers: off (LARP_IMPULSE_TRIGGERS=0)");
         return;
@@ -186,6 +193,7 @@ pub unsafe fn install(blake3_hex: &str, _base: usize) {
         tracing::warn!("impulse triggers: the script update is not hooked or a script function is not where the supported build has it; vehicle feedback off");
         return;
     }
+    BASE.store(base, Ordering::Release);
     if !scripthook::on_tick(tick) {
         return;
     }
@@ -216,6 +224,13 @@ fn tick() {
         ENGINE.with(|e| e.borrow_mut().reset());
         return;
     }
+    // Who sits where: as before (the driver, of what has gears) where that is not found.
+    // SAFETY: on the script thread, after its update; the image is the supported build's.
+    let (drives, shifts) = match BASE.load(Ordering::Acquire) {
+        0 => None,
+        base => unsafe { crate::vehicle::at_the_wheel(base) },
+    }
+    .unwrap_or((true, true));
     // SAFETY: on the script thread, after its update; functions checked.
     let sample = unsafe {
         let ped = call(PLAYER_PED_ID, &[]);
@@ -231,7 +246,8 @@ fn tick() {
                 let air = call(IS_ENTITY_IN_AIR, &v)[0] & 0xff != 0;
                 let health = f32_low(call(GET_VEHICLE_ENGINE_HEALTH, &v)[0]);
                 let local = call(GET_ENTITY_SPEED_VECTOR, &[v[0], v[1], 1]);
-                let (brake, throttle) = pad_triggers();
+                let (left, right) = pad_triggers();
+                let (throttle, brake) = pedals(drives, right, left);
                 Some(Sample {
                     valid: true,
                     airborne: air,
@@ -248,7 +264,7 @@ fn tick() {
     };
     let sample = sample.unwrap_or_default();
     crate::modules::gameinput::mouse::ensure_loaded();
-    let config = Config::with_gain(gain()).only(vibration::on);
+    let config = Config::with_gain(gain()).only(|source| vibration::on(source) && felt(drives, shifts, source));
     let (lt, rt) = ENGINE.with(|e| e.borrow_mut().update(&sample, &config));
     // VIBRATION (F10): the trigger motors' strength.
     let (lt, rt) = (vibration::vehicle_trigger(lt), vibration::vehicle_trigger(rt));
@@ -260,6 +276,8 @@ fn tick() {
             LOGGED.store(now, Ordering::Relaxed);
             tracing::info!(
                 in_vehicle = sample.valid,
+                drives,
+                shifts,
                 speed = sample.speed,
                 air = sample.airborne,
                 health = sample.engine_health,
@@ -271,6 +289,21 @@ fn tick() {
                 "impulse triggers: readings"
             );
         }
+    }
+}
+
+/// The gas and the brake the triggers are.
+fn pedals(drives: bool, right: f32, left: f32) -> (f32, f32) {
+    if drives { (right, left) } else { (0.0, 0.0) }
+}
+
+/// Whether who sits there feels `source`: what the driver does with the pedals and the wheel, the
+/// driver alone, and gears only where there are some (`shifts`).
+fn felt(drives: bool, shifts: bool, source: Source) -> bool {
+    match source {
+        Source::Crashes | Source::Landings => true,
+        Source::Shifts => drives && shifts,
+        _ => drives,
     }
 }
 
@@ -551,6 +584,16 @@ fn gear_for_speed(speed: f32) -> u32 {
     }
 }
 
+/// How far below the speed a gear came at it goes again: at a steady speed just there each small
+/// sway would be an upshift.
+const STAYS: f32 = 0.85;
+
+/// The gear at `speed` after gear `before`.
+fn next_gear(speed: f32, before: u32) -> u32 {
+    let gear = gear_for_speed(speed);
+    if gear < before { gear_for_speed(speed / STAYS).min(before) } else { gear }
+}
+
 const TAU: f32 = std::f32::consts::TAU;
 
 impl Engine {
@@ -600,7 +643,7 @@ impl Engine {
                 c.landing_gain * (self.prev_vertical.abs() / 15.0).clamp(0.2, 1.0),
             );
         }
-        let gear = gear_for_speed(speed);
+        let gear = next_gear(speed, self.prev_gear);
         if gear > self.prev_gear && s.throttle > 0.25 {
             self.shift = Pulse::start(s.now_ms, 120, c.shift_gain * s.throttle);
         }
@@ -707,6 +750,58 @@ mod tests {
     fn steady_cruise_is_silent() {
         let s: Vec<_> = (0..60).map(|i| car(i * 16, 20.0, 20.0, 0.0, 0.3, 0.0)).collect();
         assert!(run(&s).iter().all(|&m| m == (0.0, 0.0)));
+    }
+
+    /// How often the right trigger begins to pulse.
+    fn pulses(samples: &[Sample]) -> usize {
+        run(samples).windows(2).filter(|w| w[1].1 > w[0].1 + 0.05).count()
+    }
+
+    /// On the gas at a speed that sways about the one a gear is guessed at: one upshift, not one
+    /// for every sway. Slowed down well below it, the next is felt again.
+    #[test]
+    fn a_speed_that_sways_shifts_up_once() {
+        for at in [5.0f32, 12.0, 22.0, 35.0] {
+            let sways = |from: u64| (0..100).map(move |i| car((from + i) * 16, at + (i as f32 * 0.2 + 3.5).sin() * 0.3, at, 0.0, 0.5, 0.0));
+            assert_eq!(pulses(&sways(0).collect::<Vec<_>>()), 1, "about {at} m/s");
+            let slower = (0..30).map(|i| car((100 + i) * 16, at * (1.0 - 0.2 * (i as f32 / 15.0).min(1.0)), at, 0.0, 0.5, 0.0));
+            assert_eq!(pulses(&sways(0).chain(slower).chain(sways(130)).collect::<Vec<_>>()), 2, "about {at} m/s, slower between");
+        }
+    }
+
+    #[test]
+    fn what_has_no_gearbox_shifts_none() {
+        assert!(felt(true, true, Source::Shifts) && !felt(true, false, Source::Shifts) && !felt(false, true, Source::Shifts));
+        assert!(felt(true, false, Source::Braking) && felt(true, false, Source::Traction) && felt(false, false, Source::Crashes));
+    }
+
+    /// In a taxi the triggers do something else than drive, and the car brakes and slides by
+    /// itself.
+    #[test]
+    fn a_passenger_feels_crashes_and_landings_alone() {
+        let peak = |drives: bool, samples: &[Sample]| {
+            let mut e = Engine::default();
+            let c = Config::with_gain(1.0).only(|s| felt(drives, true, s));
+            samples.iter().fold((0.0f32, 0.0f32), |(l, r), s| {
+                let (throttle, brake) = pedals(drives, s.throttle, s.brake);
+                let (a, b) = e.update(&Sample { throttle, brake, ..*s }, &c);
+                (l.max(a), r.max(b))
+            })
+        };
+        let slows: Vec<_> = (0..40).map(|i| car(i * 16, 30.0 - i as f32 * 0.5, 30.0 - i as f32 * 0.5, 0.0, 0.0, 1.0)).collect();
+        let slides: Vec<_> = (0..10).map(|i| car(i * 16, 15.0, 10.0, 8.0, 1.0, 0.0)).collect();
+        let broken: Vec<_> = (0..30).map(|i| Sample { engine_health: 0.1, ..car(i * 16, 10.0, 10.0, 0.0, 1.0, 0.0) }).collect();
+        for samples in [&slows, &slides, &broken] {
+            assert_ne!(peak(true, samples), (0.0, 0.0));
+            assert_eq!(peak(false, samples), (0.0, 0.0));
+        }
+        let mut crash: Vec<_> = (0..5).map(|i| car(i * 16, 25.0, 25.0, 0.0, 0.0, 1.0)).collect();
+        crash.push(car(80, 5.0, 5.0, 0.0, 0.0, 1.0));
+        let mut landing: Vec<_> = (0..5).map(|i| car_in_air(i * 16, 20.0, -12.0)).collect();
+        landing.push(car(80, 20.0, 20.0, 0.0, 0.0, 1.0));
+        for samples in [&crash, &landing] {
+            assert!(peak(false, samples).0 > 0.2 && peak(false, samples).1 > 0.2);
+        }
     }
 
     #[test]

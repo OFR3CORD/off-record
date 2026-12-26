@@ -381,6 +381,14 @@ fn stacks(why: &str) {
     dump();
 }
 
+/// Every thread's stack for the hitch watch (`crate::hitch`), which keeps
+/// its own count of them.
+pub(crate) fn hitch_stacks(why: &str) {
+    let Some(dump) = STACKS.get() else { return };
+    tracing::warn!("{why}; every thread's stack follows");
+    dump();
+}
+
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;

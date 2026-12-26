@@ -49,7 +49,19 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 151] = [
+const RUNTIME_ONLY: [&str; 184] = [
+    // Of the watch of late frames, the look at threads that stand: a part of its line.
+    "LARP_LATE_STANDS",
+    // The watch of late frames (`larp_loader::watch_late_frames`): lines in the log.
+    "LARP_LATE_FRAMES",
+    // A check of bytes bound (`crate::copycheck`): no pipeline changes.
+    "LARP_COPY_CHECK",
+    // Reads of buffer objects under an open write lock (`crate::bufobj`): when their bytes go up, not what shaders are;
+    // and the check that counts them (`crate::hazard`).
+    "LARP_OPEN_LOCK_LATE",
+    "LARP_OPEN_LOCK_LATE_MB",
+    "LARP_OPEN_LOCK_WAIT_US",
+    "LARP_HAZARD_CHECK",
     "LARP_COMPACT_TEXTURES",
     "LARP_TEX_BLOCK_128",
     "LARP_OVERBUDGET_RECLAIM",
@@ -57,6 +69,16 @@ const RUNTIME_ONLY: [&str; 151] = [
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_MIPS_READ_POOL",
     "LARP_HEAP_GROW_ONE",
+    "LARP_HEAP_LOCKS",
+    "LARP_KEPT_ANSWERS",
+    "LARP_MEMO_LEND",
+    "LARP_BYTE_VIEWS_KEPT",
+    "LARP_KEPT_WIDE",
+    "LARP_ROOT_SAME",
+    "LARP_PREBUILD_MEMO",
+    "LARP_POST_BUILD_POOL",
+    "LARP_LINGER_MARKS",
+    "LARP_MIRROR_ONCE",
     "LARP_UPLOAD_HEAP_RETAIN",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
@@ -122,18 +144,27 @@ const RUNTIME_ONLY: [&str; 151] = [
     "LARP_STREAMLINE_LOG",
     "LARP_REFLEX",
     "LARP_REFLEX_SLEEP",
+    // Whose wait comes before the title's tick (`crate::pace`).
+    "LARP_OWN_PACE",
     "LARP_SHARPENING",
     "LARP_HEAP_COALESCE",
     "LARP_FEED_DIRECT",
+    // Where a part of the title's graphics heap lies (`crate::heapsplit`): the same buffer for the card.
+    "LARP_HEAP_SPLIT",
     "LARP_BUFOBJ_BAR",
     "LARP_BUFOBJ_BAR_MB",
+    "LARP_ARENA_RESERVE",
+    "LARP_ARENA_TO_TARGET",
     "LARP_TWIN_SKIP",
     "LARP_FOLD_SENDS",
     "LARP_SUBMIT_MERGE",
+    // Frame generation through Streamline (`crate::slfg`): rests while the window is behind.
+    "LARP_FG_PAUSE_BEHIND",
     "LARP_SUBMIT_AHEAD",
     "LARP_ASYNC_COMPUTE",
     "LARP_CATALOG_MMAP",
     "LARP_JOIN_WAKE",
+    "LARP_FIRST_SPEED",
     "LARP_ALIAS_DIRECT",
     "LARP_DEFER_LISTS",
     "LARP_THIN_THREADS",
@@ -146,6 +177,10 @@ const RUNTIME_ONLY: [&str; 151] = [
     "LARP_DRIVER_CACHE_PRESSURE_MB",
     // Plug-in DLLs mapped into the title (a launcher's mods): no pipeline changes.
     "LARP_TITLE_PLUGINS",
+    // The layer's rows in the title's own settings menu (`larp_hle::titlemenu`): no pipeline changes.
+    "LARP_TITLE_MENU",
+    // The bench run standing without the camera turning (`larp_hle` `benchrun`): which stick is held.
+    "LARP_BENCH_STAND_STILL",
     // Owned copies placed in shared heaps or committed on their own (`crate::ownedslab`).
     "LARP_OWNED_SLAB",
     // How many pipeline workers an AMD host runs by default (`super::make`).
@@ -156,6 +191,8 @@ const RUNTIME_ONLY: [&str; 151] = [
     "LARP_WATER_CLEAR",
     // Indirect mesh records rewritten by our clamp, not the title's pipelines (indirect.rs).
     "LARP_MESH_ONE_DIM",
+    // What LARP_MESH_CARRY moved in a folded mesh shader, on standard error: the translation is the same.
+    "LARP_MESH_CARRY_REPORT",
     // The streaming pool's budget (Darner 6fad0617): what the title streams, not how.
     "LARP_STREAM_HARD_CAP",
     // A six-byte patch of the title's camera code (Darner 8d7b3f74): no pipeline changes.
@@ -203,7 +240,10 @@ const RUNTIME_ONLY: [&str; 151] = [
     "LARP_RR_GLASS_SMUDGE",
     "LARP_RR_GLASS_SMUDGE_MV",
     "LARP_RR_RESPONSIVITY",
-    // Screen effects left out by title code patches (apps/off-record run.rs `screen_patches`);
+    "LARP_RR_KEPT_LIGHT",
+    // How the title averages its reflections (numbers of its constants; apps/larp `reflections`).
+    "LARP_RT_REFLECTIONS",
+    // Screen effects left out by title code patches (apps/larp run.rs `screen_patches`);
     // the shader ones (`LARP_NO_VIGNETTE` and the like) change translations and stay in.
     "LARP_NO_AIM_VIGNETTE",
     "LARP_NO_LENS_FLARE",
@@ -248,6 +288,15 @@ const RUNTIME_ONLY: [&str; 151] = [
     // How much the alias pool's host copies overlap where they share (`crate::poolheap`).
     "LARP_ALIAS_OVERLAP_LIMIT",
     "LARP_ALIAS_HDR_APART",
+    // Whether translations' code stays in memory between makings (`super::code`): the same
+    // code names and makes the pipelines either way.
+    "LARP_DROP_PROGRAMS",
+    "LARP_DROP_PROGRAMS_IDLE_S",
+    // Where blobs and translations are kept on disk (`crate::pack`): in packed files or
+    // one file each, the same bytes under the same names.
+    "LARP_PACK_BLOBS",
+    "LARP_PACK_SHADERS",
+    "LARP_PACK_MOVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -691,7 +740,20 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    // `LARP_WAVE_ROWS` as the card answered it (`crate::waverows`): the shader cache keys the
+    // programs it changes on it (their rules, tag 26), so the names of their pipelines follow
+    // from it. Only where the answer is yes: every other identity is what it was.
+    wave_rows_setting(&mut hash, larp_shader::emit::wave_rows::asked() && larp_shader::emit::wave_rows::host_wave_rows());
     *hash.finalize().as_bytes()
+}
+
+/// [`translation_settings_for`]'s part for `LARP_WAVE_ROWS`: something only where the form is
+/// on (`rows`: asked for, and the card laid its probes out as rows).
+fn wave_rows_setting(hash: &mut blake3::Hasher, rows: bool) {
+    if rows {
+        hash.update(b"WAVE_ROWS=1");
+        hash.update(&[0]);
+    }
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -888,6 +950,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The card's yes to `LARP_WAVE_ROWS` is a translation setting; its no, and the switch
+    /// off, leave the settings as they were before the rule.
+    #[test]
+    fn the_wave_rows_answer_is_a_translation_setting_only_when_yes() {
+        let with = |rows: bool| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"the settings before it");
+            wave_rows_setting(&mut hash, rows);
+            *hash.finalize().as_bytes()
+        };
+        let before = *blake3::Hasher::new().update(b"the settings before it").finalize().as_bytes();
+        assert_eq!(with(false), before);
+        assert_ne!(with(true), before);
     }
 
     /// The stall, stack-dump and watchdog switches only change what a run

@@ -150,7 +150,7 @@ fn shot_folder() -> Option<std::path::PathBuf> {
     Some(storage.with_file_name("screenshots"))
 }
 
-/// A file name for a shot taken now: `larp-<unix seconds>-<n>.png`, `n` counting this run's shots.
+/// A file name for a shot taken now: `off-record-<unix seconds>-<n>.png`, `n` counting this run's shots.
 fn shot_name(seconds: u64, n: u32) -> String {
     format!("off-record-{seconds}-{n}.png")
 }

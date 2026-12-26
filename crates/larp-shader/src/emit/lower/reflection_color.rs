@@ -2,7 +2,9 @@
 //! that ray's sample, for the denoiser to take, in place of the title's temporal fill.
 //!
 //! Ported from Darner (Darner by TrustNo1, GPL-3.0-or-later): Paul Hachmang's
-//! `emit/lower/reflection_color.rs`, e110c35b ff., as of Darner 04007a3d.
+//! `emit/lower/reflection_color.rs`, e110c35b ff., as of Darner 04007a3d; the scale of rays
+//! that were never sub-sampled (his d7950894) and the spikes of water and glass (BitWuehler's
+//! 66d7c0c5) since.
 
 use super::*;
 use crate::emit::{REFLECTION_KEEP_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE};
@@ -167,6 +169,26 @@ impl Lower<'_> {
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
         let mut channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
+        // Scrub non-finite (`NaN`/`±Inf`) and extreme pre-scale garbage (`>= 48.0`) in
+        // water/alpha resolve before sparse inverse-rate scaling. Previously `reflection_rgb9e5`
+        // clamped `+Inf` to `65408.0`, which DLSS Ray Reconstruction smeared into glowing white
+        // and magenta horizontal bars on water.
+        if resolve.owner.is_some() {
+            let m = &mut self.s.m;
+            let zero_f = m.f32(0);
+            let pre_max = m.f32(48.0f32.to_bits());
+            let neg_limit = m.f32((-65000.0f32).to_bits());
+            // Ordered comparisons return false for NaN and ±Inf, catching non-finite channels
+            // as well as corrupt pre-scale spikes at or above 48.0 linear HDR.
+            let ch_ok = channels.map(|ch| {
+                let below = m.cmp(c, pred::OLT, ch, pre_max);
+                let above = m.cmp(c, pred::OGT, ch, neg_limit);
+                m.bin(c, Bin::And, below, above)
+            });
+            let rg_ok = m.bin(c, Bin::And, ch_ok[0], ch_ok[1]);
+            let all_ok = m.bin(c, Bin::And, rg_ok, ch_ok[2]);
+            channels = channels.map(|ch| m.select(c, all_ok, ch, zero_f));
+        }
         if let (Some(shift), Some(mask), Some(word)) = (resolve.sparse_shift, keep_mask, owner_word) {
             let m = &mut self.s.m;
             let shift_v = m.i32(shift);
@@ -178,6 +200,7 @@ impl Lower<'_> {
             let five_i = m.i32(5);
             let six_i = m.i32(6);
             let bit29 = m.i32(0x2000_0000);
+            let bit31 = m.i32(0x8000_0000);
             let shifted = m.bin(c, Bin::LShr, mask, shift_v);
             let count = m.bin(c, Bin::And, shifted, seven);
             let has_count = m.cmp(c, pred::NE, count, zero);
@@ -216,11 +239,34 @@ impl Lower<'_> {
             let hi_scale = m.select(c, tag_is_3, one_f, hi_scale);
             let traced_scale = m.select(c, is_adapt_sub, sub_scale, traced_scale);
             let traced_scale = m.select(c, is_adapt_hi, hi_scale, traced_scale);
+            // Only hardware-RT pixels (ray word bit 31 = 1) pass through the ray budget cull
+            // pass (`03e3e26783a5799b`). SSR hits (`bits 31..30 = 0b00`) and distance/cubemap
+            // fallbacks (`0b01`) are never culled or tagged and keep 1.0x radiance.
+            let rt_bit = m.bin(c, Bin::And, word, bit31);
+            let is_rt = m.cmp(c, pred::NE, rt_bit, zero);
+            let traced_scale = m.select(c, is_rt, traced_scale, one_f);
             let culled_bit = m.bin(c, Bin::And, word, bit29);
             let is_culled = m.cmp(c, pred::NE, culled_bit, zero);
             let zero_out = m.bin(c, Bin::And, is_sparse, is_culled);
+            let zero_out = m.bin(c, Bin::And, zero_out, is_rt);
             let scale = m.select(c, zero_out, zero_f, traced_scale);
             channels = channels.map(|ch| m.bin(c, Bin::Mul, ch, scale));
+            // Hue-preserving cap on sparse post-scale spikes (`> 24.0` max channel) so single
+            // 16x-boosted bright glints cannot explode into glowing white/magenta bars across
+            // water while leaving normal sky/water reflections (`0.2..1.5 * 16 = 3.2..24.0`)
+            // completely untouched.
+            let post_cap = m.f32(24.0f32.to_bits());
+            let scaled_up = m.cmp(c, pred::OGT, scale, one_f);
+            let rg_gt = m.cmp(c, pred::OGT, channels[0], channels[1]);
+            let max_rg = m.select(c, rg_gt, channels[0], channels[1]);
+            let b_gt = m.cmp(c, pred::OGT, channels[2], max_rg);
+            let max_ch = m.select(c, b_gt, channels[2], max_rg);
+            let over_cap = m.cmp(c, pred::OGT, max_ch, post_cap);
+            let do_cap = m.bin(c, Bin::And, scaled_up, over_cap);
+            let safe_max = m.select(c, do_cap, max_ch, post_cap);
+            let cap_mul = m.bin(c, Bin::SDiv, post_cap, safe_max);
+            let final_mul = m.select(c, do_cap, cap_mul, one_f);
+            channels = channels.map(|ch| m.bin(c, Bin::Mul, ch, final_mul));
         }
         let word = self.reflection_rgb9e5(channels);
         let output = self.handle(site, src, false, (0x1002, 0x405))?;

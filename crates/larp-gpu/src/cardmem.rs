@@ -28,7 +28,8 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`may_place`], asked when a copy is made; an upload arena may come up to
+//!   the target, [`may_upload`]);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -118,6 +119,17 @@ impl Figures {
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+    }
+
+    /// Up to where a copy may be made on the card ([`may_place`]): four fifths of the budget.
+    fn place_limit(&self) -> u64 {
+        self.budget / 10 * 8
+    }
+
+    /// Up to where an upload arena may be made there ([`may_upload`]): the target, or
+    /// [`Figures::place_limit`] (on a small budget the margin makes the target the lower one).
+    fn upload_limit(&self, to_target: bool) -> u64 {
+        if to_target { self.target() } else { self.place_limit() }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -274,11 +286,43 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    placed(&f, bytes, f.place_limit())
+}
+
+/// Whether an upload arena of `bytes` may be made in the card's memory
+/// (`crate::staging`'s `bar`): with it the use stays at or under the target.
+/// An arena is the copies' source of every frame, 16 of 16 MiB at most, and
+/// out of the PC's memory each of those copies crosses the bus: it is not
+/// held to [`may_place`]'s four fifths, where a player's card stood for
+/// 92 % of an evening. `LARP_ARENA_TO_TARGET=0`: as [`may_place`]; so too
+/// without the arenas' reserve (`LARP_ARENA_RESERVE=0`), which has them made
+/// ahead: made by the thread that needs one, each was seen to stop it for 5
+/// to 46 ms in play.
+pub(crate) fn may_upload(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    let to_target = crate::perf_flags::arena_reserve() && crate::perf_flags::arena_to_target();
+    placed(&f, bytes, f.upload_limit(to_target))
+}
+
+/// Whether [`may_upload`] leaves room for `bytes` and does not count them: is there room to make
+/// arenas ahead, or to keep idle ones.
+pub(crate) fn room_to_upload(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    let to_target = crate::perf_flags::arena_reserve() && crate::perf_flags::arena_to_target();
+    fits(f.used, PLACED_SINCE.load(Relaxed), bytes, f.upload_limit(to_target))
+}
+
+/// Whether `bytes` fit under `limit` with the use and what was allowed since the look; counted if so.
+fn placed(f: &Figures, bytes: u64, limit: u64) -> bool {
+    let may = fits(f.used, PLACED_SINCE.load(Relaxed), bytes, limit);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+fn fits(used: u64, since: u64, bytes: u64, limit: u64) -> bool {
+    used.saturating_add(since).saturating_add(bytes) <= limit
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -584,7 +628,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARE_LEAST, SPARE_MOST, spare_bytes};
+    use super::{Figures, SPARE_LEAST, SPARE_MOST, fits, spare_bytes};
 
     const GB: u64 = 1 << 30;
     const MB: u64 = 1 << 20;
@@ -595,6 +639,26 @@ mod tests {
             system: budget,
             used,
         })
+    }
+
+    /// An upload arena is made on the card up to the target, a copy up to four fifths; the old way
+    /// holds both to four fifths. The figures are a player's: 13.3 of 15.0 GB in use.
+    #[test]
+    fn an_arena_goes_up_to_the_target_and_a_copy_does_not() {
+        let arena = 16 * MB;
+        let f = figures(15_000 * MB, 13_350 * MB).unwrap();
+        assert!(!fits(f.used, 0, arena, f.place_limit()), "a copy: 89 % is over four fifths");
+        assert!(fits(f.used, 0, arena, f.upload_limit(true)));
+        assert!(!fits(f.used, 0, arena, f.upload_limit(false)), "the old way");
+        // Up to the target and not past it, what was allowed since the look included.
+        let limit = f.upload_limit(true);
+        assert_eq!(limit, f.budget - f.budget / 16);
+        assert!(fits(limit - arena, 0, arena, limit));
+        assert!(!fits(limit - arena, 1, arena, limit));
+        assert!(!fits(u64::MAX, u64::MAX, arena, limit), "no wrap");
+        // A card with room: both.
+        let f = figures(15_000 * MB, 8_000 * MB).unwrap();
+        assert!(fits(f.used, 0, arena, f.place_limit()) && fits(f.used, 0, arena, f.upload_limit(true)));
     }
 
     fn target(budget: u64) -> u64 {

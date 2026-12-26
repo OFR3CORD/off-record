@@ -39,7 +39,8 @@
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling: an
-//!   immediate sampler it uses has a comparison filter there (bit 0x80);
+//!   immediate sampler it uses has a comparison filter there (reduction
+//!   type comparison, 0x80, in place of the sampler's own reduction);
 //!   a heap sampler it uses must be a comparison sampler on the host.
 //! * **Root CBVs and root SRVs** (raw buffers) as root descriptors
 //!   `b<i>` / `t<i>` in [`ROOT_CBV_SPACE`], `i` the title's root parameter
@@ -105,7 +106,12 @@ mod buffer_tests;
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
 mod partial_wave_tests;
+/// A console wave's decision, count and first-lane read as two host waves of 32: the rules of
+/// `LARP_WAVE_EXACT` against the console's 64 lanes, translated and run on the card (Windows).
+#[cfg(test)]
+mod wave_exact_tests;
 pub(crate) mod by_hash;
+pub mod census;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
@@ -124,8 +130,10 @@ mod rr;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tile_balance;
 pub mod validator;
 mod wave;
+pub mod wave_rows;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -139,8 +147,9 @@ pub use rr::{REFLECTION_KEEP_MASK, WATER_RESOLVE_EXTENT, rr_enabled};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, ROOT_VIEW_TAIL, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_GLASS_SMUDGE_UAV, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK,
+    USER_DIRECT_ROWS, direct_rows,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -198,6 +207,73 @@ fn one_wave_lds_requested(value: Option<&std::ffi::OsStr>) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_ONE_WAVE_LDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`rooted_constants`] as asked on this thread.
+    pub(crate) static TEST_ROOTED_CONSTANTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_ROOT_CONSTANTS` (`1` on, `0` off; off by default again since 2026-12-24: with it on the
+/// user saw lights and number plates flash): the tables' constant views a
+/// program reads through root views of its own ([`DirectConstant`]) are root constant buffers
+/// of the host's (`b<`[`SLOT_DIRECT_BASE`]` + k>` in [`ROOT_CBV_SPACE`], read with constant
+/// buffer loads) instead of root SRVs read as raw bytes. Which views, their ends and what the
+/// host binds stay as they are. The card then has them as constants, not as memory read
+/// through a buffer view. After Darner 075bf172 by trustno1-coder (GPL-3.0-or-later; the idea
+/// from Vodka 0.7.2's promoted bindings, with the Whiskey fork). Part of the translation:
+/// in [`crate::SWITCHES`], so the shader cache and the warm manifest key on it.
+pub fn rooted_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOTED_CONSTANTS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_ROOT_CONSTANTS").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    // (Off unless asked, on any card.)
+    asked.unwrap_or(false)
+}
+
+/// `LARP_EVEN_MEETINGS` (on; `0` turns it off): in a thread group of several console waves, each
+/// run as two host waves that meet at group barriers, every wave passes as many of those whichever
+/// way it goes (`bitcode/meetings.rs`). Without it the ways of a branch one console wave takes and
+/// another does not have a different number, and the group's barriers no longer line up. Part of
+/// the translation: in [`crate::SWITCHES`].
+fn even_meetings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_EVEN_MEETINGS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`rooted_in_place`] as asked on this thread.
+    pub(crate) static TEST_ROOTED_IN_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_ROOT_CONSTANTS_IN_PLACE` (`1` on; off otherwise, until it is measured): with
+/// [`rooted_constants`], a root constant buffer of a table's constant view is read where the
+/// view lies whatever its first byte. A root constant buffer begins on 256 bytes and the
+/// title's views on 16, so the host binds the 256 bytes below the view and tells the program
+/// by how many rows the view begins after them ([`USER_DIRECT_ROWS`], four bits a view); the
+/// program adds them to the row of each load. Without it a view off 256 bytes is copied on
+/// the CPU, from title memory at the list's close or submission: other bytes than the card
+/// read in place when the title wrote them again in between, zeros past the view's size
+/// where the card read on, and a copy for each such view (about 3,300 a frame of 5,400).
+/// The form is FUNK 2's 7ec1724 (a row shift in user data below `va & !0xFF`), with the
+/// rows kept within the 64 KiB a constant buffer view shows. Part of the translation: in
+/// [`crate::SWITCHES`].
+pub fn rooted_in_place() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOTED_IN_PLACE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_ROOT_CONSTANTS_IN_PLACE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_ONE_WAVE_LDS` (off by default): LDS in a compute group that is one host wave of 32
@@ -335,13 +411,92 @@ pub fn shader_opt() -> u32 {
     if let Some(p) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
         return p;
     }
-    static PASSES: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
-    let (asked, given) = *PASSES.get_or_init(|| parse_shader_opt_all(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    static PASSES: std::sync::OnceLock<(u32, bool, Option<bool>)> = std::sync::OnceLock::new();
+    let (asked, given, licm) = *PASSES.get_or_init(|| {
+        let (asked, given) = parse_shader_opt_all(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        let licm = match std::env::var("LARP_LICM").ok().as_deref().map(str::trim) {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        };
+        (asked, given, licm)
+    });
+    // `LARP_LICM` (`1` on, `0` off; on with an NVIDIA card, where it was measured, unless
+    // `LARP_SHADER_OPT` gives the passes itself): loop-invariant code motion beside the passes
+    // asked (`bitcode::opt::LICM`, not among `ALL`).
+    let asked = with_licm(asked, given, licm, host_nvidia());
     // host-scoped {
     // (`LARP_AMD_HELD_PASSES`: a program AMD's compiler faults on, held to fewer passes)
     let asked = amd_held_passes(by_hash::current_hash(), asked);
     // host-scoped }
-    host_passes(asked, given, host_amd(), host_native_16bit() && !F16_OFF_HERE.with(std::cell::Cell::get))
+    host_passes(asked, given, host_amd(), host_native_16bit() && !F16_OFF_HERE.with(std::cell::Cell::get)) | rule_passes()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`class_tests`] as asked on this thread.
+    pub(crate) static TEST_CLASS_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_CLASS_TESTS` (`1` on; off by default): `v_cmp_class_f32` with a mask of classes
+/// known at translation lowers as the interval tests of the float's bits that the mask asks
+/// for (`bitcode/opt/classes.rs`: "an infinity" is one `and` and one compare), not as the
+/// class's number and the mask's bit of it. Exact. Part of the translation: in
+/// [`crate::SWITCHES`], so the shader cache and the warm manifest key on it.
+pub(crate) fn class_tests() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLASS_TESTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CLASS_TESTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The translator rules that are passes over the finished module (`bitcode::opt::RULES`),
+/// each asked for by a switch of its own (`1` on; unset or anything else off) and so not
+/// among `LARP_SHADER_OPT`'s bits. Part of the translation: the switches are in
+/// [`crate::SWITCHES`], so the shader cache and the warm manifest key on them.
+/// - `LARP_MASK_ALGEBRA`: [`bitcode::opt::MASKS`], the lane masks' select chains as boolean
+///   functions (`bitcode/opt/masks.rs`).
+/// - `LARP_HALF_CUT`: [`bitcode::opt::HALF_CUT`], a half interpolant that is only widened
+///   again cut on the float's bits (`bitcode/opt/half_cut.rs`; the lowering names its
+///   narrowings for it only with the switch on).
+fn rule_passes() -> u32 {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        let mut passes = 0;
+        if on("LARP_MASK_ALGEBRA") {
+            passes |= bitcode::opt::MASKS;
+        }
+        if on("LARP_HALF_CUT") {
+            passes |= bitcode::opt::HALF_CUT;
+        }
+        passes
+    })
+}
+
+/// `asked` with loop-invariant code motion as `LARP_LICM` says (`licm`: `1`, `0` or unset):
+/// unset, it is on with an NVIDIA card unless `LARP_SHADER_OPT` gave the passes itself.
+fn with_licm(asked: u32, given: bool, licm: Option<bool>, nvidia: bool) -> u32 {
+    if licm.unwrap_or(!given && nvidia) { asked | bitcode::opt::LICM } else { asked }
+}
+
+#[cfg(test)]
+mod licm_switch_tests {
+    use super::bitcode::opt::{ALL, LICM};
+    use super::with_licm;
+
+    #[test]
+    fn larp_licm_decides_the_pass_and_unset_follows_the_card() {
+        assert_eq!(with_licm(ALL, false, Some(true), false), ALL | LICM);
+        assert_eq!(with_licm(ALL, false, Some(false), true), ALL);
+        assert_eq!(with_licm(ALL, false, None, true), ALL | LICM, "unset: on with NVIDIA");
+        assert_eq!(with_licm(ALL, false, None, false), ALL);
+        assert_eq!(with_licm(ALL, true, None, true), ALL, "LARP_SHADER_OPT given: only what it names");
+        assert_eq!(with_licm(ALL | LICM, true, None, false), ALL | LICM);
+        assert_eq!(with_licm(ALL | LICM, true, Some(false), false), ALL | LICM, "a bit LARP_SHADER_OPT names stays");
+    }
 }
 
 /// [`shader_opt`] from `LARP_SHADER_OPT`'s bits (`asked`, a number `given` or
@@ -370,6 +525,61 @@ fn without_f16_ops<R>(f: impl FnOnce() -> R) -> R {
     }
     let _guard = Reset(F16_OFF_HERE.with(|c| c.replace(true)));
     f()
+}
+
+/// `LARP_MESH_CARRY`: how the passes of a folded mesh shader share the reads that depend on
+/// neither the thread nor the pass ([`bitcode::carry`]). `1`: each is done by the first pass
+/// that reaches it and kept for the later ones; `flags`: the same with a flag for every block
+/// (for comparison); `hoist`: NOT exact, for timing only; `safe`: the plain move kept to what
+/// is harmless above the loop, with [`ROOT_VIEW_TAIL`] bytes kept readable behind the title's
+/// root views by the layer ([`root_view_tail`]). Anything else: every pass reads.
+pub(crate) fn mesh_carry() -> bitcode::carry::Carry {
+    #[cfg(test)]
+    if let Some(c) = TEST_MESH_CARRY.get() {
+        return c;
+    }
+    static MODE: std::sync::OnceLock<bitcode::carry::Carry> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| mesh_carry_value(std::env::var("LARP_MESH_CARRY").ok().as_deref()))
+}
+
+fn mesh_carry_value(value: Option<&str>) -> bitcode::carry::Carry {
+    use bitcode::carry::Carry;
+    match value.map(str::trim) {
+        Some("1") => Carry::Guard,
+        Some("carry") => Carry::Auto,
+        Some("flags") => Carry::Flags,
+        Some("hoist") => Carry::Hoist,
+        Some("safe") => Carry::Safe,
+        _ => Carry::Off,
+    }
+}
+
+/// The bytes the layer keeps readable from the address of every root shader resource view
+/// of the title's it binds, for translations that read such a view at a fixed offset before
+/// they know that a pass gets to the read (`LARP_MESH_CARRY=safe`, `bitcode::carry`):
+/// [`ROOT_VIEW_TAIL`] with that switch, 0 without it (the layer then binds as it always did).
+pub fn root_view_tail() -> u64 {
+    if mesh_carry() == bitcode::carry::Carry::Safe { u64::from(ROOT_VIEW_TAIL) } else { 0 }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`mesh_carry`].
+    pub(crate) static TEST_MESH_CARRY: std::cell::Cell<Option<bitcode::carry::Carry>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// What [`bitcode::carry`] did to the last mesh shader folded on this thread.
+    static MESH_CARRIED: std::cell::Cell<bitcode::carry::Carried> = const { std::cell::Cell::new(bitcode::carry::Carried {
+        reads: 0, kept: 0, values: 0, blocks: 0, flags: 0, phis: 0, in_loops: 0, other: 0,
+    }) };
+}
+
+pub(crate) fn note_mesh_carry(c: &bitcode::carry::Carried) {
+    MESH_CARRIED.set(*c);
+    if std::env::var_os("LARP_MESH_CARRY_REPORT").is_some() {
+        eprintln!("mesh carry {}: {c:?}", format_args!("{:016x}", by_hash::current_hash()));
+    }
 }
 
 /// A bit of `LARP_SHADER_OPT` ([`shader_opt`]), not a pass: the console's
@@ -539,6 +749,10 @@ pub struct HostShader {
     /// those left out where no LDS write can lie since the halves last met
     /// (`lower::lds_left_out`). Zero for every other program.
     pub lds_meetings: [u32; 2],
+    /// A console wave64 compute program run as two host waves of 32: the form it was taken
+    /// in and its cross-lane operations whose result can differ from the console's 64 lanes
+    /// ([`census::Report::unpack`]). Zero for every other program.
+    pub waves: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -721,6 +935,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
         lds_meetings: [0; 2],
+        waves: [0; 2],
     })
 }
 
@@ -730,7 +945,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -741,7 +956,10 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's array bounds it)
+    tile_balance::apply(c.raw, &mut native);
+    Ok(native)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1212,7 +1430,69 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
+    // A pixel program whose samples with implicit derivatives sit behind per-lane branches:
+    // those branches taken by each quad together, as whole-quad mode brings the quad to the
+    // console's sampler. (The resources stay tracked on the per-lane form, as [`widen`]'s
+    // can be: the code is the same, and a lane outside EXEC in such a branch is masked off
+    // there.) The per-lane form where that does not translate. Ported from Fidelity 4495467
+    // by 808squigg, GPL-3.0-or-later.
+    if native.stage == HwStage::Ps
+        && quad_branches_on()
+        && let Some(together) = quads_together(p, &st)
+    {
+        lower::take_quad_wide();
+        if let Ok(shader) = emit(c, native, p, &together, &io, &res) {
+            QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
+            return Ok(shader);
+        }
+        lower::take_quad_wide();
+    }
     emit(c, native, p, &st, &io, &res)
+}
+
+/// `LARP_QUAD_BRANCHES=off`: a pixel program's branches around its samples with implicit
+/// derivatives stay per-lane ([`quads_together`] not made), as before.
+fn quad_branches_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_QUAD_BRANCHES").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+thread_local! {
+    /// [`quad_branches_taken`].
+    static QUADS_TOGETHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The branches the translations on this thread since the last call had each quad take
+/// together ([`quads_together`]); taken once.
+pub fn quad_branches_taken() -> u32 {
+    QUADS_TOGETHER.take()
+}
+
+/// The structure of the pixel program `p` (per-lane: `st`) with its per-lane branches around
+/// samples with implicit derivatives taken by each quad together ([`lower::branches_apart_quads`],
+/// [`structure::structure_wide`]), widened round by round as the outer ones bring the inner
+/// ones together. None when there is no such branch, or it cannot be made.
+fn quads_together(p: &ir::Program, st: &structure::Structured) -> Option<structure::Structured> {
+    let mut wide = std::collections::HashSet::new();
+    let mut made: Option<structure::Structured> = None;
+    for _ in 0..32 {
+        let at = made.as_ref().unwrap_or(st);
+        let more: Vec<usize> = lower::branches_apart_quads(p, at)?
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        wide.extend(more);
+        made = Some(structure::structure_wide(p, &wide).ok()?);
+    }
+    made
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -1225,16 +1505,32 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let with_marks = |marks: bool| {
+        ir::with_gone(marks, || {
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
+        })
+    };
+    let listed = by_hash::stripped_gone(c);
+    // The marks as a rule (`LARP_WAVE_EXACT`, [`WAVE_EXACT_GONE`]): for a console wave cut
+    // in two, whatever its hash. A program the marks leave without a form for 32 lanes
+    // (fewer branches can be left out with them, `ir::strip`; five of the corpus) is
+    // translated as before, without them: the host refuses a program left at 64 lanes, and
+    // a half that walks what the console skips is better than a pass that never runs.
+    let split = native.stage == HwStage::Cs && native.wave64 && host_uses_wave32();
+    if !listed && split && wave_exact() & WAVE_EXACT_GONE != 0 {
+        let marked = with_marks(true);
+        if matches!(&marked, Ok(shader) if census::Report::unpack(shader.waves).form != census::Form::None) {
+            return marked;
         }
-    })
+    }
+    with_marks(listed)
 }
 
 /// [`emit`]: the forms tried.
@@ -1268,7 +1564,8 @@ fn emit_forms(
     // no such loop.
     let kept = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
-    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, native, p));
+    let paired = (kept && one_console_wave(native))
+        .then(|| census::attempt(census::Form::LanePairs, false, || lane_pairs(c, native, p)));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
     paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
 }
@@ -1331,6 +1628,48 @@ fn kept_text(text: String) -> &'static str {
     new
 }
 
+/// [`wave_exact`]: no approximate form before the exact ones (lane pairs, wide branches).
+pub(super) const WAVE_EXACT_FORMS: u32 = 1;
+/// [`wave_exact`]: every program's stripped forms keep their marks (`by_hash::STRIPPED_GONE`
+/// as a rule).
+pub(super) const WAVE_EXACT_GONE: u32 = 2;
+/// [`wave_exact`]: every program's LDS reads of lanes outside EXEC stay in the group's memory
+/// (`by_hash::IDLE_LDS_READS` as a rule).
+pub(super) const WAVE_EXACT_IDLE: u32 = 4;
+/// [`wave_exact`]: a first-lane read of a value not shown alike, where not every lane runs,
+/// is the whole wave's in every program (`by_hash::WAVE_FIRSTS` as a rule).
+pub(super) const WAVE_EXACT_FIRSTS: u32 = 8;
+/// What `LARP_WAVE_EXACT` is when it is not set: the two rules that add no group barrier.
+/// The marks as a rule ([`WAVE_EXACT_GONE`]) change no result (the census' "idle" programs:
+/// a half with no lane left walks what the console skips, its stores masked) and add group
+/// barriers where a skipped region holds a meeting: 6,340 to 8,491 over the corpus, 143 to
+/// 310 in 888af37a584acf98, which runs every frame. Off until that is timed in the game.
+pub(super) const WAVE_EXACT_DEFAULT: u32 = WAVE_EXACT_FORMS | WAVE_EXACT_IDLE;
+
+#[cfg(test)]
+thread_local! {
+    /// [`wave_exact`] for this thread's tests.
+    pub(super) static TEST_WAVE_EXACT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_WAVE_EXACT`: the rules that keep a console wave of 64 lanes, run as two host waves of
+/// 32, the console's wave, as a sum of [`WAVE_EXACT_FORMS`] (1), [`WAVE_EXACT_GONE`] (2),
+/// [`WAVE_EXACT_IDLE`] (4) and [`WAVE_EXACT_FIRSTS`] (8). Not set: [`WAVE_EXACT_DEFAULT`].
+/// `0`: none, the forms and the lists by hash as they were.
+pub(super) fn wave_exact() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_WAVE_EXACT.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| wave_exact_from(std::env::var("LARP_WAVE_EXACT").ok().as_deref()))
+}
+
+/// [`wave_exact`] of the variable's text: a number; anything else is the default.
+fn wave_exact_from(text: Option<&str>) -> u32 {
+    text.and_then(|t| t.trim().parse().ok()).unwrap_or(WAVE_EXACT_DEFAULT)
+}
+
 /// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:
 /// what [`emit_forms`] may take as lane pairs once it has lowered the program. Its translation
 /// then depends on `bitcode/pairs.rs` too, which [`by_hash::rules_for`] keys for such a program
@@ -1367,15 +1706,19 @@ fn forms(
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        let local = census::attempt(census::Form::LocalRule, false, || {
+            lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+        });
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    let original = census::attempt(census::Form::Whole, false, || emit_program(c, native, p, st, io, res));
     // host-scoped {
     // (`LARP_AMD_WAVE_RETRY`: refused on a 64-lane host where not every lane runs)
-    if let Some(again) = wave64_every_lane_forms(c, native, p, &original) {
+    if let Some(again) =
+        census::attempt(census::Form::EveryLane, true, || wave64_every_lane_forms(c, native, p, &original))
+    {
         return again;
     }
     // host-scoped }
@@ -1401,7 +1744,7 @@ fn forms(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+            let paired = census::attempt(census::Form::LanePairs, false, || lane_pairs(c, native, p));
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
@@ -1432,7 +1775,8 @@ fn forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+            let again =
+                census::attempt(census::Form::WaveWide, false, || widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1443,15 +1787,51 @@ fn forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+            let again = census::attempt(census::Form::WaveWideMade, false, || {
+                lower::with_made(|| widen(c, native, p, false, Some((st, io, res))))
+            });
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        // (the census' names of the two, and of each host wave on its own)
+        let stripped = [census::Form::NoEarlyOuts, census::Form::NoSkips];
+        // The rule (`LARP_WAVE_EXACT`), asked where the ladder is about to end in a form in
+        // which each half of the console wave decides, counts or reads lanes for itself: no
+        // program takes such a form while a form that is the console's 64 lanes takes it.
+        // First two console lanes to a host thread ([`lane_pairs`]: one host wave is the
+        // console wave, so nothing is exchanged and no group barrier is added), then, in a
+        // group of one console wave, the branches around the places still stopped taken by
+        // the whole wave ([`widen`], two group barriers a branch), which was the last form
+        // before and came after the approximate ones. Only there: a program that an exact
+        // form took before keeps it. What neither takes keeps the approximate form, and the
+        // census says so ([`census::Verdict::Approximate`], a warning in the host's log).
+        let exact_instead = || -> Option<Result<HostShader, ShaderError>> {
+            if wave_exact() & WAVE_EXACT_FORMS == 0 {
+                return None;
+            }
+            // (a program with the rule by hash was tried as lane pairs above)
+            if by_hash::rule(c) != Some(by_hash::Rule::LanePairs) {
+                let paired = census::attempt(census::Form::LanePairs, false, || lane_pairs(c, native, p));
+                if done(&paired) {
+                    return Some(paired.map(|(shader, _)| shader));
+                }
+            }
+            if one_console_wave(native) {
+                let again = census::attempt(census::Form::WidenLast, false, || {
+                    widen(c, native, p, false, Some((st, io, res)))
+                });
+                if done(&again) {
+                    return Some(again.map(|(shader, _)| shader));
+                }
+            }
+            None
+        };
+        let local_form = |exact: bool| if exact { census::Form::LocalIdiom } else { census::Form::LocalHalves };
+        for (f, name) in forms.iter().zip(stripped) {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                let again = census::attempt(name, true, || emit_program(c, native, p, st, io, res));
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
@@ -1470,7 +1850,9 @@ fn forms(
                 // lane runs, where the two host waves can exchange.
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
                 if let Some((p, st, io, res)) = &*deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = census::attempt(census::Form::DeepNoSkips, true, || {
+                        emit_program(c, native, p, st, io, res)
+                    });
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1481,7 +1863,9 @@ fn forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
+                    let again = census::attempt(census::Form::ConsoleBranches, false, || {
+                        lower::with_console_branches(|| widen(c, native, p, true, None))
+                    });
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1498,8 +1882,13 @@ fn forms(
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = census::attempt(local_form(exact), false, || {
+                    lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+                });
                 if done(&local) {
+                    if !exact && let Some(r) = exact_instead() {
+                        return r;
+                    }
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -1507,8 +1896,13 @@ fn forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = census::attempt(local_form(exact), true, || {
+                        lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+                    });
                     if done(&local) {
+                        if !exact && let Some(r) = exact_instead() {
+                            return r;
+                        }
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -1518,14 +1912,24 @@ fn forms(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = census::attempt(census::Form::LocalAny, true, || {
+                        lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res))
+                    });
                     if done(&local) {
+                        if let Some(r) = exact_instead() {
+                            return r;
+                        }
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            let local = census::attempt(census::Form::LocalAny, false, || {
+                lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res))
+            });
             if done(&local) {
+                if let Some(r) = exact_instead() {
+                    return r;
+                }
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -1548,7 +1952,9 @@ fn forms(
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
             let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+            let again = census::attempt(census::Form::WidenLast, first.is_none(), || {
+                widen(c, native, base, false, first)
+            });
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1587,13 +1993,15 @@ fn forms(
             } else {
                 lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
             };
-            let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
-            match again {
-                Ok(_) => again,
-                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
-                // rather than no translation)
-                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
-            }
+            census::attempt(census::Form::Retry, false, || {
+                let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+                match again {
+                    Ok(_) => again,
+                    // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                    // rather than no translation)
+                    Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                }
+            })
         }
         other => other,
     };
@@ -1607,7 +2015,7 @@ fn forms(
     if edges.is_empty() {
         return settled(original, paired_err);
     }
-    let threaded = (|| -> Result<HostShader, ShaderError> {
+    let threaded = census::attempt(census::Form::Retry, false, || -> Result<HostShader, ShaderError> {
         let p = ir::thread_edges(p, &edges)?;
         let st = structure::structure(&p)?;
         let io = io::raise(&p, native)?;
@@ -1621,7 +2029,7 @@ fn forms(
             r => r,
         }
         .map(|(shader, _)| shader)
-    })();
+    });
     settled(threaded, paired_err)
 }
 
@@ -1910,8 +2318,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lowered =
-        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::rr::lower_container(&parts, c.digest));
+    census::begin();
+    let idle_lds = by_hash::idle_lds_reads(c) || wave_exact() & WAVE_EXACT_IDLE != 0;
+    let lowered = lower::with_idle_lds_reads(idle_lds, || lower::rr::lower_container(&parts, c.digest));
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
     let loop_barriers = lower::take_loop_barriers();
     let l = lowered?;
@@ -1919,6 +2328,14 @@ fn emit_program(
         LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
     }
     let wave_size = l.wave_size;
+    // (the census: a console wave cut in two that came out for the host's 32 lanes)
+    // (lane pairs are lowered as for 64-lane waves and paired after: `lower::with_lane_pairs`)
+    let waves = census::take(
+        native.stage == HwStage::Cs
+            && native.wave64
+            && (census::form() == census::Form::LanePairs || host_uses_wave32() && wave_size != Some(64)),
+        ir::gone_on(),
+    );
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1927,13 +2344,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
@@ -1943,6 +2354,7 @@ fn emit_program(
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
+        waves,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
@@ -2312,6 +2724,7 @@ mod lane_pair_refusal_tests {
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
+        waves: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),

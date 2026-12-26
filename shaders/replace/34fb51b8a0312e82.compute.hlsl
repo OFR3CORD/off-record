@@ -18,6 +18,16 @@
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
 
+//
+// With LARP_RR_HISTORY (the variant in `rr/`, which `LARP_RR=1` takes): the reflection history
+// keeps only what the probes left in it. The title stores each pixel's depth with a sign: below
+// 0 where its reflection is the probes' (no ray), above where a ray's. The history image holds
+// both, and the title's own denoiser, which made the two alike, is off under Ray
+// Reconstruction: a ray's colour, at its sub-sampled rate, then stays in the probes' history as
+// a smear (brushed-metal lift doors). Taps that are all the probes' keep their weights; with
+// none left the current sample is taken. Ported from Darner 1a963c15 (luoshengjin) as its
+// 34fb51b8a0312e82 has it (285f460c), GPL-3.0-or-later. Without it: the title's history, whole.
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
@@ -25,6 +35,14 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
+#include "table_constants.hlsli"
+// The constant views read at fixed places, on root SRVs of their own in the direct form (the title's
+// table at root parameter 0 is tab0, at 1 tab1; an entry is 32 bytes of the table).
+LARP_DIRECT_VIEW(128, 1, 28, 528); // tab1 + 896: the pass's constants
+LARP_DIRECT_VIEW(129, 0, 123, 2528); // tab0 + 3936: the frame's constants (tile mask switch)
+LARP_DIRECT_VIEW(130, 1, 27, 480); // tab1 + 864: the previous view-projection
+LARP_DIRECT_VIEW(131, 0, 120, 676); // tab0 + 3840: tonemap constants
+
 
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
@@ -125,7 +143,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 1. Load main CBV and screen-bounds early-out.
     uint cbMainBase;
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbMain = larp_direct_128; cbMainBase = 0u;
+#else
     ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
+#endif
     float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
     float2 maxCoord = screenParams.xy - 1.0f;
     if ((pixF.x > maxCoord.x) | (pixF.y > maxCoord.y))
@@ -147,7 +169,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (!doClear)
     {
         uint cbTileBase;
+#ifdef LARP_DIRECT_CONSTANTS
+        ByteAddressBuffer cbTile = larp_direct_129; cbTileBase = 0u;
+#else
         ByteAddressBuffer cbTile = open_cbv_word(table_word_at(t0Base, 3936u), cbTileBase);
+#endif
         uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
@@ -254,6 +280,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
+#ifdef LARP_RR_HISTORY
+    bool4  prevProbe = false;
+#endif
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
@@ -271,14 +300,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
+#ifdef LARP_RR_HISTORY
+        float4 gPrevSigned = prevDepthTex.GatherRed(s0, gatherUV);
+        float4 gPrevDepth = abs(gPrevSigned);
+        prevProbe = gPrevSigned < 0.0f;
+#else
         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+#endif
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
 
         // Reproject current position through previous view-projection to gauge parallax speed.
         uint cbPrevVPBase;
+#ifdef LARP_DIRECT_CONSTANTS
+        ByteAddressBuffer cbPrevVP = larp_direct_130; cbPrevVPBase = 0u;
+#else
         ByteAddressBuffer cbPrevVP = open_cbv_word(tab1_768.w, cbPrevVPBase);
+#endif
         float4 r0 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 416u, RAW_MAX_OFFSET)));
         float4 r1 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 432u, RAW_MAX_OFFSET)));
         float4 r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
@@ -456,7 +495,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // Lazily compute shared tonemap parameters and view-ray alignment only when needed.
     uint cbTonemapBase;
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbTonemap = larp_direct_131; cbTonemapBase = 0u;
+#else
     ByteAddressBuffer cbTonemap = open_cbv_word(table_word_at(t0Base, 3840u), cbTonemapBase);
+#endif
     uint packSpecFlag = cbTonemap.Load(min(cbTonemapBase + 672u, RAW_MAX_OFFSET));
 
     float tonemapScale = 0.0f;
@@ -495,9 +538,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
+#ifdef LARP_RR_HISTORY
+            float4 specW = select(prevProbe, reprojW, 0.0f);
+            float  specSum = specW.x + specW.y + specW.z + specW.w;
+            bool   anyProbe = specSum > 0.0f;
+            specW = select(all(prevProbe), specW, specW / select(anyProbe, specSum, 1.0f));
+            float3 prevSpec = weighted_gather_rgb(specW, gSpecR, gSpecG, gSpecB) * prevExp;
+            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+            tmSpec = lerp(tmSpec, tmPrevSpec, select(anyProbe, (blendFactor * specHistFactor) * viewAlign, 0.0f));
+#else
             float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
             float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+#endif
         }
 
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;

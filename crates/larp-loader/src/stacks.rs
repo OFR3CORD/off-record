@@ -19,11 +19,10 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_copy};
+use crate::crash::{COPY_SLACK, MAX_FRAMES, locate, unwind_copy};
 
-/// The most of a stack copied for a walk ([`frames_of`]), and the zeros after.
+/// The most of a stack copied for a walk ([`frames_of`]).
 const COPY_BYTES: usize = 512 << 10;
-const COPY_SLACK: usize = 64 << 10;
 
 thread_local! {
     /// A walking thread's copy of the stack it walks, made before any suspend.
@@ -225,14 +224,32 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32), Option<Aligned>) {
         }
         if let Some(len) = got {
             stopped = true;
-            copy[len..].fill(0);
+            // (What an earlier, longer copy left: the bytes behind are never written.)
+            copy[len..COPY_BYTES].fill(0);
             unwind_copy(context.0, &copy, len, &mut frames);
         }
     });
     (frames, (info.priority, info.base_priority), stopped.then_some(context))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+/// The address of the thread's environment block; its stack's base is at +8, the limit at +0x10.
+pub(crate) fn teb_of(thread: HANDLE) -> Option<usize> {
+    let mut info =
+        BasicInfo { exit_status: 0, teb: std::ptr::null(), client_id: [0; 2], affinity: 0, priority: 0, base_priority: 0 };
+    // SAFETY: writes `info`, whose layout and size are the system's.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status == 0 && !info.teb.is_null()).then_some(info.teb as usize)
+}
+
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -247,7 +264,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

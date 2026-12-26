@@ -24,7 +24,37 @@
 //! `<hash>` the layer's name of the container or `LARP_REPL_HASH`), `LARP_REPL_SCENES` (48) and
 //! `LARP_REPL_FIRST` (1) for the seeds, `LARP_REPL_TIME=120` to time both programs on a scene of
 //! 120 x 120 tiles, `LARP_REPL_SAVE_TRANSLATION=<path>` to keep the translation's DXIL. The same
-//! test serves 191ecaed66eea3b1 (`CS_ShadowRenderTiledCascades`) with its container.
+//! test serves 191ecaed66eea3b1 (`CS_ShadowRenderTiledCascades`) with its container, and the Misc
+//! programs (31d703207b51549a and its like), which bind the same tables less the coarse map.
+//! `LARP_REPL_PLANT=1` plants zeros, -0, denormals, infinities and NaNs in the scenes' float
+//! textures, `=2` in a few of their float constants too. `LARP_REPL_HIST=1` compares nothing and
+//! prints how often each word was written to the color target: for a replacement built to
+//! write the paths it took in place of its colors (`MISC_COVERAGE`). `LARP_REPL_PIXEL=x,y`
+//! prints what both programs wrote at that pixel of every scene. `LARP_REPL_FAR=1` puts about a
+//! third of the pixels 70 to 90 units from the camera, where the Misc programs fade their
+//! contact march (75 to 85), which the scenes' depths otherwise do not reach.
+//!
+//! The hair programs of the Misc family (240cb516c1af0bc3 `CS_ShadowRenderTiledMiscHair` and
+//! 1d44a723bdebbf27 `CS_ShadowRenderTiledMiscHairAlpha`) bind one more map, the hair shadow map
+//! at table 0 +0x5c0, and no penumbra mask (+0x760; 240cb516 no +0x360 either). Every scene has
+//! the hair map (the other programs do not read it; it comes from a generator of its own and is
+//! placed last, so their scenes are what they were before it): strands a few texels wide over
+//! open stretches, so that the three compares pass, fail and fall between, the blocker search
+//! hits with all, some or none of its taps, and the penumbra runs from its floor past the
+//! long-reach term. What matters for them among the options: the plain seeds take the filter's
+//! paths; `LARP_REPL_PLANT` puts edge values into the hair map as into the other maps (`=2` into
+//! the radii and scales as well); `LARP_REPL_FAR` does nothing for them (they have no fade by
+//! distance: their blend and march fade with the cascades' edge, which the seeds reach in the
+//! scenes whose constant at table 1 +0xe0 byte 136 is set, about 7 in 10); a `MISC_COVERAGE`
+//! build under `LARP_REPL_HIST=1` counts the paths. 1d44a723 marks its tiles (bit 14 of a tile's
+//! word), so its tile list differs from the scene's: the list is compared word for word.
+//!
+//! `LARP_REPL_CONTROL=1` is the control, a run that must find differences: the replacement runs
+//! with one constant changed (the ambient lift at table 1 +0x120 byte 88, which every pixel of
+//! the shadow block that is not fully lit carries into both targets), and the test passes only
+//! if the comparison then reports differing scenes. Run it beside every proof: a comparison
+//! that cannot see this change proves nothing. Every comparing run also asserts that the
+//! translation wrote pixels at all.
 #![cfg(windows)]
 #![allow(
     clippy::too_many_lines,
@@ -43,6 +73,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
 use windows::core::Interface;
 
+#[path = "ncheck/mod.rs"]
+mod ncheck;
+
 /// The view heap: as the host's, 1,000,000 views ending in the null slot.
 const HEAP: u32 = 1_000_000;
 const NULL_SLOT: u32 = HEAP - 1;
@@ -51,6 +84,11 @@ const LIST_0: u32 = 0;
 const LIST_1: u32 = 1024;
 /// The target's size in tiles of 16 x 16 pixels for the comparisons (the outputs cover whole tiles).
 const TILES: u32 = 3;
+/// The hair shadow map's place: (table, byte offset of its descriptor).
+const HAIR_MAP: (u8, u32) = (0, 0x5c0);
+/// The pass's constants (table 1 +0x120) and the dword of the ambient lift in them (byte 88).
+const PASS_CONSTANTS: (u8, u32) = (1, 0x120);
+const LIFT_DWORD: usize = 22;
 
 // -------------------------------------------------------------------------------------------
 // Scenes.
@@ -470,7 +508,149 @@ fn tiled_cascades_scene(r: &mut Rng, tiles: u32) -> Scene {
         let v = 0.2 + 0.7 * smooth(x, y, sd, 0.3) + dr.f(-0.05, 0.05);
         (if dr.chance(0.15) { -v } else { v }).to_bits()
     });
+
+    // The hair shadow map (the hair programs' compares and blocker search), four cascades stacked
+    // in v as the other shadow maps: strands a few texels wide over open stretches (1.0). From a
+    // generator of its own, seeded by numbers the scene has drawn already, and placed last: the
+    // views, their slots and the draws of every scene are what they were without it.
+    let mut hr = Rng(u64::from(seed) * 977 + u64::from(ss) * 131 + 0x5c0);
+    let hs = hr.u(1000);
+    let open = hr.f(0.25, 0.6);
+    let strand = 2 + hr.u(5);
+    let hair = Tex::make(Fmt::R32F, 256, 1024, 3, |m, x, y, _| {
+        let (fx, fy) = (x << m, y << m);
+        if smooth(fx, fy, hs + 5, 0.03) < open || (fx / strand + fy / (strand * 6)) % 2 == 1 {
+            1.0f32.to_bits()
+        } else {
+            (0.15 + 0.6 * smooth(fx, fy, hs, 0.06) + hr.f(-0.04, 0.04)).to_bits()
+        }
+    });
+    e.push((HAIR_MAP, View::Tex(hair)));
     Scene { entries: e, heap_tex: (heap_slot, march), groups: n, side }
+}
+
+/// The float constants of the scene's constant views, by (table, descriptor byte offset): the
+/// byte offsets [`plant_edge_values`] may overwrite (no flags, counts or indices).
+fn float_constants(table: u8, at: u32) -> Vec<u32> {
+    let span = |a: u32, b: u32| (a..b).step_by(4);
+    match (table, at) {
+        (1, 0x0) => span(272, 284).collect(),
+        (1, 0xe0) => span(0, 48)
+            .chain([76])
+            .chain(span(80, 128))
+            .chain(span(144, 272))
+            .chain(span(272, 320))
+            .chain(span(336, 352))
+            .chain(span(528, 576))
+            .collect(),
+        (1, 0x100) => vec![192, 196, 200, 360, 364, 376, 380, 392, 396, 408, 412],
+        (1, 0x120) => span(0, 44)
+            .chain(span(48, 72))
+            .chain([88])
+            .chain(span(96, 124))
+            .chain([152, 156, 180, 184, 240, 244, 248])
+            .chain(span(256, 280))
+            .chain(span(496, 560))
+            .collect(),
+        (0, 0x860) => span(1792, 1824).chain(span(1840, 1872)).collect(),
+        (0, 0x8a0) => span(0, 32).collect(),
+        (0, 0x840) => vec![56, 60, 64, 80, 84, 88],
+        (0, 0x140) => vec![308],
+        (0, 0x120) => vec![580, 584],
+        _ => Vec::new(),
+    }
+}
+
+/// Edge values in a scene's inputs: about one word in 300 of every float texture (each level)
+/// becomes a zero, -0, a denormal, an infinity, a NaN, 1 or the least normal float; with
+/// `constants`, one to three of the float constants too.
+fn plant_edge_values(r: &mut Rng, s: &mut Scene, constants: bool) {
+    const EDGE: [u32; 10] =
+        [0, 0x8000_0000, 0x0001_16c2, 0x8001_16c2, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffc0_0000, 0x3f80_0000, 0x0080_0000];
+    let edge = |r: &mut Rng| EDGE[r.u(EDGE.len() as u32) as usize];
+    let plant_tex = |r: &mut Rng, t: &mut Tex| {
+        if !matches!(t.fmt, Fmt::Rgba32F | Fmt::Rg32F | Fmt::R32F) {
+            return;
+        }
+        for words in &mut t.words {
+            for _ in 0..(words.len() / 300).max(1) {
+                let i = r.u(words.len() as u32) as usize;
+                words[i] = edge(r);
+            }
+        }
+    };
+    let mut places = Vec::new();
+    for (i, ((table, at), view)) in s.entries.iter_mut().enumerate() {
+        match view {
+            // (the hair map after everything else, below)
+            View::Tex(t) => {
+                if (*table, *at) != HAIR_MAP {
+                    plant_tex(r, t);
+                }
+            }
+            View::Raw(_) => places.extend(float_constants(*table, *at).into_iter().map(|off| (i, off))),
+            _ => {}
+        }
+    }
+    plant_tex(r, &mut s.heap_tex.1);
+    if constants {
+        for _ in 0..=r.u(3) {
+            let (i, off) = places[r.u(places.len() as u32) as usize];
+            if let View::Raw(words) = &mut s.entries[i].1 {
+                words[(off / 4) as usize] = edge(r);
+            }
+        }
+    }
+    // The hair map last: the draws for the views that were there before it stay as they were.
+    for ((table, at), view) in &mut s.entries {
+        if let (View::Tex(t), true) = (view, (*table, *at) == HAIR_MAP) {
+            plant_tex(r, t);
+        }
+    }
+}
+
+/// The scene's constants of the pass (table 1 +0x120).
+fn pass_constants(s: &Scene) -> Vec<u32> {
+    s.entries
+        .iter()
+        .find_map(|((table, at), view)| match view {
+            View::Raw(w) if (*table, *at) == PASS_CONSTANTS => Some(w.clone()),
+            _ => None,
+        })
+        .expect("the pass's constants")
+}
+
+/// Writes `words` into the placed buffer of the constant view at `key` (the tables' lists and
+/// the root SRVs of constants both read that buffer).
+fn refill_constants(gpu: &mut Gpu, p: &Placed, key: (u8, u32), words: &[u32]) {
+    let mut keep = Vec::new();
+    gpu.begin();
+    let (_, buffer) = p.raw.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("no constants at {key:?}"));
+    gpu.fill(buffer, words, &mut keep);
+    gpu.submit();
+}
+
+/// `LARP_REPL_FAR`: about a third of the pixels get a depth that puts them 70 to 90 units from
+/// the camera (their signs, the marks, are kept).
+fn far_depths(r: &mut Rng, s: &mut Scene) {
+    let (proj_a, proj_b) = s
+        .entries
+        .iter()
+        .find_map(|((table, at), view)| match view {
+            View::Raw(w) if (*table, *at) == (1, 0x80) => Some((f32::from_bits(w[2]), f32::from_bits(w[3]))),
+            _ => None,
+        })
+        .expect("the projection's constants");
+    for ((table, at), view) in &mut s.entries {
+        if let (View::Tex(depth), (0, 0x540)) = (view, (*table, *at)) {
+            for w in &mut depth.words[0] {
+                if r.chance(0.33) {
+                    let d = 1.0 + proj_b - proj_a / r.f(70.0, 90.0);
+                    *w = (*w & 0x8000_0000) | d.to_bits();
+                }
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -486,6 +666,10 @@ struct Gpu {
     views: ID3D12DescriptorHeap,
     samplers: ID3D12DescriptorHeap,
     view_size: u32,
+    /// A copy lies on the open list with no barrier behind it: no dispatch may follow in that
+    /// list (`record` refuses). On the 4080 a copy into an output could land after a fast
+    /// program's stores.
+    open_copy: std::cell::Cell<bool>,
 }
 
 fn heap_props(kind: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
@@ -538,7 +722,7 @@ impl Gpu {
                 })
                 .unwrap();
             let view_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            Gpu { device, queue, alloc, list, fence, done: 0, views, samplers, view_size }
+            Gpu { device, queue, alloc, list, fence, done: 0, views, samplers, view_size, open_copy: std::cell::Cell::new(false) }
         }
     }
 
@@ -555,6 +739,8 @@ impl Gpu {
         unsafe {
             self.list.Close().unwrap();
             self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
+            // (waited for below: whatever the list copied is there before the next list runs)
+            self.open_copy.set(false);
             self.done += 1;
             self.queue.Signal(&self.fence, self.done).unwrap();
             while self.fence.GetCompletedValue() < self.done {
@@ -585,7 +771,10 @@ impl Gpu {
 
     /// A buffer on the card holding `words` (copied in on the open list; `keep` holds the upload).
     fn buffer(&self, words: &[u32], uav: bool, keep: &mut Vec<ID3D12Resource>) -> ID3D12Resource {
-        let bytes = (words.len() as u64 * 4).max(256);
+        // A buffer that is only read may be a table's constant view bound as a root constant
+        // buffer (`LARP_ROOT_CONSTANTS=1`): the card may then read whole 256-byte rows up to the
+        // 65536 bytes a constant view can have, so it gets that room. Views keep the words' size.
+        let bytes = if uav { (words.len() as u64 * 4).max(256) } else { (words.len() as u64 * 4).max(1 << 16).next_multiple_of(256) };
         let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
         let b = self.resource(D3D12_HEAP_TYPE_DEFAULT, &buffer_desc(bytes, flags), D3D12_RESOURCE_STATE_COMMON);
         self.fill(&b, words, keep);
@@ -603,7 +792,32 @@ impl Gpu {
             up.Unmap(0, None);
             self.list.CopyBufferRegion(b, 0, &up, 0, words.len() as u64 * 4);
         }
+        self.open_copy.set(true);
+        self.settle(b);
         keep.push(up);
+    }
+
+    /// The copy into `r` (a buffer or a texture made for simultaneous access, in the common
+    /// state before the copy) is closed with a transition barrier back to the common state, so
+    /// that nothing later in the list runs beside it.
+    fn settle(&self, r: &ID3D12Resource) {
+        // SAFETY: a live resource on an open list; the borrowed pointer is not released.
+        unsafe {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(r),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                    }),
+                },
+            };
+            self.list.ResourceBarrier(&[barrier]);
+        }
+        self.open_copy.set(false);
     }
 
     fn texture(&self, t: &Tex, uav: bool, keep: &mut Vec<ID3D12Resource>) -> ID3D12Resource {
@@ -668,6 +882,8 @@ impl Gpu {
             }
             keep.push(up);
         }
+        self.open_copy.set(true);
+        self.settle(tex);
     }
 
     /// Copies a buffer or one-level texture back; returns the readback buffer and, for a
@@ -992,7 +1208,31 @@ fn record(gpu: &Gpu, t: &HostShader, root: &ID3D12RootSignature, pso: &ID3D12Pip
             };
             l.SetComputeRootShaderResourceView(at, va);
         }
-        assert!(t.root_cbvs.is_empty() && t.root_uavs.is_empty(), "root CBVs or UAVs not made by this test");
+        // The tables' constant views the translation of the combined build reads as root constant
+        // buffers (`LARP_ROOT_CONSTANTS=1`): the same bytes a root SRV of them gets, at `b<slot>`.
+        // (`root_signature` declares the root CBVs behind the root SRVs.)
+        for (at, &slot) in (1 + t.root_srvs.len() as u32..).zip(&t.root_cbvs) {
+            let d = t
+                .direct_constants
+                .iter()
+                .find(|d| d.root_slot == slot)
+                .unwrap_or_else(|| panic!("root CBV b{slot} is no table constant view's: not made by this test"));
+            let key = (d.table_param, d.entry * 32);
+            let r = &p.raw.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("no constants at {key:?}")).1;
+            assert!(r.GetDesc().Width >= u64::from(d.end).next_multiple_of(256), "the constants at {key:?} are shorter than the {} bytes read", d.end);
+            l.SetComputeRootConstantBufferView(at, r.GetGPUVirtualAddress());
+        }
+        assert!(t.root_uavs.is_empty(), "root UAVs not made by this test");
+        // No dispatch behind a copy that no barrier closed, and none beside whatever wrote before it.
+        assert!(!gpu.open_copy.get(), "a copy with no barrier behind it before a dispatch in the same list");
+        let all = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        l.ResourceBarrier(&[all]);
         for i in 0..times {
             if i > 0 {
                 let barrier = D3D12_RESOURCE_BARRIER {
@@ -1024,6 +1264,13 @@ fn run(gpu: &mut Gpu, t: &HostShader, root: &ID3D12RootSignature, pso: &ID3D12Pi
 /// The card's time for one dispatch of the placed scene: the median of `rounds` lists of `times`
 /// dispatches each, in milliseconds.
 fn time(gpu: &mut Gpu, t: &HostShader, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, s: &Scene, p: &Placed, times: u32, rounds: u32) -> f64 {
+    let mut ms = time_samples(gpu, t, root, pso, s, p, times, rounds);
+    ms.sort_by(f64::total_cmp);
+    ms[ms.len() / 2]
+}
+
+/// [`time`]'s samples: the time of a dispatch in each of `rounds` lists, in the lists' order.
+fn time_samples(gpu: &mut Gpu, t: &HostShader, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, s: &Scene, p: &Placed, times: u32, rounds: u32) -> Vec<f64> {
     // SAFETY: plain creation and queries; the readback is mapped after the GPU finished.
     unsafe {
         let mut heap: Option<ID3D12QueryHeap> = None;
@@ -1047,8 +1294,7 @@ fn time(gpu: &mut Gpu, t: &HostShader, root: &ID3D12RootSignature, pso: &ID3D12P
             ms.push((q[1] - q[0]) as f64 / freq * 1000.0 / f64::from(times));
             rb.Unmap(0, None);
         }
-        ms.sort_by(f64::total_cmp);
-        ms[ms.len() / 2]
+        ms
     }
 }
 
@@ -1091,6 +1337,7 @@ fn tiled_cascades_replacement_writes_what_the_translation_writes() {
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace").join(format!("{hash}.compute.dxil")),
         PathBuf::from,
     );
+    ncheck::made(&hash, "compute", t.root_cbvs.len(), t.root_srvs.len(), t.direct_constants.len());
     let replacement = std::fs::read(&dxil_path).unwrap_or_else(|e| panic!("{}: {e}", dxil_path.display()));
     println!("program {hash}: translation {} bytes, replacement {} ({} bytes)", t.dxil.len(), dxil_path.display(), replacement.len());
     println!("  user data {:?}", t.user_data);
@@ -1105,17 +1352,78 @@ fn tiled_cascades_replacement_writes_what_the_translation_writes() {
 
     let scenes: u64 = std::env::var("LARP_REPL_SCENES").ok().and_then(|s| s.parse().ok()).unwrap_or(48);
     let first: u64 = std::env::var("LARP_REPL_FIRST").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let plant: u32 = std::env::var("LARP_REPL_PLANT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let far = std::env::var_os("LARP_REPL_FAR").is_some();
+    let hist = std::env::var_os("LARP_REPL_HIST").is_some();
+    // The control: the replacement runs with another ambient lift than the translation, and the
+    // comparison must report it.
+    let control = std::env::var_os("LARP_REPL_CONTROL").is_some();
+    assert!(!(control && hist), "LARP_REPL_CONTROL compares; LARP_REPL_HIST does not");
+    let mut pixels_compared: u64 = 0;
+    let pixel: Option<(usize, usize)> = std::env::var("LARP_REPL_PIXEL").ok().and_then(|s| {
+        let (x, y) = s.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    let mut written = std::collections::BTreeMap::<u32, u32>::new();
     let mut bad_scenes = 0;
     let names = ["tile list (0x780)", "colors (0x7c0)", "visibility (0x7e0)"];
+    // `LARP_REPL_TILES`: tiles a side of the compared scenes (3): large scenes for differences of one sample in
+    // millions (a coordinate one rounding off shows only where it lies on a texel's edge).
+    let tiles_a_side: u32 = std::env::var("LARP_REPL_TILES").ok().and_then(|s| s.parse().ok()).unwrap_or(TILES);
     for seed in first..first + scenes {
         let mut r = Rng(seed);
-        let scene = tiled_cascades_scene(&mut r, TILES);
+        let mut scene = tiled_cascades_scene(&mut r, tiles_a_side);
+        if plant > 0 {
+            plant_edge_values(&mut Rng(seed ^ 0x51ed_270b_9f3c_4a11), &mut scene, plant > 1);
+        }
+        if far {
+            far_depths(&mut Rng(seed ^ 0x0f4a_7c15_3d2e_9b61), &mut scene);
+        }
         let placed = place(&mut gpu, &scene);
         let a = run(&mut gpu, &t, &root, &translated, &scene, &placed);
+        // For the checker (not where `LARP_REPL_HIST` compares nothing): the translation's
+        // outputs with what they held before the run, then the replacement's.
+        if !hist {
+            let before: Vec<Vec<u32>> = scene
+                .entries
+                .iter()
+                .filter_map(|(_, v)| match v {
+                    View::RwTyped(words) => Some(words.clone()),
+                    View::RwTex => Some(vec![0x7fc0_dead; (scene.side * scene.side * 4) as usize]),
+                    _ => None,
+                })
+                .collect();
+            let case = format!("seed {seed}, {tiles_a_side}x{tiles_a_side} tiles, plant {plant}, far {far}");
+            ncheck::reference(&hash, "compute", "translation", &case, Some(&before[..]), &a);
+        }
+        if control {
+            let mut other = pass_constants(&scene);
+            other[LIFT_DWORD] = if other[LIFT_DWORD] == 0.5f32.to_bits() { 0.25f32.to_bits() } else { 0.5f32.to_bits() };
+            refill_constants(&mut gpu, &placed, PASS_CONSTANTS, &other);
+        }
         let b = run(&mut gpu, &t, &root, &ours, &scene, &placed);
+        if control {
+            refill_constants(&mut gpu, &placed, PASS_CONSTANTS, &pass_constants(&scene));
+        }
+        if !hist && !control {
+            ncheck::candidate(&hash, "compute", "replacement", &b);
+        }
         // Repeat the translation: a difference between two runs of one program is the card's,
         // not the replacement's (the tile flag's read-modify-write between waves).
         let a2 = run(&mut gpu, &t, &root, &translated, &scene, &placed);
+        if let Some((x, y)) = pixel {
+            let at = (y * scene.side as usize + x) * 4;
+            for (k, name) in names.iter().enumerate().skip(1) {
+                let show = |w: &[u32]| w[at..at + 4].iter().map(|&v| format!("{v:#010x} ({:e})", f32::from_bits(v))).collect::<Vec<_>>().join(" ");
+                println!("seed {seed}: {name} ({x}, {y}): translation {}; replacement {}", show(&a[k]), show(&b[k]));
+            }
+        }
+        if hist {
+            for &w in b[1].iter().step_by(4).filter(|&&w| w != 0x7fc0_dead) {
+                *written.entry(w).or_default() += 1;
+            }
+            continue;
+        }
         // Coverage: lit, shadowed and partly shadowed pixels, colored shadows.
         let vis = &a[2];
         let (mut lit, mut dark, mut part, mut colored) = (0, 0, 0, 0);
@@ -1161,9 +1469,29 @@ fn tiled_cascades_replacement_writes_what_the_translation_writes() {
             }
         }
         println!("seed {seed}: lit {lit}, shadowed {dark}, partly {part}, colored {colored}; {diffs} words differ");
+        pixels_compared += lit + dark + part;
         if diffs > 0 {
             bad_scenes += 1;
         }
+    }
+    if hist {
+        println!("words written to the color target over {scenes} scenes ({} kinds):", written.len());
+        for (w, n) in &written {
+            println!("  {w:#010x}: {n}");
+        }
+        let any = |bit: u32| written.iter().filter(|(w, _)| *w >> bit & 1 == 1).map(|(_, n)| n).sum::<u32>();
+        println!("  pixels with bit 0..27 set: {:?}", (0..28).map(any).collect::<Vec<_>>());
+    }
+    // A run that compared nothing is no pass: the translation must have written pixels.
+    if scenes > 0 && !hist {
+        assert!(pixels_compared > 0, "the translation wrote no pixel in {scenes} scenes: nothing was compared");
+        println!("{pixels_compared} pixels of {scenes} scenes compared in both targets");
+    }
+    if control {
+        assert!(scenes > 0, "LARP_REPL_CONTROL needs scenes");
+        assert!(bad_scenes > 0, "the control: the replacement ran with another ambient lift and no scene of {scenes} differs");
+        println!("the control: {bad_scenes} of {scenes} scenes differ with the lift changed, as they must");
+        return;
     }
     assert_eq!(bad_scenes, 0, "{bad_scenes} of {scenes} scenes differ");
 
@@ -1176,8 +1504,15 @@ fn tiled_cascades_replacement_writes_what_the_translation_writes() {
         reset_outputs(&mut gpu, &scene, &placed);
         let _ = time(&mut gpu, &t, &root, &translated, &scene, &placed, 4, 2);
         let _ = time(&mut gpu, &t, &root, &ours, &scene, &placed, 4, 2);
-        let a = time(&mut gpu, &t, &root, &translated, &scene, &placed, 20, 9);
-        let b = time(&mut gpu, &t, &root, &ours, &scene, &placed, 20, 9);
+        // Nine lists of each in turn (the samples kept for the checker).
+        let (mut sa, mut sb) = (Vec::new(), Vec::new());
+        for _ in 0..9 {
+            sa.extend(time_samples(&mut gpu, &t, &root, &translated, &scene, &placed, 20, 1));
+            sb.extend(time_samples(&mut gpu, &t, &root, &ours, &scene, &placed, 20, 1));
+        }
+        let (sa, sb) = (ncheck::spread(&mut sa), ncheck::spread(&mut sb));
+        let (a, b) = (sa[0], sb[0]);
+        ncheck::timed(&hash, "compute", "replacement", &format!("{tiles}x{tiles} tiles"), u64::from(scene.groups), sb, sa, "test");
         println!("{tiles} x {tiles} tiles: translation {a:.4} ms, replacement {b:.4} ms a dispatch");
     }
 }

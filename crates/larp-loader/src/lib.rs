@@ -32,6 +32,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod lateframes;
 mod stacks;
 mod threads;
 /// Screen effects left out by title patches (`LARP_NO_AIM_VIGNETTE=1`, `LARP_NO_LENS_FLARE=1`).
@@ -54,6 +55,7 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use lateframes::{Frame as LateFrame, watch_late_frames};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule, inspect_at_dump};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;

@@ -23,6 +23,9 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Instant;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -70,6 +73,49 @@ const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
+
+/// Saves under way ([`UnderWay`]), all there were, and the longest of them in milliseconds.
+static UNDER_WAY: AtomicU64 = AtomicU64::new(0);
+static SAVES_MADE: AtomicU64 = AtomicU64::new(0);
+static LONGEST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A save under way: from the update's making until its first submit is on disk, or until it is
+/// closed without one. What the title keeps open after that is a handle, no save.
+struct UnderWay {
+    since: Instant,
+    counts: AtomicBool,
+}
+
+impl UnderWay {
+    fn begin() -> UnderWay {
+        UNDER_WAY.fetch_add(1, AcqRel);
+        SAVES_MADE.fetch_add(1, Relaxed);
+        UnderWay { since: Instant::now(), counts: AtomicBool::new(true) }
+    }
+
+    fn end(&self) {
+        if self.counts.swap(false, AcqRel) {
+            LONGEST_MS.fetch_max(self.since.elapsed().as_millis() as u64, Relaxed);
+            UNDER_WAY.fetch_sub(1, AcqRel);
+        }
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Whether the title is writing a save, or larp is putting one on disk.
+pub(crate) fn saving() -> bool {
+    UNDER_WAY.load(Acquire) != 0 || matches!(SAVES.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// How many saves this run made, and how long the longest took, in milliseconds.
+pub(crate) fn saves_made() -> (u64, u64) {
+    (SAVES_MADE.load(Relaxed), LONGEST_MS.load(Relaxed))
+}
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
@@ -382,6 +428,7 @@ struct Update {
     display: Option<String>,
     /// Blob writes (`Some`) and deletions (`None`), in order.
     changes: Vec<(String, Option<Vec<u8>>)>,
+    under_way: UnderWay,
 }
 
 /// A handle we gave out.
@@ -462,6 +509,12 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let hr = self.put_on_disk();
+        self.under_way.end();
+        hr
+    }
+
+    fn put_on_disk(&self) -> HRESULT {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -543,8 +596,14 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
     let update = Update { dir: dir.clone(), name: "test".into(), display: None,
-        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))], under_way: UnderWay::begin() };
+    // A save counts from its making until its first submit, and only once.
+    let counted = |u: &Update| u.under_way.counts.load(Acquire);
+    assert!(counted(&update) && saving());
     assert_eq!(update.submit(), S_OK);
+    assert!(!counted(&update));
+    let made = saves_made().0;
+    assert!(made >= 1);
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
@@ -967,6 +1026,9 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     put(
         out,
         give(Update {
@@ -974,6 +1036,7 @@ extern "system" fn create_update(
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
+            under_way: UnderWay::begin(),
         }),
     )
 }

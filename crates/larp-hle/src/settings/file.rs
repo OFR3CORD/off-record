@@ -237,7 +237,22 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Anisotropic filtering at least this strong on the game's filtering samplers (sharper roads and\n\
+         ; decals at steep angles); point, minimum/maximum and mip-less samplers are kept as they are.\n\
+         ; Values: default (the game's own), 2, 4, 8, 16. Takes effect at the next start. LARP_ANISO wins over it.\n\
+         anisotropic_filtering = default\n\
+         \n\
+         ; Ray-traced sun shadow rays. How many rays each pixel of the ray-traced sun shadows traces: 1 is the\n\
+         ; console's own and the lightest on the graphics card; 2 and 4 calm the grain at shadow edges and cost more.\n\
+         ; Values: default, 1, 2, 4. Takes effect at the next start. LARP_SUN_RAYS and the menu's row win over it.\n\
+         rt_sun_shadow_rays = default\n\
+         \n\
+         ; Fuller ray-traced reflections. The console takes light from a window's or a lamp's reflection to keep\n\
+         ; its few rays from sparkling; full averages more of them, so the reflection keeps its light.\n\
+         ; Values: default (the console's), full. Takes effect at the next start. LARP_RT_REFLECTIONS and the menu's On win over it.\n\
+         rt_reflections = default\n",
     );
     out
 }

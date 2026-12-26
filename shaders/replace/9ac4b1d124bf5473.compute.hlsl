@@ -47,8 +47,8 @@
 // - Floats. Nothing changed: the translation handles NaN and infinity around no min, max or conversion here. What
 //   stays, and why: the select before each min and max (`v_min_f32` at 0x34c, 0x1280, 0x1eac, 0x281c; `v_max_f32` at
 //   0x2ca8, 0x2d60, 0x2e1c, 0x2ebc) takes the console's sign of a zero where both operands are zero, not a NaN or an
-//   infinity; the conversions to integers are plain casts; the conversion of the stored t to a 16-bit float, in integer
-//   arithmetic (`v_cvt_f16_f32` of v24 at 0x3550), rounds as the console does, and its input can be infinite (t max
+//   infinity; the conversions to integers are plain casts; the conversion of the stored t to a 16-bit float, float16_t()
+//   (`v_cvt_f16_f32` of v24 at 0x3550), rounds as the console does for every input but a NaN, and its input can be infinite (t max
 //   is made from the title's data, 1 / a count it loads); the tests of the origin and direction for NaN before
 //   each TraceRayInline are the query's guard, and the listing does not show every ray component ordered and t min
 //   <= t max; the legacy multiplies (89 `v_mul_legacy_f32` in the listing; here a select of 0 where an operand is 0)
@@ -1089,10 +1089,24 @@ void comp_main()
                                     uint _1190;
                                     uint _1191;
                                     uint _1192;
+                                    _1184 = false;
+                                    _1185 = 0.0f;
+                                    _1186 = false;
+                                    _1187 = 0.0f;
+                                    _1188 = 0.0f;
+                                    _1189 = 0u;
+                                    _1190 = 0u;
+                                    _1191 = 0u;
+                                    _1192 = 0u;
                                     if (_1147)
                                     {
-                                        uint _1171 = _1116.CommittedStatus();
                                         float _1173 = _1116.CommittedRayT();
+                                        _1184 = _1116.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        _1185 = _1173;
+                                    }
+                                    [branch]
+                                    if (_1184)
+                                    {
                                         bool _1174 = _1116.CommittedTriangleFrontFace();
                                         float2 _1175 = _1116.CommittedTriangleBarycentrics();
                                         float2 _1177 = _1116.CommittedTriangleBarycentrics();
@@ -1100,8 +1114,6 @@ void comp_main()
                                         uint _1180 = _1116.CommittedInstanceIndex();
                                         uint _1181 = _1116.CommittedGeometryIndex();
                                         uint _1183 = _1116.CommittedPrimitiveIndex();
-                                        _1184 = _1171 == 1u;
-                                        _1185 = _1173;
                                         _1186 = _1174;
                                         _1187 = _1175.x;
                                         _1188 = _1177.y;
@@ -1109,18 +1121,6 @@ void comp_main()
                                         _1190 = _1180;
                                         _1191 = _1181 << 8u;
                                         _1192 = _1183;
-                                    }
-                                    else
-                                    {
-                                        _1184 = false;
-                                        _1185 = 0.0f;
-                                        _1186 = false;
-                                        _1187 = 0.0f;
-                                        _1188 = 0.0f;
-                                        _1189 = 0u;
-                                        _1190 = 0u;
-                                        _1191 = 0u;
-                                        _1192 = 0u;
                                     }
                                     uint _1198 = _1184 ? _1191 : 0u;
                                     uint _1202 = uint(_1184);

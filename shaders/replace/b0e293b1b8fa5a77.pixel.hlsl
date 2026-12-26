@@ -75,6 +75,11 @@
 //   were compared part for part with the translation's and match.
 
 #include "view_heap_layout.hlsli"
+#include "table_constants.hlsli"
+// The constant views the program's translation reads through root SRVs of its own, read so in the direct form
+// (tools/direct_views.py; register, root parameter of the table, entry, end of the bytes read).
+LARP_DIRECT_VIEW(128, 2, 0, 288);
+LARP_DIRECT_VIEW(129, 1, 13, 208);
 
 static uint _723;
 static bool _3540;
@@ -197,11 +202,11 @@ void frag_main()
     uint _278 = _271 + _204;
     uint _313 = (f32tof16(asfloat(_261)) & 65535u);
     uint _316 = asuint(TEXCOORD_4.w);
-    uint _326 = _24.Load(min((((_75 + 416u) >> 5u) << 2u), 2147483584u));
+    uint _326 = LARP_DIRECT_WORD(129, _24.Load(min((((_75 + 416u) >> 5u) << 2u), 2147483584u)));
     bool _328 = (_326 >> 31u) != 0u;
     uint _332 = min((_328 ? HEAP_VIEW_SLOT : _326), NULL_SLOT);
     uint _338 = min(((_328 ? (_326 << 4u) : 0u) + 192u), 2147483584u) >> 2u;
-    float3 _349 = asfloat(heap_bab(_332).Load3((_338) << 2u));
+    float3 _349 = asfloat(LARP_DIRECT_OR(129, heap_bab(_332)).Load3((_338) << 2u));
     float _350 = _349.x;
     float _351 = _349.y;
     uint _385 = asuint(TEXCOORD_1.x);
@@ -261,12 +266,12 @@ void frag_main()
     uint _691 = 80u + _586;
     precise float _700 = gl_FragCoord.y + gl_FragCoord.y;
     precise float _701 = gl_FragCoord.x + gl_FragCoord.x;
-    uint _710 = _24.Load(min(((_74.z >> 5u) << 2u), 2147483584u));
+    uint _710 = LARP_DIRECT_WORD(128, _24.Load(min(((_74.z >> 5u) << 2u), 2147483584u)));
     bool _712 = (_710 >> 31u) != 0u;
     uint _715 = _712 ? (_710 << 4u) : 0u;
     uint _716 = min((_712 ? HEAP_VIEW_SLOT : _710), NULL_SLOT);
     uint _722 = min((_715 + 144u), 2147483584u) >> 2u;
-    float4 _731 = asfloat(uint4(_723, _723, heap_bab(_716).Load4((_722) << 2u).zw));
+    float4 _731 = asfloat(uint4(_723, _723, LARP_DIRECT_OR(128, heap_bab(_716)).Load4((_722) << 2u).zw));
     float _733 = _731.w;
     float2 _735 = spvUnpackHalf2x16(_165 & 65535u);
     float _736 = _735.x;
@@ -347,15 +352,15 @@ void frag_main()
     uint _1128 = heap_bab(_190).Load(min(((_262 < _204) ? _86 : _262), 2147483584u)) << 5u;
     precise float _1135 = (-0.0f) - _731.z;
     float _1143 = rsqrt(mad(_517, _517, mad(_511, _511, mad(_463, _463, 0.0f))));
-    float2 _1154 = asfloat(uint2(_723, heap_bab(_716).Load(((min((_715 + 112u), 2147483584u) >> 2u) + 1u) << 2u)));
+    float2 _1154 = asfloat(uint2(_723, LARP_DIRECT_OR(128, heap_bab(_716)).Load(((min((_715 + 112u), 2147483584u) >> 2u) + 1u) << 2u)));
     float _1155 = _1154.y;
     uint _1159 = min((_715 + 208u), 2147483584u) >> 2u;
-    float4 _1170 = asfloat(uint4(_723, heap_bab(_716).Load4((_1159) << 2u).yzw));
+    float4 _1170 = asfloat(uint4(_723, LARP_DIRECT_OR(128, heap_bab(_716)).Load4((_1159) << 2u).yzw));
     float _1171 = _1170.y;
     float _1172 = _1170.z;
     float _1173 = _1170.w;
     uint _1176 = min((_715 + 224u), 2147483584u) >> 2u;
-    float4 _1189 = asfloat(heap_bab(_716).Load4((_1176) << 2u));
+    float4 _1189 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load4((_1176) << 2u));
     float _1190 = _1189.x;
     float _1191 = rsqrt(mad(_514, _514, mad(_525, _525, _1121)));
     uint _1198 = min(67u, 2047u);
@@ -364,13 +369,13 @@ void frag_main()
     float _1207 = _1204.y;
     float _1208 = _1204.z;
     uint _1211 = min((_715 + 80u), 2147483584u) >> 2u;
-    float4 _1224 = asfloat(heap_bab(_716).Load4((_1211) << 2u));
+    float4 _1224 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load4((_1211) << 2u));
     float _1229 = _1189.y;
     float _1232 = _1189.w;
     uint _1237 = min((_715 + 240u), 2147483584u) >> 2u;
-    float3 _1247 = asfloat(heap_bab(_716).Load3((_1237) << 2u));
+    float3 _1247 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load3((_1237) << 2u));
     float _1251 = rsqrt(mad(_736, _736, mad(_522, _522, mad(_502, _502, 0.0f))));
-    precise float _1253 = asfloat(heap_bab(_716).Load(min((_715 + 96u), 2147483584u))) + clamp(((asuint(_1135) & 2147483647u) == 0u) ? _1135 : max(_1135, _1135), 0.0f, 1.0f);
+    precise float _1253 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load(min((_715 + 96u), 2147483584u))) + clamp(((asuint(_1135) & 2147483647u) == 0u) ? _1135 : max(_1135, _1135), 0.0f, 1.0f);
     uint _1255 = asuint(clamp(_1253, 0.0f, 1.0f));
     precise float _1258 = _1191 * _525;
     bool _1259 = _1191 == 0.0f;
@@ -441,7 +446,7 @@ void frag_main()
         else
         {
             uint _1382 = min((_715 + 272u), 2147483584u) >> 2u;
-            float3 _1392 = asfloat(heap_bab(_716).Load3((_1382) << 2u));
+            float3 _1392 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load3((_1382) << 2u));
             uint _1401 = (uint((_1207 == 0.0f) ? 0.0f : _1317) << 1u) & 31u;
             _1415 = asuint(float((((((asuint(_1392.y) >> _1401) & 3u) << 2u) | ((asuint(_1392.x) >> _1401) & 3u)) | (((asuint(_1392.z) >> _1401) & 3u) << 4u)) & 255u));
         }
@@ -537,11 +542,11 @@ void frag_main()
     precise float _1616 = 1.0f - _1208;
     precise float _1617 = _1616 * 2.0f;
     uint _1620 = min((_715 + 160u), 2147483584u) >> 2u;
-    float3 _1630 = asfloat(heap_bab(_716).Load3((_1620) << 2u));
+    float3 _1630 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load3((_1620) << 2u));
     float _1631 = _1630.x;
     float _1632 = _1630.y;
     float _1633 = _1630.z;
-    float3 _1642 = asfloat(uint3(_723, _723, heap_bab(_716).Load(((min((_715 + 256u), 2147483584u) >> 2u) + 2u) << 2u)));
+    float3 _1642 = asfloat(uint3(_723, _723, LARP_DIRECT_OR(128, heap_bab(_716)).Load(((min((_715 + 256u), 2147483584u) >> 2u) + 2u) << 2u)));
     float _1643 = _1642.z;
     float _1644 = asfloat(_1614);
     bool _1653 = (_1155 < 1.0f) || (_1155 > 1.0f);
@@ -670,10 +675,10 @@ void frag_main()
     float _1953 = (-0.0f) - _1695;
     float _1954 = mad(_1946, _1695, _1953);
     uint _1957 = min((_715 + 32u), 2147483584u) >> 2u;
-    float2 _1964 = asfloat(heap_bab(_716).Load2((_1957) << 2u));
+    float2 _1964 = asfloat(LARP_DIRECT_OR(128, heap_bab(_716)).Load2((_1957) << 2u));
     float _1965 = _1964.x;
     float _1966 = _1964.y;
-    float4 _1975 = asfloat(uint4(_723, _723, _723, heap_bab(_716).Load(((min((_715 + 64u), 2147483584u) >> 2u) + 3u) << 2u)));
+    float4 _1975 = asfloat(uint4(_723, _723, _723, LARP_DIRECT_OR(128, heap_bab(_716)).Load(((min((_715 + 64u), 2147483584u) >> 2u) + 3u) << 2u)));
     float _1976 = _1975.w;
     precise float _1977 = (-0.4941176474094390869140625f) + _1208;
     float4 _1996 = heap_tex2d(min(_24.Load(min((((_170 + 3136u) >> 5u) << 2u), 2147483584u)), NULL_SLOT)).SampleLevel(heap_sampler(min(66u, 2047u)), float2(mad(_791, _1850, 0.5f), mad(_791, _1851, 0.5f)), 0.0f);
@@ -845,7 +850,7 @@ void frag_main()
         _2381 = _2375;
         _2382 = 0.0f < _2377;
     }
-    float2 _2391 = asfloat(uint2(_723, heap_bab(_716).Load(((min((_715 + 128u), 2147483584u) >> 2u) + 1u) << 2u)));
+    float2 _2391 = asfloat(uint2(_723, LARP_DIRECT_OR(128, heap_bab(_716)).Load(((min((_715 + 128u), 2147483584u) >> 2u) + 1u) << 2u)));
     float _2392 = _2391.y;
     uint _2393 = uint(_2382);
     bool _2394 = IsHelperLane();

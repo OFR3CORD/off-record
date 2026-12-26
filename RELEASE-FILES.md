@@ -18,8 +18,7 @@ models from there by name:
 | `dlss\nvngx_dlssd.dll` | DLSS Ray Reconstruction (`LARP_RR=1`); without it NGX uses the driver's copy | `crates/larp-gpu/src/dlss.rs` `DLSSD_MODEL` |
 
 These are NVIDIA's redistributable DLSS SDK binaries (DLSS SDK, `lib/Windows_x86_64/rel/`), shipped under
-the NVIDIA DLSS SDK licence. No DLSS 5 / neural-rendering library (`nvngx_dlssnr.dll`) is shipped or
-used.
+the NVIDIA DLSS SDK licence. No other NGX model is shipped or used.
 
 ## NVIDIA Streamline, folder `streamline\`
 
@@ -54,7 +53,7 @@ them Windows' own runtime is used.
 
 | File | Role |
 |---|---|
-| `SDL3.dll` | DualShock 4 and DualSense pads (`crates/larp-hle/src/modules/gameinput/sdl.rs`; `LARP_SDL_PATH` overrides) |
+| `SDL3.dll` | Switch Pro, 8BitDo and generic pads (`crates/larp-hle/src/modules/gameinput/sdl.rs`; `LARP_SDL_PATH` overrides) |
 | `LICENSE-SDL3.txt` | Its zlib licence |
 
 The official `SDL3-3.4.22-win32-x64.zip` from the libsdl-org/SDL GitHub release. SDL does not code-sign it, so the

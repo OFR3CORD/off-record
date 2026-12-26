@@ -361,9 +361,19 @@ groupshared float3 lane_turned[64]; // v19, v20, v18 after 0x2e68
 groupshared uint3 lane_key[64];     // v8, v11, v9: the view, the mask set, the decal part
 groupshared uint lane_flags[64];
 
+// DECAL_IDLE_ZERO 1: a neighbour of the quad that is not in EXEC at a ds_swizzle gives 0, as the
+// ISA has the instruction (thread_valid ? data : 0). 0: its own value where it has one, else the
+// reading thread's.
+#ifndef DECAL_IDLE_ZERO
+#define DECAL_IDLE_ZERO 0
+#endif
 float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? lane_pos[j] : own; }
 float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? lane_view[j] : own; }
+#if DECAL_IDLE_ZERO
+float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? lane_turned[j] : 0.0f; }
+#else
 float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? lane_turned[j] : own; }
+#endif
 
 uint word_of(uint4 m, uint w) { return w == 3u ? m.w : w == 2u ? m.z : w == 1u ? m.y : m.x; }
 
@@ -510,6 +520,23 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     // 0x1ef8: the box test, per lane.
     precise float d2 = box_d2(bxs, p.pos);
     if (!(1.0f > d2)) return;
+
+#if DECAL_IDLE_ZERO
+    // The quad's neighbours in EXEC here: in the loop and in this decal's box (0x1ef8).
+    {
+        bool3 there;
+        [unroll] for (uint n = 0u; n < 3u; n++)
+            there[n] = quad_live(p.quad + n) && 1.0f > box_d2(bxs, lane_pos[p.quad + n]);
+        precise float3 q0 = there.x ? lane_pos[p.quad] : 0.0f;
+        precise float3 pdx = ((there.y ? lane_pos[p.quad + 1u] : 0.0f) - q0) + p.pos;
+        precise float3 pdy = ((there.z ? lane_pos[p.quad + 2u] : 0.0f) - q0) + p.pos;
+        p.pdx = pdx; p.pdy = pdy;
+        precise float3 w0 = there.x ? lane_view[p.quad] : 0.0f;
+        precise float3 qdx = (there.y ? lane_view[p.quad + 1u] : 0.0f) - w0;
+        precise float3 qdy = (there.z ? lane_view[p.quad + 2u] : 0.0f) - w0;
+        p.qdx = qdx; p.qdy = qdy;
+    }
+#endif
 
     // 0x1f00-0x2110: the projection, u, v and their changes to the quad's neighbours.
     uint mat = ld(s_decals, dr + 0x90u + P);                      // s36

@@ -108,50 +108,38 @@ bool sun_note_front(bool front)
 ByteAddressBuffer sun_leaf_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> sun_leaf_tex(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
-// A byte offset through the raw view at view heap slot `slot`: plus the bytes the view begins before the
-// console's (t253), except where the sum passes 2^32 (shifted() of trace_shadow_rays.hlsli).
-uint sun_leaf_at(uint slot, uint off)
+// raw_window (descriptor/host.rs) starts a raw view 0, 4, 8 or 12 bytes
+// before the data. Add that shift once per view. The slots are already
+// bounded by NULL_SLOT or TITLE_LIMIT. Only the primitive and index list
+// offsets can reach the translation's cap. Clamp those before shifting.
+uint sun_leaf_shift(uint slot)
 {
-    uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4);
-    uint b = off + s;
-    return b < s ? off : b;
+    return view_shifts.Load(slot * 4u);
 }
 
-// The dword that holds byte `off` of the raw view at `slot`, bounded as the translation bounds it. The
-// slot is a lane's own (a record names it): indexed per lane.
-uint sun_leaf_word(uint slot, uint off)
-{
-    return sun_leaf_raw(NonUniformResourceIndex(slot)).Load<uint>(sun_leaf_at(slot, (min(off, 2147483584u) >> 2u) * 4));
-}
-
-// The same of the records R, whose slot is the pass's, one for every lane.
-uint sun_leaf_record(uint records, uint off)
-{
-    return sun_leaf_raw(records).Load<uint>(sun_leaf_at(records, (min(off, 2147483584u) >> 2u) * 4));
-}
-
-// A view heap slot from a record's word: its low 27 bits, kept inside the title's slots.
 uint sun_leaf_slot(uint word)
 {
-    return min(min(((word << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+    return min(word & 0x07ffffffu, TITLE_LIMIT);
 }
 
-// One of the 16-bit vertex numbers of a cluster's list, at byte `at` of the buffer at `slot`.
-uint sun_leaf_vertex(uint slot, uint at)
+// One of the cluster's 16-bit indices. Keep the original sign-bit mask,
+// dword alignment and half selection even for a wrapped list offset.
+uint sun_leaf_vertex(ByteAddressBuffer geometry, uint shift, uint at)
 {
-    uint w = sun_leaf_word(slot, 2147483644u & at);
+    uint w = geometry.Load(shift + min(at & 0x7ffffffcu, 2147483584u));
     return (1u == (1u & (at >> 1u))) ? (w >> 16u) : (65535u & w);
 }
 
-// The UV of the vertex at byte `at` of the UV buffer at `slot`: two floats, or two signed 16-bit fractions
-// (not below -1) times `scale`.
-float2 sun_leaf_uv(uint slot, uint at, bool floats, float scale)
+// Each vertex is 16 bits, stride <= 60, first <= 0x1fffffc. Both dwords
+// of a float pair are aligned and well below the cap. For packed UVs
+// fetch just the original single dword and preserve the precise decode.
+float2 sun_leaf_uv(ByteAddressBuffer uvs, uint at, bool floats, float scale)
 {
-    uint w = sun_leaf_word(slot, at);
     if (floats)
     {
-        return asfloat(uint2(w, sun_leaf_word(slot, ((min(at, 2147483584u) >> 2u) + 1u) * 4)));
+        return asfloat(uvs.Load2(at));
     }
+    uint w = uvs.Load(at);
     precise float x = float(int(uint(int((w & 65535u) << 16u) >> int(16u)))) / 32767.0f;
     precise float y = float(int(uint(int(((w >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
     precise float u = scale * max(x, -1.0f);
@@ -167,8 +155,12 @@ float2 sun_leaf_uv(uint slot, uint at, bool floats, float scale)
 // what differs from the local lights' test.
 bool sun_alpha_commits(bool whole, uint records, uint at, uint primitive, float2 bary, SamplerState s)
 {
-    uint kinds = sun_leaf_record(records, at);
-    float threshold = asfloat(sun_leaf_record(records, at + 84u));
+    // All sites use 116 * (geometry's low 24 bits + contribution's low
+    // 14 bits), so even the last field at +84 is below 2147483584.
+    ByteAddressBuffer material = sun_leaf_raw(records);
+    uint recordAt = at + sun_leaf_shift(records);
+    uint kinds = material.Load(recordAt);
+    float threshold = asfloat(material.Load(recordAt + 84u));
     if ((0u != (245760u & kinds)) || !(0.0f < threshold))
     {
         return whole;
@@ -181,29 +173,32 @@ bool sun_alpha_commits(bool whole, uint records, uint at, uint primitive, float2
     }
     // The triangle's vertices: the primitive's word p of the buffer at R[r] +12, whose cluster header
     // (two dwords at 12 + (p >> 17 & 0x7FF0)) places the cluster's list of 16-bit vertex numbers.
-    uint geometry = sun_leaf_slot(sun_leaf_record(records, at + 12u));
-    uint head0 = sun_leaf_word(geometry, 0u);
-    uint head1 = sun_leaf_word(geometry, 4u);
-    uint words = ((head0 << 4u) & 2097136u) | 12u;
-    uint p = sun_leaf_word(geometry, (primitive << 2u) + words);
+    uint2 streams = material.Load2(recordAt + 12u);
+    uint geomSlot = sun_leaf_slot(streams.x);
+    ByteAddressBuffer geometry = sun_leaf_raw(NonUniformResourceIndex(geomSlot));
+    uint geomShift = sun_leaf_shift(geomSlot);
+    uint2 head = geometry.Load2(geomShift);
+    uint words = ((head.x << 4u) & 2097136u) | 12u;
+    uint p = geometry.Load(geomShift + min((primitive << 2u) + words, 2147483584u));
     uint cluster = 12u + (32752u & (p >> 17u));
-    uint cluster0 = sun_leaf_word(geometry, cluster);
-    uint cluster1 = sun_leaf_word(geometry, cluster + 4u);
-    uint list = (words + (head1 << 2u)) + ((((cluster0 << 2u) & 65536u) | (65535u & cluster1)) << 1u);
-    uint corner0 = sun_leaf_vertex(geometry, list + (254u & (p << 1u)));
-    uint corner1 = sun_leaf_vertex(geometry, list + (254u & (p >> 6u)));
-    uint corner2 = sun_leaf_vertex(geometry, list + (254u & (p >> 13u)));
-    bool swapped = 1u == (1u & (sun_leaf_record(records, at + 4u) >> 6u));
+    uint2 pair = geometry.Load2(geomShift + cluster);
+    uint list = (words + (head.y << 2u)) + ((((pair.x << 2u) & 65536u) | (65535u & pair.y)) << 1u);
+    uint corner0 = sun_leaf_vertex(geometry, geomShift, list + (254u & (p << 1u)));
+    uint corner1 = sun_leaf_vertex(geometry, geomShift, list + (254u & (p >> 6u)));
+    uint corner2 = sun_leaf_vertex(geometry, geomShift, list + (254u & (p >> 13u)));
+    bool swapped = 1u == (1u & (material.Load(recordAt + 4u) >> 6u));
     // Their UVs: the stream word of the buffer at R[r] +16.
-    uint uvs = sun_leaf_slot(sun_leaf_record(records, at + 16u));
-    uint stream = sun_leaf_word(uvs, 12u);
+    uint uvSlot = sun_leaf_slot(streams.y);
+    ByteAddressBuffer uvs = sun_leaf_raw(NonUniformResourceIndex(uvSlot));
+    uint uvShift = sun_leaf_shift(uvSlot);
+    uint stream = uvs.Load(uvShift + 12u);
     bool floats = 2u == (15u & stream);
-    uint stride = ((60u & (stream >> 3u)) << 8u) >> 8u;
-    uint first = 33554428u & (stream >> 7u);
-    float scale = floats ? 0.0f : asfloat(sun_leaf_word(uvs, 124u));
-    float2 uv0 = sun_leaf_uv(uvs, ((((swapped ? corner2 : corner0) << 8u) >> 8u) * stride) + first, floats, scale);
-    float2 uv1 = sun_leaf_uv(uvs, (stride * ((corner1 << 8u) >> 8u)) + first, floats, scale);
-    float2 uv2 = sun_leaf_uv(uvs, (stride * (((swapped ? corner0 : corner2) << 8u) >> 8u)) + first, floats, scale);
+    uint stride = 60u & (stream >> 3u);
+    uint first = uvShift + (33554428u & (stream >> 7u));
+    float scale = floats ? 0.0f : asfloat(uvs.Load(uvShift + 124u));
+    float2 uv0 = sun_leaf_uv(uvs, (swapped ? corner2 : corner0) * stride + first, floats, scale);
+    float2 uv1 = sun_leaf_uv(uvs, corner1 * stride + first, floats, scale);
+    float2 uv2 = sun_leaf_uv(uvs, (swapped ? corner0 : corner2) * stride + first, floats, scale);
     // The candidate's UV (the weights 1 - I - J, I, J), through the record's scale and offset.
     precise float w1 = 1.0f - bary.x;
     precise float w0 = w1 - bary.y;
@@ -211,10 +206,10 @@ bool sun_alpha_commits(bool whole, uint records, uint at, uint primitive, float2
     precise float v01 = (w0 * uv0.y) + (bary.x * uv1.y);
     precise float u = (bary.y * uv2.x) + u01;
     precise float v = (bary.y * uv2.y) + v01;
-    float4 fit = asfloat(uint4(sun_leaf_record(records, at + 68u), sun_leaf_record(records, at + 72u), sun_leaf_record(records, at + 76u), sun_leaf_record(records, at + 80u)));
+    float4 fit = asfloat(material.Load4(recordAt + 68u));
     precise float tu = (fit.x * u) + fit.z;
     precise float tv = (fit.y * v) + fit.w;
-    uint image = sun_leaf_slot(sun_leaf_record(records, at + 52u));
+    uint image = sun_leaf_slot(material.Load(recordAt + 52u));
     // The local lights' sampler repeats the texture (07c93bfb77fecebb.compute.interface: the address bits
     // of s0's first word are 0). What the body's sampler does outside 0..1 is not read, so the UV is taken
     // into 0..1 here.

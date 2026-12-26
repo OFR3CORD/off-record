@@ -40,7 +40,8 @@
 //! 30-second memory line (`crate::hostmem`). `LARP_HAZARD_CHECK=0` turns
 //! it all off, except the counts of the fix's waits ([`settled`]), which
 //! are taken whenever the fix runs (`LARP_OPEN_LOCK_WAIT_US=0` turns it
-//! off).
+//! off), and those of the sends made without the wait
+//! (`LARP_OPEN_LOCK_LATE`, [`open_send`], [`open_send_closed`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -63,7 +64,8 @@ const KINDS: usize = 4;
 const WORDS: [&str; KINDS] = [
     "the title opened a write lock over a write-combined buffer a submission still on the card reads",
     "the title opened a write lock on a buffer object a submission still on the card reads",
-    "a submission went to the card reading a buffer object whose write lock is still open (half-written bytes)",
+    "a list read a buffer object under a write lock still open when its submission was taken (what went up, the \
+     close's bytes or the bytes as they were, is counted on the hazard line)",
     "a root view of the engine's size reaches from one write-combined buffer into another",
 ];
 
@@ -89,7 +91,101 @@ static NO_OVERWRITE: AtomicU64 = AtomicU64::new(0);
 static SETTLED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Reads under open locks whose bytes still went up with the lock open,
 /// since the last line, by why ([`OPEN_WORDS`]).
-static STILL_OPEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static STILL_OPEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Sends not waited for (`LARP_OPEN_LOCK_LATE`, `crate::bufobj::open_send`),
+/// since the last line: made in the object's send memory, left to the close
+/// that came meanwhile, sent as before because the memory was another
+/// lock's for a submission on the card, sent as before for want of memory;
+/// then their closes: those that wrote over the send while its submission
+/// was on the card, those that came after it had finished, and those that
+/// came with another lock open on the object.
+static OPEN_SENDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's sends not waited for are counted: only the
+    /// line's own test's (the others' models run beside it).
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the caller's sends not waited for are counted (always, but in
+/// the tests).
+fn counted() -> bool {
+    #[cfg(test)]
+    return COUNTED.with(|c| c.get());
+    #[cfg(not(test))]
+    true
+}
+
+/// What came of a send not waited for (counted for the line).
+pub(crate) fn open_send(sent: crate::bufobj::OpenSent) {
+    use crate::bufobj::OpenSent;
+    if !counted() {
+        return;
+    }
+    let i = match sent {
+        OpenSent::Sent => 0,
+        OpenSent::Closed => 1,
+        OpenSent::Busy => 2,
+        OpenSent::NoMemory => 3,
+    };
+    OPEN_SENDS[i].fetch_add(1, Relaxed);
+}
+
+/// The close of a lock a send was made under and not waited for came, and
+/// did `how` for it (counted for the line).
+pub(crate) fn open_send_closed(how: crate::bufobj::Late) {
+    use crate::bufobj::Late;
+    if !counted() {
+        return;
+    }
+    let i = match how {
+        Late::InTime => 4,
+        Late::Finished => 5,
+        Late::OtherLock => 6,
+    };
+    OPEN_SENDS[i].fetch_add(1, Relaxed);
+}
+
+/// Bytes of title memory copied for the sends not waited for (at the
+/// submission and by the closes that wrote over them) and the microseconds
+/// it took, since the last line: what the switch costs where the wait cost
+/// its time.
+static OPEN_SEND_COPIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `bytes` of an object were copied for a send not waited for, in `took`.
+pub(crate) fn open_send_copied(bytes: u64, took: std::time::Duration) {
+    if !counted() {
+        return;
+    }
+    OPEN_SEND_COPIED[0].fetch_add(bytes, Relaxed);
+    OPEN_SEND_COPIED[1].fetch_add(took.as_micros() as u64, Relaxed);
+}
+
+/// The part of the line of the sends not waited for, taken; `None` when
+/// nothing was counted.
+fn open_sends_line() -> Option<String> {
+    let n = OPEN_SENDS.each_ref().map(|c| c.swap(0, Relaxed));
+    let copied = OPEN_SEND_COPIED.each_ref().map(|c| c.swap(0, Relaxed));
+    if n.iter().all(|&n| n == 0) {
+        return None;
+    }
+    Some(format!(
+        "sends not waited for {} (their closes wrote over them while the submission was on the card {}, came after \
+         it had finished {}, came with another lock open {}; the lock closed while the send was made {}, sent as \
+         before: the memory another lock's {}, no memory {}; {:.1} MB copied for them in {:.1} ms)",
+        n[0],
+        n[4],
+        n[5],
+        n[6],
+        n[1],
+        n[2],
+        n[3],
+        copied[0] as f64 / 1048576.0,
+        copied[1] as f64 / 1e3
+    ))
+}
 
 /// Since the last line: submissions whose lists' locks had closed (their
 /// closes queued the bytes) while a later write lock on the object was open
@@ -141,12 +237,13 @@ fn late_line() -> Option<String> {
     ))
 }
 
-const OPEN_WORDS: [&str; 5] = [
+const OPEN_WORDS: [&str; 6] = [
     "timed out",
     "the wait used up",
     "opened by the submitting thread",
     "late closer left out",
     "wait off",
+    "not waited for",
 ];
 
 /// What became of the wait for an open lock's close before a submission's
@@ -168,6 +265,7 @@ pub(crate) fn settled(how: crate::bufobj::Settled) {
         Settled::OwnThread => 2,
         Settled::Skipped => 3,
         Settled::Off => 4,
+        Settled::Late => 5,
     };
     STILL_OPEN[open].fetch_add(1, Relaxed);
 }
@@ -212,6 +310,25 @@ pub(crate) fn hit(kind: Kind, details: impl FnOnce() -> String) {
         return;
     }
     let (started, finished) = crate::host::submissions();
+    // The title's reuse of its rings and double buffers, harmless here
+    // (the module's text): counted on the line, its hits said for a
+    // debugging run only. As warnings, 33 lines of every session stood
+    // beside the real ones.
+    if !warned(kind) {
+        tracing::debug!(
+            target: "larp_gpu::hazard",
+            submitted = started,
+            landed = finished,
+            frame = crate::frame::current(),
+            title = %title_frames(),
+            "hazard {}/{}: {}: {}",
+            n + 1,
+            LINES,
+            WORDS[kind as usize],
+            details()
+        );
+        return;
+    }
     tracing::warn!(
         target: "larp_gpu::hazard",
         submitted = started,
@@ -232,6 +349,12 @@ pub(crate) fn hit(kind: Kind, details: impl FnOnce() -> String) {
             LINES
         );
     }
+}
+
+/// Whether a hit of `kind` is said as a warning: every kind but the one
+/// read as the title's normal reuse of its buffers ([`Kind::ObjectLockOverRead`]).
+fn warned(kind: Kind) -> bool {
+    kind != Kind::ObjectLockOverRead
 }
 
 /// The calling thread's nearest frames outside our executable (the
@@ -314,7 +437,13 @@ pub(crate) fn line() -> Option<String> {
     let no_overwrite = NO_OVERWRITE.swap(0, Relaxed);
     let settled = settled_line();
     let late = late_line();
-    if since.iter().all(|&n| n == 0) && no_overwrite == 0 && settled.is_none() && late.is_none() {
+    let open_sends = open_sends_line();
+    if since.iter().all(|&n| n == 0)
+        && no_overwrite == 0
+        && settled.is_none()
+        && late.is_none()
+        && open_sends.is_none()
+    {
         return None;
     }
     let parts: Vec<String> = since
@@ -324,15 +453,28 @@ pub(crate) fn line() -> Option<String> {
         .map(|((n, t), s)| format!("{s} {n} ({} in all)", t.load(Relaxed)))
         .collect();
     Some(format!(
-        "{}; no-overwrite locks over read ranges {no_overwrite} (not said){}{}",
+        "{}; no-overwrite locks over read ranges {no_overwrite} (not said){}{}{}",
         parts.join(", "),
         settled.map_or(String::new(), |s| format!("; {s}")),
-        late.map_or(String::new(), |s| format!("; {s}"))
+        late.map_or(String::new(), |s| format!("; {s}")),
+        open_sends.map_or(String::new(), |s| format!("; {s}"))
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    /// The lock over an object a submission reads is the title's normal
+    /// reuse (read 12-08, again 12-25: nothing goes to the card at a lock's
+    /// opening); the other kinds are faults and stay warnings.
+    #[test]
+    fn only_the_harmless_kind_is_not_said_as_a_warning() {
+        use super::{Kind, warned};
+        assert!(!warned(Kind::ObjectLockOverRead));
+        for kind in [Kind::LockOverRead, Kind::ReadUnderLock, Kind::ViewAcross] {
+            assert!(warned(kind), "{kind:?}");
+        }
+    }
+
     use super::*;
     use std::time::Duration;
 
@@ -379,6 +521,32 @@ mod tests {
             "{said}"
         );
         assert!(line().is_none_or(|l| !l.contains("later one open")));
+    }
+
+    #[test]
+    fn sends_not_waited_for_on_the_line() {
+        use crate::bufobj::{Late, OpenSent, Settled};
+        let _one = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        COUNTED.with(|c| c.set(true));
+        settled(Settled::Late);
+        open_send(OpenSent::Sent);
+        open_send(OpenSent::Sent);
+        open_send(OpenSent::Closed);
+        open_send(OpenSent::Busy);
+        open_send_closed(Late::InTime);
+        open_send_closed(Late::Finished);
+        open_send_closed(Late::OtherLock);
+        let said = line().expect("counts");
+        assert!(said.contains("late closer left out 0, wait off 0, not waited for 1"), "{said}");
+        assert!(
+            said.contains(
+                "sends not waited for 2 (their closes wrote over them while the submission was on the card 1, came \
+                 after it had finished 1, came with another lock open 1; the lock closed while the send was made 1, \
+                 sent as before: the memory another lock's 1, no memory 0; 0.0 MB copied for them in 0.0 ms)"
+            ),
+            "{said}"
+        );
+        assert!(line().is_none_or(|l| !l.contains("sends not waited for")));
     }
 
     #[test]

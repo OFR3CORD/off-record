@@ -75,9 +75,15 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/carry.rs"),
+        include_str!("emit/bitcode/meetings.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/classes.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/half_cut.rs"),
+        include_str!("emit/bitcode/opt/masks.rs"),
         include_str!("emit/by_hash.rs"),
+        include_str!("emit/census.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
@@ -88,7 +94,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tile_balance.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("emit/wave_rows.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -140,11 +148,13 @@ pub fn rr_sources() -> &'static [&'static str] {
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/opt/model.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("emit/wave_exact_tests.rs"),
         include_str!("ir/tests.rs"),
     ]
 }
@@ -152,14 +162,60 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    // `1`: a float class test with a mask known at translation as the tests the mask asks for
+    // (`emit::class_tests`). Off unless asked.
+    "LARP_CLASS_TESTS",
+    // `0`: the streetlamp programs' cube-array sample read as a 2D array (`emit::by_hash::CUBE_ARRAYS`).
+    "LARP_CUBE_ARRAYS",
+    // `1`: the listed wave64 programs of one console wave a group as lane pairs; or the programs to take so, by hash (`emit::by_hash::LANE_PAIRS_MORE`).
+    "LARP_LANE_PAIRS_MORE",
     // LDS accesses bounded to the title's shared memory (`emit::lower::lds_bounds`).
+    // `0`: a group's waves may pass a different number of the translator's group barriers
+    // (`emit::even_meetings`).
+    "LARP_EVEN_MEETINGS",
+    // `1`: a half interpolant narrowed toward zero and only widened again is cut on the float's
+    // own bits (`emit::bitcode::opt::HALF_CUT`). Off unless asked.
+    "LARP_HALF_CUT",
     "LARP_LDS_BOUNDS",
+    // `1`: loop-invariant code motion (`emit::bitcode::opt::LICM`, Darner ce6bd9ca); and which
+    // reads it moves out of conditional blocks.
+    "LARP_LICM",
+    "LARP_LICM_CBUF",
     "LARP_LOOP_REPORT",
+    // `1`: the lane masks' chains of `i1` selects as boolean functions, with what the branches
+    // above say (`emit::bitcode::opt::MASKS`). Off unless asked.
+    "LARP_MASK_ALGEBRA",
+    // How a folded mesh shader's passes share their reads (`emit::bitcode::carry`).
+    "LARP_MESH_CARRY",
     "LARP_MESH_EDGE_FLAGS",
+    // `0`: waterfall loops over an M0 register index stay as they stand (`resource::track`,
+    // Darner 969bdf54).
+    "LARP_MOVREL_WATERFALL",
     // LDS in a group of one host wave of 32 (`emit::one_wave_lds`, larp-more-better 862f596).
     "LARP_ONE_WAVE_LDS",
+    // `off`: a pixel program's branches around implicit-derivative samples stay per lane
+    // (`emit::quads_together`, Fidelity 4495467).
+    "LARP_QUAD_BRANCHES",
+    // `1`: the tables' constant views read through root views of their own are root constant
+    // buffers (`emit::rooted_constants`, after Darner 075bf172).
+    "LARP_ROOT_CONSTANTS",
+    // `1`: those root constant buffers are read where their views lie, from the 256 bytes
+    // below with a row count the host sets (`emit::rooted_in_place`).
+    "LARP_ROOT_CONSTANTS_IN_PLACE",
     // DLSS Ray Reconstruction (`emit::rr_enabled`): every translation is keyed on it.
     "LARP_RR",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    // `0`: `CS_ShadowTileBalanceRTCost`'s tile loop as the console has it (`emit::tile_balance`).
+    "LARP_TILE_BALANCE_CLAMP",
+    // Which rules keep a console wave run as two host waves the console's 64 lanes
+    // (`emit::wave_exact`); `0`: none, the forms and lists by hash as they were.
+    "LARP_WAVE_EXACT",
+    // `0`: first-lane reads behind a lane branch are each half-wave's own in every program
+    // (`emit::by_hash::WAVE_FIRSTS`).
+    "LARP_WAVE_FIRSTS",
+    // `1`: on a card found to lay one-row compute groups out as rows of 32-lane waves, a console
+    // wave64 program numbers its two host waves by the group index, without a barrier
+    // (`emit::wave_rows`). Off unless asked, and without effect until the host has asked the card.
+    "LARP_WAVE_ROWS",
 ];

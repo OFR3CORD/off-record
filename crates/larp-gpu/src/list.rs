@@ -1136,6 +1136,9 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        // (bottom-level builds held back on this list go before the passes recorded here:
+        // `crate::rt::between`)
+        crate::rt::between(host, crate::rt_tune::Between::Close);
         crate::dlss::rr::color_guides::before_list_close(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -1249,6 +1252,20 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Whether a legacy barrier of the title's may give memory another use: an aliasing barrier,
+/// or a buffer's transition from or to a state that is neither unordered access, a shader's
+/// read nor a structure's (what the ray-tracing builds use, whose order the batch of held
+/// builds makes itself: `crate::rt::flush_bottoms`). A texture's transition is not looked at
+/// here: it goes through [`crate::barriers::title_groups`], which asks.
+fn begins_a_use(b: &Barrier) -> bool {
+    const BUILDS: u32 = 0x8 | 0x40 | 0x80 | 0x40_0000;
+    match b.kind {
+        0 => crate::resource::host_side(b.first).is_none() && ((b.second >> 32) as u32 | b.last as u32) & !BUILDS != 0,
+        1 => true,
+        _ => false,
+    }
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -1267,6 +1284,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // (bottom-level builds held back on this list go before memory gets another use; a
+        // texture's transition asks for itself, `crate::barriers::title_groups`)
+        if barriers.iter().any(begins_a_use) {
+            crate::rt::between(list, crate::rt_tune::Between::Barrier);
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -1431,6 +1453,10 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1457,6 +1483,10 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1516,6 +1546,10 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1572,8 +1606,11 @@ extern "system" fn copy_texture_region(
         let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
             return;
         };
-        // Memory the GPU owns: from its host copy, on the card.
-        let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
+        // Memory the GPU owns: from its host copy, on the card. (So are rows
+        // the title wrote into the card's memory itself.)
+        let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize)
+            || crate::heapsplit::holds(data as u64, bytes)
+        {
             let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
                 return;
             };
@@ -1584,7 +1621,12 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                // By the submission the title may have the next frame's rows there.
+                list.fill_now(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -1813,6 +1855,10 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -1865,6 +1911,10 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    // (bottom-level builds held back on this list go before a resolve: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Resolve);
+    }
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1934,6 +1984,10 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    // (bottom-level builds held back on this list go before a clear: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Clear);
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1985,6 +2039,10 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    // (bottom-level builds held back on this list go before a clear: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Clear);
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -2029,6 +2087,10 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2141,6 +2203,10 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
+    // (bottom-level builds held back on this list go before a copy: `crate::rt::between`)
+    if let Some(list) = host_list(this) {
+        crate::rt::between(list, crate::rt_tune::Between::Copy);
+    }
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2579,7 +2645,10 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    // (Arguments in the title's graphics heap come as a pointer less the
+    // processor's address of the heap, which the split moves.)
+    let address = crate::resource::buffer_bytes(arguments)
+        .map(|(p, _)| crate::heapsplit::indirect((p as u64).wrapping_add(offset)));
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut outcome = crate::draw::Prepare::Dropped;
     let mut program = String::new();
@@ -3199,6 +3268,8 @@ pub(crate) fn submitted_as(this: This) -> This {
 }
 
 #[cfg(test)]
+mod batch_end_tests;
+#[cfg(test)]
 mod wait_tests;
 
 #[cfg(test)]
@@ -3207,7 +3278,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
@@ -3459,5 +3530,86 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+/// What ends a batch of bottom-level builds held back on a list (`crate::rt::between`), and
+/// what leaves it held.
+#[cfg(test)]
+mod held_batch_tests {
+    use super::pix_table_tests::test_list;
+    use super::*;
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+    use std::ptr::null;
+
+    /// `call` on a list with one bottom-level call held back: whether it is still held, and
+    /// what the host list was asked. (The mock refuses the interface the batch is recorded
+    /// with, the first thing the batch asks for: `QueryInterface` stands for the batch.)
+    fn after(call: impl FnOnce(This)) -> (bool, Vec<MockListPixOp>) {
+        let (host, log) = mock_host_list();
+        let list = test_list(host);
+        let host = list.host.as_ref().unwrap();
+        crate::rt::hold_one(host);
+        assert_eq!(crate::rt::calls_held(host), 1);
+        assert!(!host.untouched(), "a list with builds held back has work recorded");
+        call(std::ptr::from_ref::<List>(&list).cast());
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap().clone();
+        (crate::rt::calls_held(host) != 0, ops)
+    }
+
+    fn legacy(kind: u32, before: u32, after: u32) -> Barrier {
+        Barrier { kind, flags: 0, first: null(), second: u64::from(before) << 32 | u64::from(u32::MAX), last: u64::from(after) }
+    }
+
+    /// Everything of the title's that may write what a held build reads, or use the memory
+    /// its scratch lies in, records the held builds first.
+    #[test]
+    fn a_held_batch_ends_before_whatever_may_use_its_memory() {
+        let box6 = null::<[u32; 6]>();
+        let calls: Vec<(&str, Box<dyn FnOnce(This)>)> = vec![
+            ("a buffer region copied", Box::new(|l| copy_buffer_region(l, null(), 0, null(), 0, 0))),
+            ("a resource copied", Box::new(|l| copy_resource(l, null(), null()))),
+            ("a texture region copied", Box::new(move |l| copy_texture_region(l, null(), 0, 0, 0, null(), box6))),
+            ("memory copied", Box::new(|l| copy_memory(l, 0, 0, 0, 0))),
+            ("queries resolved", Box::new(|l| resolve_queries(l, null(), 0, 0, 0, null(), 0))),
+            ("a resolve", Box::new(|l| resolve(l, null(), 0, null(), 0, 0))),
+            ("a colour clear", Box::new(|l| clear_rtv(l, 0, null(), 0, null()))),
+            ("a depth clear", Box::new(|l| clear_dsv(l, 0, 3, 0.0, 0, 0, null()))),
+            ("an aliasing barrier", Box::new(|l| _ = barrier(l, 1, &Barrier { second: 0, ..legacy(1, 0, 0) }))),
+            ("a buffer to a copy's destination", Box::new(|l| _ = barrier(l, 1, &legacy(0, 0x8, COPY_DEST)))),
+            ("barrier groups that cannot be read", Box::new(|l| barrier_groups(l, 1, null()))),
+            (
+                "a texture to another layout",
+                Box::new(|l| crate::barriers::title_transition(host_list(l).unwrap(), 0, u32::MAX, 0x8, 0x4)),
+            ),
+            ("the close", Box::new(|l| _ = close(l))),
+        ];
+        for (what, call) in calls {
+            let (held, ops) = after(call);
+            assert!(!held, "{what} left the builds held back");
+            assert_eq!(ops.first(), Some(&MockListPixOp::QueryInterface), "{what}: something was recorded before the builds: {ops:?}");
+        }
+    }
+
+    /// What only orders shaders' reads and unordered access leaves the builds held: the
+    /// title puts such barriers between its build calls.
+    #[test]
+    fn an_order_of_shader_work_leaves_a_batch_held() {
+        let calls: Vec<(&str, Box<dyn FnOnce(This)>)> = vec![
+            ("an unordered access barrier", Box::new(|l| _ = barrier(l, 1, &Barrier { second: 0, ..legacy(2, 0, 0) }))),
+            ("a buffer written, then read by shaders", Box::new(|l| _ = barrier(l, 1, &legacy(0, 0x8, 0x40 | 0x80)))),
+            ("the title's wait for earlier work", Box::new(|l| sync_wait(l, 0, 0, 0, 0))),
+            ("no barrier groups", Box::new(|l| barrier_groups(l, 0, null()))),
+            (
+                "a texture that keeps its layout",
+                Box::new(|l| crate::barriers::title_transition(host_list(l).unwrap(), 0, u32::MAX, 0x8, 0x8)),
+            ),
+        ];
+        for (what, call) in calls {
+            let (held, ops) = after(call);
+            assert!(held, "{what} ended the batch");
+            assert!(!ops.contains(&MockListPixOp::QueryInterface), "{what}: {ops:?}");
+        }
     }
 }

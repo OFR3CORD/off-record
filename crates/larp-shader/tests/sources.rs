@@ -67,11 +67,13 @@ const RR: &[&str] = &[
     "emit/rr.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/opt/model.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "emit/wave_exact_tests.rs",
     "ir/tests.rs",
 ];
 

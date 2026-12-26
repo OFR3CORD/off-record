@@ -3,7 +3,7 @@
 //! `LARP_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
 //! camera control (`gameinput::mouse`).
 //!
-//! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
+//! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0-or-later,
 //! TrustNo1, Darner by TrustNo1): the look hook and the radial
 //! wheel check.
 //!
@@ -332,16 +332,38 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
+/// How far the title's cutscene bars are in, 0 none to 1 whole: written by its widescreen
+/// border update (0x1914837), from its target of 0 or 1 over the bars' time.
+const LETTERBOX_BLEND: usize = 0x098c_16cc;
+
+/// The mapped image where it is the known build ([`install`]).
+static KNOWN_IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// How far the title's cutscene bars are in, for a wide output
+/// (`larp_gpu::planes::set_letterbox_probe`).
+fn cutscene_bars() -> f32 {
+    match KNOWN_IMAGE.load(Ordering::Acquire) {
+        0 => 0.0,
+        // SAFETY: set only for the known build, whose `.data` holds this address.
+        base => unsafe { ((base + LETTERBOX_BLEND) as *const f32).read_volatile() },
+    }
+}
+
+/// Tells the picture how far the cutscene bars are in, and places the look
+/// hook when `LARP_MOUSE_CAMERA=direct`, where the image is
 /// the supported build (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        KNOWN_IMAGE.store(base, Ordering::Release);
+        larp_gpu::planes::set_letterbox_probe(cutscene_bars);
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,

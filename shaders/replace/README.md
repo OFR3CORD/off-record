@@ -146,6 +146,34 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
+### Table constant views on root views: the direct form
+
+A translation reads the constant views it loads from fixed places of its tables through root SRVs of
+their own (`t128`.. in space1): an address in the root signature, no list word and no view from the heap.
+A replacement's plain form reads them through the list and the heap, and pays for it per load. A source
+can ask for the same root views:
+
+```hlsl
+#include "table_constants.hlsli"
+LARP_DIRECT_VIEW(128, 1, 28, 528); // register, root parameter of the table, entry (32 bytes each), end
+
+#ifdef LARP_DIRECT_CONSTANTS
+    ByteAddressBuffer cbMain = larp_direct_128; cbMainBase = 0u;
+#else
+    ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
+#endif
+```
+
+The build compiles such a source twice: plain (the macro declares nothing; this is the form of a pipeline
+with no room in its root signature, of the quad mask variant and of AMD's pinned form), and with
+`LARP_DIRECT_CONSTANTS=1` into `direct/`, with `direct/<name>.direct` listing the views. Rules: registers
+128 to 143, each once; four literal numbers (the build reads them from the source text, not from
+includes); `end` is the end of the bytes read of the view, at most 65536; under `LARP_DIRECT_CONSTANTS`
+the view is read ONLY through `larp_direct_<register>` (its entry is in no list then); constant views
+only, not buffer views. The host binds the view's bytes from its first byte and zeros past what the list
+read. `LARP_REPLACE_DIRECT=0` uses the plain forms. Which views a program's translation reads so:
+translate it without a replacement and look for `t128`.. in its DXIL.
+
 ### Immediate samplers: `s<n>, space0`
 
 `SamplerState s0 : register(s0, space0)` up to the count the interface gives; the host declares them as static
@@ -175,6 +203,13 @@ interface of 20 dwords, dword 20: `ud_raw[5].x` of a `b0` of six rows). The vari
 whose bit is clear before anything else, with `discard`, and declare no early depth. Without a variant
 the log says "quad mask variant: none for a replaced pixel program" and those draws are drawn whole.
 `47ec43235084505f` and `b0e293b1b8fa5a77` have one.
+
+### Ray Reconstruction variants
+
+With `LARP_RR=1` the title's reflection denoisers are off, and a replacement whose program they fed may have
+to work otherwise. A source that mentions `LARP_RR_HISTORY` is also compiled with `-DLARP_RR_HISTORY=1` into
+`rr/` (and `rr/heap-2097152/`), and that form goes in place of the default file when Ray Reconstruction is
+asked for. It has the default's interface. `34fb51b8a0312e82` has one.
 
 ## Ray tracing
 

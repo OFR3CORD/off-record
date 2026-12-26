@@ -544,3 +544,28 @@ fn the_crash_note_names_the_pipeline_only_during_its_creation() {
     .join()
     .unwrap();
 }
+
+/// The maker's parts (`maker_parts_take`): a creation with no blob counts as a compile, one
+/// from its blob as a load and a read, and a start sets them back.
+#[test]
+fn a_makers_parts_tell_a_compile_from_a_load() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    maker_parts_start();
+    let slow = |cached: Option<&[u8]>| {
+        std::thread::sleep(Duration::from_millis(3));
+        Ok::<_, windows::core::Error>(Arc::<[u8]>::from(cached.unwrap_or(BLOB_A)))
+    };
+    pipeline_in(Some(&first_run), PSO, "graphics", slow, |pso| Ok(pso.clone())).unwrap();
+    let [_, load, compile] = maker_parts_take();
+    assert!(load == 0 && compile >= 3_000, "no blob: a compile ({load} {compile})");
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+    let store = disk(&scratch.0, A);
+    pipeline_in(Some(&store), PSO, "graphics", slow, |pso| Ok(pso.clone())).unwrap();
+    let [read, load, compile] = maker_parts_take();
+    assert!(read > 0 && load >= 3_000 && compile == 0, "its blob: read and loaded ({read} {load} {compile})");
+    assert_eq!(maker_parts_take(), [0; 3], "taken once");
+    drop(driver);
+}

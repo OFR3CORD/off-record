@@ -99,6 +99,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // Past the spin the thread stands: timed for the note of a long frame
+    // (`larp_gpu::hitch`), whichever way it leaves.
+    let _stood = larp_gpu::hitch::timed(larp_gpu::hitch::Cost::TitleFence);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken =
@@ -1637,6 +1640,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
+            let _stood = larp_gpu::hitch::timed(larp_gpu::hitch::Cost::GlobalTables);
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };

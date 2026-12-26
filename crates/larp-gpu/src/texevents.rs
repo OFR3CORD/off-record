@@ -278,10 +278,12 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     if first == 0 || first >= d.mips {
         return Some(vec![(0, layout.size)]);
     }
-    if layout.slices == 1 {
+    // A thick volume's slabs each hold every level: it is read whole
+    // (`bytes_from` gives its size).
+    if layout.slices == 1 || layout.thick {
         return Some(vec![(0, layout.bytes_from(first))]);
     }
-    if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
+    if d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
         return None;
     }
     let end = layout.mips[first as usize..]
@@ -3208,6 +3210,23 @@ pub(crate) fn due() -> Vec<u64> {
 /// the frame then, the slot and the texture.
 static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
+/// The lowest submission and the lowest frame any slot of [`LINGER`] waits for: before both
+/// have come no linger can be over ([`linger_may_end`]). Written under its lock.
+static LINGER_SUBMISSION: AtomicU64 = AtomicU64::new(u64::MAX);
+static LINGER_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The lowest submission and frame `entries` (submission, frame it began) wait for.
+fn linger_marks(entries: impl IntoIterator<Item = (u64, u64)>) -> (u64, u64) {
+    entries.into_iter().fold((u64::MAX, u64::MAX), |(submission, frame), (number, since)| {
+        (submission.min(number), frame.min(since.saturating_add(LINGER_FRAMES)))
+    })
+}
+
+/// Whether a linger may be over with submission `finished` run and at `frame`, by the marks.
+#[inline]
+fn linger_may_end(finished: u64, frame: u64, (submission, first_frame): (u64, u64)) -> bool {
+    finished >= submission && frame >= first_frame
+}
 
 /// Frames a slot keeps a released texture: the title's own wait between a
 /// range's last view and its free (`g_frame_render_counter + 2`).
@@ -3225,12 +3244,11 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((
-        number,
-        crate::frame::current(),
-        handle,
-        hosted,
-    ));
+    let since = crate::frame::current();
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((number, since, handle, hosted));
+    LINGER_SUBMISSION.fetch_min(number, Relaxed);
+    LINGER_FRAME.fetch_min(since.saturating_add(LINGER_FRAMES), Relaxed);
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -3246,6 +3264,13 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    // Asked at every submission, while a linger lasts two frames: most asks need no lock and
+    // no walk. (A linger begun meanwhile is seen at the next ask, as before.)
+    // Ported from larp-more-better PR #518 (b83e90cc) by xueyinsama, GPL-3.0-or-later.
+    let marks = (LINGER_SUBMISSION.load(Relaxed), LINGER_FRAME.load(Relaxed));
+    if crate::perf_flags::linger_marks() && !linger_may_end(finished, frame, marks) {
+        return Vec::new();
+    }
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -3271,6 +3296,9 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
                 i += 1;
             }
         }
+        let (submission, first_frame) = linger_marks(all.iter().map(|&(number, since, _, _)| (number, since)));
+        LINGER_SUBMISSION.store(submission, Relaxed);
+        LINGER_FRAME.store(first_frame, Relaxed);
     }
     drop(holding);
     if over.is_empty() {
@@ -6543,13 +6571,18 @@ mod early_tests {
         };
         has_started.recv().unwrap();
         let made: Arc<OnceLock<Option<u32>>> = Arc::default();
-        let (asking, is_asking) = mpsc::channel();
+        // The making is let go 50 ms after the drain says that it asks now, and the wait is
+        // compared with the time from the drain's own ask to there: a drain thread the PC
+        // starts late asks late, and waits no less for it.
+        let (asking, asks) = mpsc::channel();
         let drain = {
             let (early, made, makings) = (early.clone(), made.clone(), makings.clone());
             std::thread::spawn(move || {
                 let mut waited = None;
+                let mut asked = None;
                 let made = *made.get_or_init(|| {
                     asking.send(()).unwrap();
+                    asked = Some(std::time::Instant::now());
                     let (early, w) = early.close_timed();
                     waited = w;
                     early.or_else(|| {
@@ -6557,21 +6590,22 @@ mod early_tests {
                         Some(9)
                     })
                 });
-                (made, waited)
+                (made, waited, asked.unwrap())
             })
         };
-        // The drain is about to ask; give it ample time to reach the lock
-        // even on a slow, busy machine before the making goes on.
-        is_asking.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        asks.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!drain.is_finished(), "the drain waits for the making early");
+        let let_go = std::time::Instant::now();
         go.send(()).unwrap();
         assert_eq!(maker.join().unwrap(), MadeEarly::Made);
-        let (made, waited) = drain.join().unwrap();
+        let (made, waited, asked) = drain.join().unwrap();
         assert_eq!(made, Some(5), "the drain took the one made early");
+        // (10 ms: between its ask and its clock's start stands nothing but the ask)
+        let held = let_go.saturating_duration_since(asked);
         assert!(
-            waited.is_some_and(|w| w >= std::time::Duration::from_millis(40)),
-            "its wait is timed: {waited:?}"
+            waited.is_some_and(|w| w + std::time::Duration::from_millis(10) >= held),
+            "its wait is timed: {waited:?} of {held:?}"
         );
         assert_eq!(makings.load(Relaxed), 1, "made once");
     }
@@ -6639,5 +6673,31 @@ mod zeroed_tests {
             super::zeroed(0),
             Err("the texture's resource object is not one of the layer's")
         );
+    }
+}
+
+#[cfg(test)]
+mod linger_marks_tests {
+    use super::{LINGER_FRAMES, linger_marks, linger_may_end};
+
+    /// The marks never say "not yet" while an entry's own two conditions hold.
+    #[test]
+    fn no_linger_that_is_over_is_missed() {
+        assert_eq!(linger_marks([]), (u64::MAX, u64::MAX));
+        assert!(!linger_may_end(u64::MAX - 1, u64::MAX - 1, linger_marks([])));
+        let entries = [(20, 10), (12, 15), (30, 8), (12, 9)];
+        for n in 0..=entries.len() {
+            let marks = linger_marks(entries[..n].iter().copied());
+            for finished in 10..32 {
+                for frame in 6..20 {
+                    let over = entries[..n]
+                        .iter()
+                        .any(|&(number, since)| number <= finished && since + LINGER_FRAMES <= frame);
+                    assert!(!over || linger_may_end(finished, frame, marks), "{n} {finished} {frame}");
+                }
+            }
+        }
+        let marks = linger_marks(entries);
+        assert!(!linger_may_end(11, 100, marks) && !linger_may_end(100, 8 + LINGER_FRAMES - 1, marks));
     }
 }

@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod carry;
+mod meetings;
 pub mod opt;
 mod pairs;
 
@@ -302,6 +304,11 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// The module's 16-bit types are native ones ([`Self::set_native_16bit`]).
     native_16bit: bool,
+    /// The loop [`Self::fold_mesh_wave32`] built, once it has.
+    mesh_fold: Option<carry::MeshFold>,
+    /// The lowering's toward-zero narrowings to a half: the instruction with the half's bits
+    /// and the f32 narrowed (`opt/half_cut.rs`; empty unless `LARP_HALF_CUT` is on).
+    narrowed: Vec<(u32, V)>,
 }
 
 impl Module {
@@ -512,6 +519,78 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// What `block` holds so far that another thread of the group could see, or that sees
+    /// another thread: a store, an atomic, a load of group memory, a read of a view the
+    /// program can write, or a call with an effect. `None` when it holds none: then a group
+    /// barrier put at its end orders nothing in it, and may go (`wave_rows.rs`).
+    ///
+    /// Harmless: arithmetic, loads of the module's own constant tables, `dx.op` calls
+    /// declared `ReadNone`, the wave and quad operations (lanes of one wave, no memory), and
+    /// `ReadOnly` calls on no view or on one the program cannot write (the handle's
+    /// properties without the UAV bit). Anything this cannot name counts as seen.
+    pub(crate) fn shared_touch_in(&self, block: usize) -> Option<&'static str> {
+        /// The UAV bit of a handle's first properties dword.
+        const UAV: i64 = 0x1000;
+        // The global a pointer is into, through its `getelementptr`s.
+        let global = |mut ptr: V| loop {
+            match ptr {
+                V::Global(g) => return Some(g),
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        };
+        // Of a view's handle: whether the program can write the view (or it is not known
+        // which view it is). `None` for a value that is no handle.
+        let writable = |v: V| {
+            if !matches!(&self.types[self.type_of(v).0 as usize], TypeDef::Struct(Some(name), _) if name == "dx.types.Handle") {
+                return None;
+            }
+            let uav = (|| {
+                let V::Inst(i) = v else { return None };
+                let Op::Call(func, props) = &self.insts[i as usize].op else { return None };
+                if self.funcs[*func as usize].name != "dx.op.annotateHandle" {
+                    return None;
+                }
+                let V::Const(props) = *props.get(2)? else { return None };
+                let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
+                Some(self.int_value(V::Const(*values.first()?))? & UAV != 0)
+            })();
+            Some(uav.unwrap_or(true))
+        };
+        for &i in &self.blocks[block].body {
+            match &self.insts[i as usize].op {
+                Op::Store(..) => return Some("a store"),
+                Op::AtomicRmw(..) | Op::CmpXchg(..) => return Some("an atomic"),
+                Op::Load(ptr) => {
+                    if !global(*ptr).is_some_and(|g| self.globals[g as usize].init.is_some()) {
+                        return Some("a load of group memory");
+                    }
+                }
+                Op::Call(func, args) => {
+                    let f = &self.funcs[*func as usize];
+                    let Some(name) = f.name.strip_prefix("dx.op.") else {
+                        return Some("a call");
+                    };
+                    match f.attr {
+                        Some(Attr::ReadNone) => {}
+                        Some(Attr::ReadOnly) => {
+                            if args.iter().filter_map(|&a| writable(a)).any(|w| w) {
+                                return Some("a read of a view the program can write");
+                            }
+                        }
+                        _ if name.starts_with("wave") || name.starts_with("quad") => {}
+                        _ => return Some("a call with an effect"),
+                    }
+                }
+                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Phi(_) | Op::Gep(..) => {}
+            }
+        }
+        None
     }
 
     /// The opcodes of the `dx.op` calls in `block`, in order, before any clean-up.
@@ -1248,6 +1327,7 @@ impl Module {
                 });
             }
         }
+        self.mesh_fold = Some(carry::MeshFold { header: loop_header, latch: loop_latch, iter, lane, flat, passes });
         true
     }
 
@@ -1933,6 +2013,173 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module with one block, for the tests of [`Module::shared_touch_in`]: (module, block,
+    /// i32).
+    fn touch_module() -> (Module, usize, Ty) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        (m, b, i32t)
+    }
+
+    /// `dx.op.<name>` declared with `attr`.
+    fn touch_op(m: &mut Module, name: &str, attr: Attr, ret: Ty, params: Vec<Ty>) -> V {
+        let ty = m.func_ty(ret, params);
+        m.ptr(ty);
+        m.function(&format!("dx.op.{name}"), ty, Some(attr), false)
+    }
+
+    /// What the numbering of the host waves is made from, and what a translation has before
+    /// it without touching memory another thread sees: none of it is a touch.
+    #[test]
+    fn arithmetic_ids_wave_operations_and_constant_reads_are_no_touch() {
+        let (mut m, b, i32t) = touch_module();
+        let k = m.i32(96);
+        let id = touch_op(&mut m, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, vec![i32t]);
+        let flat = m.call(b, id, vec![k]);
+        let first = touch_op(&mut m, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, vec![i32t, i32t]);
+        let first = m.call(b, first, vec![k, flat]);
+        let lane = touch_op(&mut m, "waveGetLaneIndex", Attr::ReadOnly, i32t, vec![i32t]);
+        let lane = m.call(b, lane, vec![k]);
+        let row = m.i32(!31);
+        let base = m.bin(b, Bin::And, first, row);
+        let sum = m.bin(b, Bin::Add, base, lane);
+        let is = m.cmp(b, pred::EQ, sum, k);
+        let _ = m.select(b, is, sum, k);
+        // a table of the module's own
+        let arr = m.array(2, i32t);
+        let table = m.aggregate(arr, &[k, row]);
+        let table = m.constant_global("table", table);
+        let at = m.element(b, table, lane);
+        let _ = m.load(b, at);
+        // a read of a view the program cannot write (properties without the UAV bit), and
+        // of constants
+        let handle = m.named_struct("dx.types.Handle", vec![i32t]);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let annotate = touch_op(&mut m, "annotateHandle", Attr::ReadNone, handle, vec![i32t, handle, props]);
+        let raw = m.undef(handle);
+        let (p0, p1) = (m.i32(11), m.i32(0));
+        let srv = m.aggregate(props, &[p0, p1]);
+        let srv = m.call(b, annotate, vec![k, raw, srv]);
+        let read = touch_op(&mut m, "rawBufferLoad.i32", Attr::ReadOnly, i32t, vec![i32t, handle, i32t]);
+        let _ = m.call(b, read, vec![k, srv, lane]);
+        assert_eq!(m.shared_touch_in(b), None);
+    }
+
+    /// The control: each thing another thread could see is found, alone in its block.
+    #[test]
+    fn a_store_an_atomic_group_memory_a_writable_view_and_an_effect_are_each_a_touch() {
+        let found = |put: &dyn Fn(&mut Module, usize, Ty)| {
+            let (mut m, b, i32t) = touch_module();
+            // (something harmless before and after it)
+            let k = m.i32(1);
+            let _ = m.bin(b, Bin::Add, k, k);
+            put(&mut m, b, i32t);
+            let _ = m.bin(b, Bin::Add, k, k);
+            m.shared_touch_in(b)
+        };
+        let lds = |m: &mut Module, i32t: Ty| {
+            let arr = m.array(4, i32t);
+            m.global("lds", arr, 3)
+        };
+        assert_eq!(found(&|_, _, _| {}), None, "the harmless frame alone");
+        assert_eq!(
+            found(&|m, b, t| {
+                let (g, k) = (lds(m, t), m.i32(0));
+                let at = m.element(b, g, k);
+                m.store(b, at, k);
+            }),
+            Some("a store")
+        );
+        assert_eq!(
+            found(&|m, b, t| {
+                let (g, k) = (lds(m, t), m.i32(0));
+                let at = m.element(b, g, k);
+                let _ = m.atomic(b, Rmw::Add, at, k);
+            }),
+            Some("an atomic")
+        );
+        assert_eq!(
+            found(&|m, b, t| {
+                let (g, k) = (lds(m, t), m.i32(0));
+                let at = m.element(b, g, k);
+                let _ = m.load(b, at);
+            }),
+            Some("a load of group memory")
+        );
+        // a read through a handle that was never annotated
+        assert_eq!(
+            found(&|m, b, t| {
+                let handle = m.named_struct("dx.types.Handle", vec![t]);
+                let (k, raw) = (m.i32(0), m.undef(handle));
+                let read = touch_op(m, "rawBufferLoad.i32", Attr::ReadOnly, t, vec![t, handle, t]);
+                let _ = m.call(b, read, vec![k, raw, k]);
+            }),
+            Some("a read of a view the program can write")
+        );
+        // a read through a handle with the UAV bit, and through one with no properties known
+        for uav in [Some(11 | 0x1000), None] {
+            assert_eq!(
+                found(&|m, b, t| {
+                    let handle = m.named_struct("dx.types.Handle", vec![t]);
+                    let props = m.named_struct("dx.types.ResourceProperties", vec![t, t]);
+                    let annotate = touch_op(m, "annotateHandle", Attr::ReadNone, handle, vec![t, handle, props]);
+                    let (k, raw) = (m.i32(0), m.undef(handle));
+                    let p = match uav {
+                        Some(bits) => {
+                            let (p0, p1) = (m.i32(bits), m.i32(0));
+                            m.aggregate(props, &[p0, p1])
+                        }
+                        None => m.undef(props),
+                    };
+                    let view = m.call(b, annotate, vec![k, raw, p]);
+                    let read = touch_op(m, "rawBufferLoad.i32", Attr::ReadOnly, t, vec![t, handle, t]);
+                    let _ = m.call(b, read, vec![k, view, k]);
+                }),
+                Some("a read of a view the program can write"),
+                "{uav:?}"
+            );
+        }
+        for name in ["rawBufferStore.i32", "atomicBinOp.i32", "textureStore.i32", "barrier"] {
+            let attr = if name == "barrier" { Attr::NoDuplicate } else { Attr::NoUnwind };
+            assert_eq!(
+                found(&|m, b, t| {
+                    let void = m.void();
+                    let f = touch_op(m, name, attr, void, vec![t]);
+                    let k = m.i32(0);
+                    let _ = m.call(b, f, vec![k]);
+                }),
+                Some("a call with an effect"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            found(&|m, b, t| {
+                let void = m.void();
+                let ty = m.func_ty(void, vec![t]);
+                m.ptr(ty);
+                let f = m.function("helper", ty, None, false);
+                let k = m.i32(0);
+                let _ = m.call(b, f, vec![k]);
+            }),
+            Some("a call")
+        );
+    }
+
+    /// Only the block asked is read: a store in another block is none of this one's.
+    #[test]
+    fn a_touch_in_another_block_is_not_this_blocks() {
+        let (mut m, b, i32t) = touch_module();
+        let other = m.new_block();
+        let arr = m.array(4, i32t);
+        let g = m.global("lds", arr, 3);
+        let k = m.i32(0);
+        let at = m.element(other, g, k);
+        m.store(other, at, k);
+        assert_eq!(m.shared_touch_in(b), None);
+        assert_eq!(m.shared_touch_in(other), Some("a store"));
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

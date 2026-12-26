@@ -131,8 +131,11 @@ impl Held {
     }
 
     /// At the list's submission: the ranges' bytes as they are now.
+    /// (Not with the heap split, `crate::heapsplit`: the constants of the
+    /// part the title writes in place are in the card's memory alone, where
+    /// each word read costs more than the draw.)
     pub(crate) fn take(&mut self) {
-        if self.ranges.is_empty() || self.taken.is_some() {
+        if self.ranges.is_empty() || self.taken.is_some() || crate::heapsplit::on() {
             return;
         }
         self.taken = Some((crate::frame::current(), std::time::Instant::now()));

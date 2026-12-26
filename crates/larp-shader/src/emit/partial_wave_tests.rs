@@ -3,10 +3,13 @@
 //! lanes that hold other scalars elsewhere (`ir::unspill`, `ir::site_pairs`). Both stopped the
 //! translation of title programs before (b22a16a178976e1b and a26a38d61f256901, the sum;
 //! CS_TransmissionVolumetrics 6871d6e4b3ac9a10 and 926c46bab3b86bd6, the mask), and their
-//! dispatches were dropped. These tests run on any host: they translate the programs. On
-//! Windows the sum also runs, on a GPU whose waves can have 64 lanes (`buffer_tests`' runner).
+//! dispatches were dropped. A permlane-only fixture pins the wave-size classification of
+//! `v_permlane16_b32` / `v_permlanex16_b32` on hosts of 32-lane and 64-lane waves. These tests run on
+//! any host: they translate the programs. On Windows the sum also runs, on a GPU whose waves
+//! can have 64 lanes (`buffer_tests`' runner).
 
 use super::{HostShader, lower};
+use crate::dxbc::{Container, FourCC};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -26,17 +29,17 @@ const fn s_not_b64(sdst: u32, src: u32) -> u32 {
 }
 
 /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
-const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+pub(super) const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
     0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC
 }
 
 /// SOP2 `s_or_b64 exec, exec, s[s:s+1]`.
-const fn s_or_exec64(s: u32) -> u32 {
+pub(super) const fn s_or_exec64(s: u32) -> u32 {
     0x8000_0000 | 0x11 << 23 | 126 << 16 | s << 8 | 126
 }
 
 /// SOPP `s_cbranch_execz`, `skip` dwords ahead of the next instruction.
-const fn s_cbranch_execz(skip: u32) -> u32 {
+pub(super) const fn s_cbranch_execz(skip: u32) -> u32 {
     0xBF88_0000 | skip
 }
 
@@ -46,12 +49,12 @@ const fn s_load_dwordx4(dst: u32, base: u32) -> [u32; 2] {
 }
 
 /// VOP1 `op vdst, src0` (`src0`: 0..105 an SGPR, 256.. a VGPR).
-const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+pub(super) const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
     0x7E00_0000 | vdst << 17 | op << 9 | src0
 }
 
 /// VOPC `op vcc (or exec, for v_cmpx), s<s0>, v<v1>`.
-const fn vopc(op: u32, s0: u32, v1: u32) -> u32 {
+pub(super) const fn vopc(op: u32, s0: u32, v1: u32) -> u32 {
     0x7C00_0000 | op << 17 | v1 << 9 | s0
 }
 
@@ -116,6 +119,29 @@ const TITLE_HALF_SUM: [u32; 20] = [
 /// title reads it, moved to `v1`). Through [`super::emit`] (its retries included), as on a host of
 /// 64-lane waves.
 fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
+    translated_on(body, false)
+}
+
+/// [`translated`], on a host whose waves are 32 lanes (NVIDIA): [`lower::TEST_HOST_WAVE32`]
+/// as [`lower::host_uses_wave32`] reads it.
+pub(super) fn translated_on(body: &[u32], host_wave32: bool) -> Result<HostShader, ShaderError> {
+    translated_by(body, host_wave32, super::emit)
+}
+
+/// [`translated_on`] through `how` in place of [`super::emit`]: one form of the ladder alone
+/// (`wave_exact_tests`).
+pub(super) fn translated_by(
+    body: &[u32],
+    host_wave32: bool,
+    how: impl FnOnce(
+        &Container,
+        &NativeProgram,
+        &ir::Program,
+        &structure::Structured,
+        &io::Io,
+        &resource::Resources,
+    ) -> Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     words.extend_from_slice(body);
@@ -159,7 +185,7 @@ fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+    let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
     let r = (|| {
         let p = ir::build(&native.code, native.wave64, native.vgprs)?;
         let st = structure::structure(&p)?;
@@ -172,7 +198,7 @@ fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
             parts: Vec::new(),
             raw: &[],
         };
-        super::emit(&c, &native, &p, &st, &io, &res)
+        how(&c, &native, &p, &st, &io, &res)
     })();
     lower::TEST_HOST_WAVE32.set(was);
     r
@@ -320,10 +346,77 @@ fn a_mask_parked_in_lanes_that_hold_other_scalars_translates_on_a_64_lane_host()
     translated(&body).expect("the parked mask");
 }
 
+/// The wave size range `PSV0` declares (its info block, offsets 16 and 20): the wave size the
+/// shader requires of the host's waves, or 0 and the maximum where it requires none. Unlike the
+/// debug assert in the cross-lane lowering, a release build keeps this.
+fn wave_size_range(dxil: &[u8]) -> (u32, u32) {
+    let psv = Container::parse(dxil)
+        .expect("the translation emits a DXBC container")
+        .part(FourCC::PSV0)
+        .expect("the container declares its pipeline state")
+        .data;
+    (
+        u32::from_le_bytes(psv[20..24].try_into().expect("PSV0 holds the minimum")),
+        u32::from_le_bytes(psv[24..28].try_into().expect("PSV0 holds the maximum")),
+    )
+}
+
+/// The permlane-only body: a move, the two permlane instructions, and the move of the result.
+/// Nothing else in it touches lanes: no DPP row, no `v_readlane_b32`, no mask read as a number.
+fn permlane_only() -> Vec<u32> {
+    let mut body = vec![vop1(0x01, 6, 256)]; // v_mov_b32 v6, v0
+    body.extend_from_slice(&vop3(0x377, 7, 256 + 6, 128, 128)); // v_permlane16_b32 v7, v6, 0, 0
+    body.extend_from_slice(&vop3(0x378, 8, 256 + 7, 128, 128)); // v_permlanex16_b32 v8, v7, 0, 0
+    body.push(vop1(0x01, 1, 256 + 8)); // v_mov_b32 v1, v8
+    body
+}
+
+/// The two permlane instructions read lanes of their own 32-lane half, and nothing else in the
+/// body touches lanes, so the classification of `v_permlane16_b32` / `v_permlanex16_b32` alone
+/// decides the wave size: on a host of 32-lane waves the wave64 program runs as waves of 32,
+/// each host wave one half of a console wave, reading the lane index. Without the classification
+/// the cross-lane lowering stops at its debug assert, and this test fails; a release build,
+/// where the assert is compiled out, fails on the wave size the container declares: the
+/// program would declare no wave size and its lane reads would take the wrong lanes. The
+/// lane-index read the test asserts is emitted either way; the assert and the declared wave
+/// size are what the classification decides.
+#[test]
+fn a_permlane_only_wave64_program_translates_on_a_host_of_32_lane_waves() {
+    let shader = translated_on(&permlane_only(), true).expect("the permlane-only program");
+    let names = ops(&shader.dxil);
+    assert!(
+        names.iter().any(|o| o.starts_with("dx.op.waveGetLaneIndex")),
+        "{names:?}"
+    );
+    assert_eq!(
+        wave_size_range(&shader.dxil),
+        (32, 32),
+        "the wave size the container declares"
+    );
+}
+
+/// The same program where the host's waves have 64 lanes: it runs as the console wrote it, and
+/// the classification makes it declare the wave size of 64. Without the classification it
+/// declares no wave size, and the lane reads take the wrong lanes.
+#[test]
+fn a_permlane_only_wave64_program_translates_on_a_host_of_64_lane_waves() {
+    let shader = translated_on(&permlane_only(), false).expect("the permlane-only program");
+    let names = ops(&shader.dxil);
+    assert!(
+        names.iter().any(|o| o.starts_with("dx.op.waveGetLaneIndex")),
+        "{names:?}"
+    );
+    assert_eq!(
+        wave_size_range(&shader.dxil),
+        (64, 64),
+        "the wave size the container declares"
+    );
+}
+
 #[cfg(windows)]
 /// VOP2 `op vdst, src0, v<vsrc1>` (`src0`: 0..105 an SGPR, 128.. an inline constant, 255 a
 /// literal in the next dword, 256.. a VGPR).
-const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+pub(super) const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
     op << 25 | vdst << 17 | vsrc1 << 9 | src0
 }
 
@@ -353,7 +446,7 @@ fn masked_half_sum() -> Vec<u32> {
 
 /// The lanes of [`masked_half_sum`] that run with root constants `c`.
 #[cfg(windows)]
-fn lanes_here(c: [u32; 4]) -> u64 {
+pub(super) fn lanes_here(c: [u32; 4]) -> u64 {
     (0..64u32)
         .filter(|&l| l ^ c[3] < c[0])
         .fold(0, |m, l| m | 1 << l)
@@ -479,5 +572,144 @@ fn a_16_bit_wave_sum_where_not_every_lane_runs_is_the_console_tree_on_a_64_lane_
     }
     if ran == 0 {
         eprintln!("no SM 6.6 device with 64-lane waves; not run");
+    }
+}
+
+/// The title's wave OR of the depth tiles' flags (CS_DepthProcessingHBO 2f03a2df10503cef at
+/// 0xba4-0xbf0, with v38 as `v7`, s[14:15] as s[4:5] and s20 as `s7`): 0 from every lane outside
+/// EXEC, three DPP8 ORs and a row mirror, `v_permlanex16_b32`, the halves of 32 lanes ORed through
+/// `v_readlane_b32` (lanes 32 and 0) into `s7`, and EXEC back. The title shifts the result left by
+/// 4 and ORs in a nibble, unmasked: it can only be the nibbles the lanes ORed.
+#[cfg(windows)]
+const TITLE_FLAG_OR: [u32; 20] = [
+    0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+    0xD501_0001,
+    0x0012_0E80, // v_cndmask_b32 v1, 0, v7, s[4:5]
+    0x3802_02E9,
+    0xDE54_C101, // v_or_b32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+    0x3802_02E9,
+    0x9360_1201, // v_or_b32 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+    0x3802_02E9,
+    0x0009_2401, // v_or_b32 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+    0x3802_02FA,
+    0xFF09_4001, // v_or_b32 v1, v1, v1 row_mirror bound_ctrl:1
+    0xD778_0002,
+    0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+    0x3802_0302, // v_or_b32 v1, v2, v1
+    0xD760_0007,
+    0x0001_4101, // v_readlane_b32 s7, v1, 32
+    0x3802_0207, // v_or_b32 v1, s7, v1
+    0xD760_0007,
+    0x0001_0101, // v_readlane_b32 s7, v1, 0
+    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+];
+
+/// [`TITLE_FLAG_OR`] behind a lane mask: every lane holds 0xdead0000 in `v7` (what a lane
+/// outside EXEC may hold), then lane `l` runs where `l ^ s3 < s0` and holds the flag
+/// `1 << ((l >> 4) & 3)` (one bit per 16 lanes, so each quarter of the wave adds its own bit).
+/// The stored dword is the OR.
+#[cfg(windows)]
+fn masked_flag_or() -> Vec<u32> {
+    let mut body = vec![
+        vop1(0x01, 7, 255), // v_mov_b32 v7, 0xdead0000
+        0xDEAD_0000,
+        vop2(0x1D, 10, 0, 3), // v_xor_b32 v10, s3, v0
+        vopc(0xD4, 0, 10),    // v_cmpx_gt_u32 s0, v10
+        s_cbranch_execz(4 + TITLE_FLAG_OR.len() as u32 + 1),
+        vop2(0x16, 8, 0, 128 + 4), // v_lshrrev_b32 v8, 4, v0
+        vop2(0x1B, 8, 8, 128 + 3), // v_and_b32 v8, 3, v8
+        vop1(0x01, 9, 128 + 1),    // v_mov_b32 v9, 1
+        vop2(0x1A, 7, 9, 256 + 8), // v_lshlrev_b32 v7, v8, v9
+    ];
+    body.extend_from_slice(&TITLE_FLAG_OR);
+    body.push(vop1(0x01, 1, 7)); // v_mov_b32 v1, s7
+    body
+}
+
+/// The console's OR for [`masked_flag_or`].
+#[cfg(windows)]
+fn console_flag_or(c: [u32; 4]) -> u32 {
+    let here = lanes_here(c);
+    (0..64u32)
+        .filter(|&l| here >> l & 1 != 0)
+        .fold(0, |m, l| m | 1 << (l >> 4 & 3))
+}
+
+/// [`masked_flag_or`] on each SM 6.6 device, translated for each wave width the device can
+/// run (32 lanes: each host wave one half of the console wave, as on NVIDIA; 64 lanes), against
+/// [`console_flag_or`]: no bit from a lane outside EXEC, and each half's bits in the other.
+#[cfg(windows)]
+#[test]
+fn the_title_tile_flag_or_is_the_lanes_flags_on_every_host_wave() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let mut seed = 0x2F03_A2DF_1050_3CEFu64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as u32
+    };
+    let mut cases: Vec<[u32; 4]> = vec![
+        [64, 0, 0, 0],
+        [16, 0, 0, 0],
+        [16, 0, 0, 16],
+        [16, 0, 0, 32],
+        [16, 0, 0, 48],
+        [1, 0, 0, 63],
+        [1, 0, 0, 31],
+        [40, 0, 0, 0],
+        [10, 0, 0, 32],
+    ];
+    for _ in 0..48 {
+        cases.push([1 + next() % 64, 0, 0, next() % 64]);
+    }
+    let _one = super::host::GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match super::buffer_tests::gpu::device(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the structure is the feature's, and lives through the call.
+        let lanes = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+        }
+        .map(|()| (o1.WaveLaneCountMin, o1.WaveLaneCountMax));
+        for (width, wave32) in [(32, true), (64, false)] {
+            if !matches!(lanes, Ok((min, max)) if min <= width && width <= max) {
+                eprintln!("{label}: no {width}-lane waves ({lanes:?}); skipped");
+                continue;
+            }
+            let shader = translated_on(&masked_flag_or(), wave32).expect("the flag OR");
+            let got = super::buffer_tests::gpu::run(&host, &shader, &cases, None)
+                .unwrap_or_else(|e| panic!("{label} wave{width}: {e}"));
+            for (&c, got) in cases.iter().zip(got) {
+                let want = console_flag_or(c);
+                assert_eq!(
+                    got,
+                    want,
+                    "{label} wave{width}: lanes {:#018x}: {got:#x}, the console {want:#x}",
+                    lanes_here(c)
+                );
+            }
+            eprintln!("{label} wave{width}: {} flag ORs equal the console's", cases.len());
+            ran += 1;
+        }
+    }
+    if ran == 0 {
+        eprintln!("no SM 6.6 device; not run");
     }
 }

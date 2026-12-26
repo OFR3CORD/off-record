@@ -34,6 +34,18 @@
 //! variant, which kills the pixels a draw's quad sample mask leaves out
 //! (`shaders/replace/README.md`, "Quad mask variants").
 //!
+//! A source that mentions `LARP_SUN_RAYS` (the sun's ray-traced shadow programs,
+//! `shaders/replace/sun_supersample.hlsli`) is also compiled with `-DLARP_SUN_RAYS=1` into
+//! `sun-rays-1/` and with `-DLARP_SUN_RAYS=2` into `sun-rays-2/`, each with the forms the
+//! plain file has (`heap-2097152/`, `wave32/`, `wave32/heap-2097152/`): the programs that
+//! trace one and two rays a pixel where the plain file traces four
+//! (`larp_gpu::sun_rays`, `LARP_SUN_RAYS`).
+//!
+//! The wave-rows probe (`shaders/probe/wave_rows.compute.hlsl`, `build_support/wave_probe.rs`)
+//! is compiled for each group size `LARP_WAVE_ROWS` covers, with `-DTHREADS=<n>`, into
+//! `probe/wave-rows-<n>.compute.dxil`: the layer runs it once at start when that switch is on
+//! (`larp_gpu`'s `waverows.rs`).
+//!
 //! The script runs again when anything under `shaders/` changes, when the
 //! resolved dxc.exe does (with `DXC`, and `PATH` and `PATHEXT` when the
 //! compiler is found by them; one that is no file cannot be watched, and the
@@ -54,6 +66,8 @@ mod shader_sources;
 mod dxc_path;
 #[path = "build_support/wave_pin.rs"]
 mod wave_pin;
+#[path = "build_support/wave_probe.rs"]
+mod wave_probe;
 use shader_sources::source_files;
 
 fn main() {
@@ -81,6 +95,10 @@ fn main() {
     }
     replacements();
 }
+
+/// The folders of the sun shadow programs compiled for fewer rays a pixel than the plain
+/// file's four, and each one's define (`larp_gpu::sun_rays::SunRays::folder`).
+const SUN_RAYS: [(&str, &str); 2] = [("sun-rays-1", "LARP_SUN_RAYS=1"), ("sun-rays-2", "LARP_SUN_RAYS=2")];
 
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
@@ -123,6 +141,26 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
+/// Whether a source takes the view heap's layout (`view_heap_layout.hlsli`), by its own line or through a
+/// file it includes: it is compiled for both sizes of the heap then. A source whose larger form is missing
+/// keeps every program of a run on the smaller heap (`shader_replace::missing_wide_variants`), so one that
+/// takes the layout through `table_views.hlsli` or `mesh_common.hlsli` alone must not be passed over.
+fn takes_layout(dir: &Path, source: &str, seen: &mut Vec<String>) -> bool {
+    source
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("#include")?.split('"').nth(1))
+        .any(|name| {
+            if name == "view_heap_layout.hlsli" {
+                return true;
+            }
+            if seen.iter().any(|s| s == name) {
+                return false;
+            }
+            seen.push(name.to_owned());
+            std::fs::read_to_string(dir.join(name)).is_ok_and(|text| takes_layout(dir, &text, seen))
+        })
+}
+
 /// The compiler: a file's path wherever one can be told, so that it is
 /// watched (`replacements`) and the file watched is the file run.
 fn dxc() -> PathBuf {
@@ -160,6 +198,40 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+/// The views a replacement's source names with `LARP_DIRECT_VIEW(register, root parameter, entry,
+/// end)`: the four numbers of each (decimal or `0x` hex), in the source's order. Lines of
+/// preprocessor directives and of `//` comments are not read; a use with anything but four
+/// numbers fails the build.
+fn direct_views(source: &str) -> Vec<[u32; 4]> {
+    const MACRO: &str = "LARP_DIRECT_VIEW(";
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or_default();
+        if code.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut rest = code;
+        while let Some(at) = rest.find(MACRO) {
+            let args = &rest[at + MACRO.len()..];
+            let end = args.find(')').unwrap_or_else(|| panic!("LARP_DIRECT_VIEW without `)`: {line}"));
+            let numbers: Vec<u32> = args[..end]
+                .split(',')
+                .map(|w| {
+                    let w = w.trim().trim_end_matches('u');
+                    match w.strip_prefix("0x") {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => w.parse(),
+                    }
+                    .unwrap_or_else(|_| panic!("LARP_DIRECT_VIEW takes four numbers: {line}"))
+                })
+                .collect();
+            out.push(<[u32; 4]>::try_from(numbers).unwrap_or_else(|_| panic!("LARP_DIRECT_VIEW takes four numbers: {line}")));
+            rest = &args[end..];
+        }
+    }
+    out
+}
+
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -335,9 +407,16 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| {
-            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
-        });
+        let uses_layout = takes_layout(&sources, &source, &mut Vec::new());
+        if !uses_layout {
+            failed.push(format!(
+                "{}: takes no view_heap_layout.hlsli, itself or through an include, so it would have no version for \
+                 the larger view heap (AMD), and one replacement without it keeps every program of a run on the \
+                 smaller heap: include it",
+                path.display()
+            ));
+            continue;
+        }
         let uses_rt_counts = source.contains("LARP_RT_COUNTS");
         let rt_counts: Vec<&'static str> =
             (uses_rt_counts && rt_counts_enabled).then_some("LARP_RT_COUNTS=1").into_iter().collect();
@@ -345,6 +424,9 @@ fn replacements() {
         // is compiled with it too, into `quad/` (and `quad/heap-2097152/`): its
         // quad mask variant (`shader_replace::apply_quad`).
         let quad_mask = profile == "ps_6_6" && source.contains("LARP_QUAD_MASK");
+        // A source that reads `LARP_RR_HISTORY` is compiled with it too, into `rr/` (and
+        // `rr/heap-2097152/`): what Ray Reconstruction takes in its place (`shader_replace::RR`).
+        let ray_reconstruction = source.contains("LARP_RR_HISTORY");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
@@ -356,13 +438,87 @@ fn replacements() {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
         }))
         .collect();
+        // A source that names table constant views with `LARP_DIRECT_VIEW(register, root
+        // parameter, entry, end)` (`table_constants.hlsli`) is compiled with
+        // `LARP_DIRECT_CONSTANTS` too, into `direct/` (and `direct/heap-2097152/`), with the
+        // views listed in `direct/<name>.direct`: the form that reads them through root SRVs
+        // of their own (`shader_replace`'s `DIRECT`).
+        let direct_views = direct_views(&source);
+        let direct_dir = out.join("direct");
+        if !direct_views.is_empty() {
+            std::fs::create_dir_all(&direct_dir).unwrap_or_else(|e| panic!("{}: {e}", direct_dir.display()));
+            let list = direct_dir.join(format!("{name}.direct"));
+            let text: String = direct_views.iter().map(|v| format!("{} {} {} {}\n", v[0], v[1], v[2], v[3])).collect();
+            if std::fs::read_to_string(&list).ok().as_deref() != Some(text.as_str()) {
+                std::fs::write(&list, &text).unwrap_or_else(|e| panic!("{}: {e}", list.display()));
+            }
+        }
+        let direct: Vec<(PathBuf, Option<u32>, &str)> = [(direct_dir.clone(), uses_layout.then_some(1_000_000), "-O3")]
+            .into_iter()
+            .chain(uses_layout.then(|| (direct_dir.join("heap-2097152"), Some(2_097_152), "-O3")))
+            .filter(|_| !direct_views.is_empty())
+            .collect();
         let quad: Vec<(PathBuf, Option<u32>, &str)> = [(out.join("quad"), uses_layout.then_some(1_000_000), "-O3")]
             .into_iter()
             .chain(uses_layout.then(|| (out.join("quad").join("heap-2097152"), Some(2_097_152), "-O3")))
             .filter(|_| quad_mask)
             .collect();
-        for ((dir, heap_size, opt_flag), quad) in
-            variants.into_iter().map(|v| (v, false)).chain(quad.into_iter().map(|v| (v, true)))
+        let rr: Vec<(PathBuf, Option<u32>, &str)> = [(out.join("rr"), uses_layout.then_some(1_000_000), "-O3")]
+            .into_iter()
+            .chain(uses_layout.then(|| (out.join("rr").join("heap-2097152"), Some(2_097_152), "-O3")))
+            .filter(|_| ray_reconstruction)
+            .collect();
+        // A source that takes `LARP_SUN_RAYS` is compiled for one and two rays too, into
+        // `sun-rays-1/` and `sun-rays-2/` (and their `heap-2097152/`).
+        let sun_rays = source.contains("LARP_SUN_RAYS");
+        let sun: Vec<((PathBuf, Option<u32>, &str), Option<&'static str>)> = SUN_RAYS
+            .iter()
+            .filter(|_| sun_rays)
+            .flat_map(|(folder, define)| {
+                [(out.join(folder), uses_layout.then_some(1_000_000), "-O3")]
+                    .into_iter()
+                    .chain(uses_layout.then(|| (out.join(folder).join("heap-2097152"), Some(2_097_152), "-O3")))
+                    .map(|v| (v, Some(*define)))
+            })
+            .collect();
+        // The two programs that sort the ray-traced sun shadow's tiles into ray-rate classes
+        // (`sun_tile_classes.hlsli`) are compiled with `SUN_FULL_RATE` too, into `sun-full-rate/`
+        // (and its `heap-2097152/`): every traced tile in the full-rate class
+        // (`shader_replace`'s `SUN_FULL_RATE`, `LARP_SUN_FULL_RATE=1`).
+        let sun_classes = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("sun_tile_classes.hlsli")
+        });
+        let full_rate: Vec<(PathBuf, Option<u32>, &str)> =
+            [(out.join("sun-full-rate"), uses_layout.then_some(1_000_000), "-O3")]
+                .into_iter()
+                .chain(uses_layout.then(|| (out.join("sun-full-rate").join("heap-2097152"), Some(2_097_152), "-O3")))
+                .filter(|_| sun_classes)
+                .collect();
+        // CS_DenoiseShadowMaskPoissonDisc (b1eb5db361c10621) is compiled with
+        // `LARP_SHADOW_LEAST_WIDTH=0` too, into `shadow-least-width-0/` (and its `heap-2097152/`):
+        // the console's rule, a cell of width 0 stored as traced (`shader_replace`'s
+        // `shadow_least_width_off`, `LARP_LOCAL_SHADOW_LEAST_WIDTH=0`). The plain file has 5.
+        let least_width: Vec<((PathBuf, Option<u32>, &str), Option<&str>)> =
+            [("LARP_SHADOW_LEAST_WIDTH", "shadow-least-width-0", "LARP_SHADOW_LEAST_WIDTH=0")]
+        .into_iter()
+        .filter(|(mark, ..)| source.contains(mark))
+        .flat_map(|(_, folder, define)| {
+            [(out.join(folder), uses_layout.then_some(1_000_000), "-O3")]
+                .into_iter()
+                .chain(uses_layout.then(|| (out.join(folder).join("heap-2097152"), Some(2_097_152), "-O3")))
+                .map(move |v| (v, Some(define)))
+        })
+        .collect();
+        for ((dir, heap_size, opt_flag), define) in variants
+            .into_iter()
+            .map(|v| (v, None))
+            .chain(quad.into_iter().map(|v| (v, Some("LARP_QUAD_MASK=1"))))
+            .chain(rr.into_iter().map(|v| (v, Some("LARP_RR_HISTORY=1"))))
+            .chain(sun)
+            .chain(full_rate.into_iter().map(|v| (v, Some("SUN_FULL_RATE=1"))))
+            .chain(least_width)
+            // (the direct constants form: of the plain file only; the other variants are plain forms)
+            .chain(direct.into_iter().map(|v| (v, Some("LARP_DIRECT_CONSTANTS=1"))))
         {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
@@ -372,9 +528,7 @@ fn replacements() {
                 continue;
             }
             let mut defines = rt_counts.clone();
-            if quad {
-                defines.push("LARP_QUAD_MASK=1");
-            }
+            defines.extend(define);
             jobs.push((path.clone(), to, profile, heap_size, opt_flag, defines, None));
         }
         // The AMD variant pinned to waves of 32 (`wave_pin`), -O3 for each heap size, compiled
@@ -385,10 +539,15 @@ fn replacements() {
             std::fs::create_dir_all(&copies).unwrap_or_else(|e| panic!("{}: {e}", copies.display()));
             let copy = copies.join(format!("{name}.hlsl"));
             let wave32 = out.join("wave32");
-            for (dir, heap_size) in [(wave32.clone(), uses_layout.then_some(1_000_000))]
-                .into_iter()
-                .chain(uses_layout.then(|| (wave32.join("heap-2097152"), Some(2_097_152))))
-            {
+            // (and, of a source that takes `LARP_SUN_RAYS`, under `sun-rays-<n>/wave32`)
+            let pinned_sets = std::iter::once((wave32.clone(), None)).chain(
+                SUN_RAYS.iter().filter(|_| sun_rays).map(|(folder, define)| (out.join(folder).join("wave32"), Some(*define))),
+            );
+            for (dir, heap_size, define) in pinned_sets.flat_map(|(wave32, define)| {
+                [(wave32.clone(), uses_layout.then_some(1_000_000), define)]
+                    .into_iter()
+                    .chain(uses_layout.then(|| (wave32.join("heap-2097152"), Some(2_097_152), define)))
+            }) {
                 std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                 let to = dir.join(format!("{name}.dxil"));
                 if !(uses_rt_counts && rt_counts_changed)
@@ -399,17 +558,29 @@ fn replacements() {
                 if std::fs::read_to_string(&copy).ok().as_deref() != Some(pinned.as_str()) {
                     std::fs::write(&copy, &pinned).unwrap_or_else(|e| panic!("{}: {e}", copy.display()));
                 }
-                jobs.push((
-                    copy.clone(),
-                    to,
-                    profile,
-                    heap_size,
-                    "-O3",
-                    rt_counts.clone(),
-                    Some(sources.clone()),
-                ));
+                let mut defines = rt_counts.clone();
+                defines.extend(define);
+                jobs.push((copy.clone(), to, profile, heap_size, "-O3", defines, Some(sources.clone())));
             }
         }
+    }
+    // The wave-rows probe (`shaders/probe/wave_rows.compute.hlsl`; `larp_shader::emit::wave_rows`,
+    // `larp_gpu`'s `waverows.rs`): compiled once for each group size the rule covers, into
+    // `probe/`, a folder no replacement is read from. It declares its own wave size.
+    let probe = shaders.join(wave_probe::SOURCE[0]).join(wave_probe::SOURCE[1]);
+    if probe.is_file() {
+        let from = modified(&probe);
+        let dir = out.join(wave_probe::FOLDER);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        for (define, name) in wave_probe::FILES {
+            let to = dir.join(name);
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((probe.clone(), to, "cs_6_6", None, "-O3", vec![define], None));
+        }
+    } else {
+        failed.push(format!("{}: the wave-rows probe's source is missing", probe.display()));
     }
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so

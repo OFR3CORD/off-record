@@ -1479,6 +1479,7 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
+                crate::overlay::output_is(size[0], size[1]);
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -2179,6 +2180,9 @@ pub(crate) fn present(
                 "frame generation: the first frame with inputs"
             );
         }
+    }
+    if generator == Generator::Mvfg && !crate::mvfg::prepared() {
+        return aside(p, &STEPPED_ASIDE);
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);

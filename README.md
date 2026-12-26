@@ -27,6 +27,8 @@ game files, and it does not tell you where to get them.
   and `reflex.license.txt`).
 - Microsoft's Direct3D 12 Agility SDK runtime (`bin\D3D12\D3D12Core.dll`) and the Visual C++ runtime
   DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), under Microsoft's redistribution terms.
+- SDL 3 (`bin\SDL3.dll`) for Switch Pro, 8BitDo and generic pads, under its zlib licence
+  (`bin\LICENSE-SDL3.txt`).
 
 **What it does not include:** any game files. No game executable, no game archives, no game assets, no
 saves.
@@ -51,14 +53,14 @@ starts reuse the cache and are much faster.
 
 ## Performance
 
-| Output | Rendered at | Ray tracing | Frame generation | Average fps | 1% low |
-|---|---|---|---|---|---|
-| 2560x1440 | 1707x960 (DLSS Quality) | on | off | **51.9** | 32.9 |
-| 3840x2160 | 2560x1440 (DLSS Quality) | on | off | **36.2** | 23.5 |
+| Version | Output | Rendered at | Average fps | 1% low |
+|---|---|---|---|---|
+| **0.2.0** | 2560x1440 | 1707x960 (DLSS Quality) | **52.1** | **36** |
+| 0.1.1 | 2560x1440 | 1707x960 (DLSS Quality) | 47.8 | 30 |
 
-Frame generation 2x (DLSS frame generation, RTX 40 series and newer) shows up to twice as many frames as these numbers; we have not benchmarked it yet.
+Each is the mean of two runs, flown in turn (0.1.1, 0.2.0, 0.2.0, 0.1.1) on a warm shader cache at 13:00 game time: ray-traced sun and local shadows on, global illumination High, frame generation off, a 60 fps cap. The graphics card was the limit in all four. Runs with other settings do not compare with these.
 
-The 1440p row is this release's own build, the average of the whole route on a warm shader cache. The 4K row is the average of two runs of the same code just before the rename to Off Record. Expect lower numbers on the first start while the shader cache fills, and on busy parts of the map.
+Frame generation 2x (DLSS frame generation, RTX 40 series and newer) shows up to twice as many frames as these numbers; we have not benchmarked it yet. Expect lower numbers on the first start while the shader cache fills, and on busy parts of the map.
 
 The numbers come from the built-in [benchmark](#benchmark) on the PC above.
 
@@ -93,7 +95,7 @@ The numbers come from the built-in [benchmark](#benchmark) on the PC above.
 5. Pick your settings: for example output resolution, upscaler and frame generation.
 6. Select **Start**.
 
-**The first start takes a while.** The first Play builds the shader cache for your PC while the game loads: on our test PC a cold start made about 45,000 pipelines and took 5 to 10 minutes before the world appeared. Let it finish. After that first run the launcher's pre-compile rebuilds the cache on its own when a new Off Record build arrives, before you play. This happens once, and again only after a graphics driver update or an Off Record update that changes the shader cache key. Close other heavy programs during it: it uses a lot of memory.
+**The first start takes a while.** The first Play builds the shader cache for your PC while the game loads. That takes about 20 to 30 minutes on a fast PC and longer on a slower one, once. Let it finish. After that first run the launcher's pre-compile rebuilds the cache on its own when a new Off Record build arrives, before you play. This happens again only after a graphics driver update or an Off Record update that changes the shader cache key. **Version 0.2.0 is such an update.** Switching Ray Reconstruction on also makes a part of the shaders again, once. Close other heavy programs during it: it uses a lot of memory.
 
 On the first start, wait for the shader compilation counter at the top of the window to reach 100%. The
 keyboard, mouse and controller do not respond until it does.
@@ -146,10 +148,10 @@ DualShock 4 controllers (USB and Bluetooth). The full guide is
 - **Change key bindings:** in game, open `F10` > Controls. You can also copy
   [docs/controls.example.ini](docs/controls.example.ini) to `controls.ini` and edit it.
 - **PlayStation controllers:** close Steam and DS4Windows before you start the game. Both create virtual
-  controllers that get in the way. Adaptive triggers, the light bar and PlayStation button prompts turn on
-  automatically.
-- **Other controllers** (Switch Pro, 8BitDo, generic pads): put the official `SDL3.dll` (3.4.x or newer)
-  next to `off-record.exe`. See the controls guide.
+  controllers that get in the way. PlayStation button prompts turn on automatically, and so do the DualSense's
+  adaptive triggers and light bar.
+- **Other controllers** (Switch Pro, 8BitDo, generic pads) work through SDL 3, which is in the release zip
+  (`bin\SDL3.dll`). See the controls guide.
 
 ## Benchmark
 
@@ -158,8 +160,8 @@ different settings or builds can be compared.
 
 What it does, step by step:
 
-1. It presses `A` through the start screens to continue your latest save, and waits for the world to show
-   (up to 5 minutes).
+1. It presses `A` through the start screens to continue your latest save, and waits for the world to show.
+   It gives up after 5 minutes in which no shader was made, or after 30 minutes in all.
 2. It waits until no shader pipelines have been queued for 5 seconds (up to 2 minutes).
 3. It flies the route: about 170 seconds, a fast stretch and a slow stretch. It does not measure the
    opening 5-second hold.
@@ -174,7 +176,7 @@ and over 100 ms.
 |---|---|
 | `0` | The route was flown and measured. |
 | `3` | The flight failed (the route did not start or did not finish, or too few frames were measured). |
-| `4` | The world did not show within 5 minutes. |
+| `4` | The world did not show in time. |
 
 Switches:
 
@@ -184,7 +186,7 @@ Switches:
 | `LARP_BENCH_CLOCK=13:00` | Starts the game's clock at 13:00 (any `HH:MM`) so every run starts at the same time of day. The clock then runs at its normal rate. Use it for comparable runs: lighting changes a lot from day to night. |
 | `LARP_BENCH_CSV=<file>` | Also writes one CSV row per frame to that file. Off Record never overwrites a file, so give each run a new name. |
 
-The launcher has no benchmark button yet. To run it, open a Command Prompt in the Off Record folder:
+The launcher's **Benchmark** page runs it with one click. To run it by hand, open a Command Prompt in the Off Record folder:
 
 ```bat
 set LARP_BENCH=city
@@ -239,8 +241,10 @@ folder. You can also set them as environment variables. An environment variable 
 | `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance` | Render size while upscaling. The default is `performance`. |
 | `LARP_FRAME_GENERATION` | `off`, `2x` to `6x` | Generated frames between the game's frames. Needs upscaling on. |
 | `LARP_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode. The default is `on`. |
+| `LARP_RR` | `0`, `1` | NVIDIA DLSS Ray Reconstruction for the ray-traced reflections. The default is off. The launcher has it under Upscaling. |
+| `LARP_SUN_RAYS` | `1`, `2`, `4` | Rays a pixel for the ray-traced sun shadows. `F10` has it under Upscaling, Detail. |
 | `LARP_HDR` | `0`, `1` | HDR10 output when Windows HDR is on. |
-| `LARP_PERF_OVERLAY` | `mini`, `medium` | Shows the performance overlay from the start. `F9` turns it on and off in game. |
+| `LARP_PERF_OVERLAY` | `mini`, `medium` | Shows the performance overlay from the start. In game, `F9` steps through small, medium and off. |
 | `LARP_BENCH` | `city` | Runs the [benchmark](#benchmark). |
 | `LARP_LOG` | a log filter | Log detail (see [Logs and bug reports](#logs-and-bug-reports)). |
 | `LARP_CACHE_DIR`, `LARP_DATA_DIR` | a folder | Moves the shader cache or the saves and settings. The defaults are `%LOCALAPPDATA%\OffRecord\cache` and `%LOCALAPPDATA%\OffRecord\data`. |
@@ -279,16 +283,18 @@ shader cache key, so every player translates every shader again. This includes f
 
 ## Known issues
 
-- **Slow first start.** The first start translates the game's shaders and compiles them. It can take
-  several minutes, and input stays off until compilation reaches 100%. Pipelines are compiled again
+- **Slow first start.** The first start translates the game's shaders and compiles them. It takes about
+  20 to 30 minutes on a fast PC and longer on a slower one, and input stays off until compilation reaches 100%. Pipelines are compiled again
   after a graphics driver update, and shaders are translated again after an Off Record update that
   changes the shader cache key.
 - **"Device removed" on NVIDIA cards** (`0x887A0005`). Set the shader heap with `nv-profile` as shown in
   [Install and first run](#install-and-first-run).
 - **Some features need the supported build of the game.** The benchmark route, the trainer, first-person
   view and several fixes check the game's executable first. On another build they stay off.
-- **Visual glitches.** Some surfaces can show black specks or other errors with ray tracing on. Report
-  them with a screenshot and the log zip.
+- **Visual glitches.** Roads can show small dark specks in low sun, and some surfaces can show other errors
+  with ray tracing on. Light from outside can look grainy on shiny floors. Report what you see with a
+  screenshot and the log zip.
+- **Longer pauses.** The game can stop for a tenth of a second or more now and then.
 - **AMD cards** are less tested than NVIDIA cards.
 - **Frame generation** needs upscaling on (DLSS, FSR or DittoSR). DLSS frame generation needs an RTX 40
   or 50 series card.

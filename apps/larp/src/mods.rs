@@ -6,7 +6,7 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\OffRecord\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, larp loads them as without it.
 //! - A `winmm.dll` proxy beside `off-record.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -362,12 +362,14 @@ fn load_folders(
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
-pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
+/// Whether mods are off for this start (`LARP_NO_MODS=1`).
+fn mods_off() -> bool {
+    std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The mods folders in search order, there or not: `<larp-root>\mods`,
+/// `<exe-dir>\mods` and `%LOCALAPPDATA%\OffRecord\mods`.
+fn mods_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -380,8 +382,16 @@ pub fn load_mods() {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("OffRecord").join("mods"));
     }
+    dirs
+}
 
-    let folders: Vec<Vec<PathBuf>> = dirs
+/// Loads `.dll` and `.asi` mods from the mods folders ([`mods_dirs`],
+/// [`load_folders`]).
+pub fn load_mods() {
+    if mods_off() {
+        return;
+    }
+    let folders: Vec<Vec<PathBuf>> = mods_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
@@ -397,6 +407,7 @@ pub fn load_mods() {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+            larp_core::leaving::foreign_code();
             eprintln!("Mod {name} loaded ({}).", dll.display());
         }
         ModEvent::Failed(dll, code) => {

@@ -207,6 +207,13 @@ impl GraphicsState {
         }
     }
 
+    /// The targets it draws to, as text: their formats and the depth format
+    /// (`make::fades_ahead`'s choice of quad mask variants).
+    pub(crate) fn target_set(&self) -> String {
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        format!("{:?} {}", &self.targets.RTFormats[..n], self.depth_format.0)
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -877,6 +884,10 @@ impl HostPipeline {
             .zip(&bound)
             .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
             .collect::<Option<_>>()?;
+        // Each stage's code, held until the pipeline is made (`super::code`): the translation's
+        // own, or with `LARP_DROP_PROGRAMS` read again where the sweep let go of it.
+        let codes: Vec<super::code::Held<'_>> =
+            stages.iter().zip(&picked).map(|(&(s, _, _), &t)| s.code(t)).collect::<Option<_>>()?;
         let mut samplers = Vec::new();
         // Each stage's immediate samplers (by its place in `bound`), and the
         // tables' ranges, alive until the root signature is made.
@@ -975,17 +986,17 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            picked.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(picked.get(i).copied());
+        let dxil = |i: usize| code_slice(codes.get(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1101,9 +1112,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = picked.get(1);
-            let vs = &picked[0].host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = codes.get(1);
+            let vs = &codes[0];
+            match larp_shader::emit::rect_list_gs(vs, ps.map(|c| &**c)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1484,11 +1495,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what holds it while the
+/// pipeline is made (none for an absent stage): what [`HostPipeline::new`]'s
+/// `code` points the description at.
+fn code_slice<'a>(code: Option<&'a super::code::Held<'_>>) -> &'a [u8] {
+    code.map_or(&[], |c| &**c)
 }
 
 /// A stage's translation: its program's quad mask variant, the one that reads
@@ -2003,6 +2014,7 @@ mod direct_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            code: Default::default(),
         };
         let plan = Plan::of(&t);
         assert_eq!(plan.direct, [d]);
@@ -2034,6 +2046,7 @@ mod direct_tests {
                 stores_images: false,
                 threads: None,
                 replaced: false,
+                code: Default::default(),
             }));
             cell
         };
@@ -2091,6 +2104,7 @@ mod direct_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            code: Default::default(),
         }));
         Arc::new(Shader {
             stage: "stage",

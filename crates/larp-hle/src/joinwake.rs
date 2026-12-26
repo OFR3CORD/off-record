@@ -199,6 +199,7 @@ unsafe extern "C" fn ended(regs: *mut Regs) {
     let us = now_us().saturating_sub(at);
     COUNTS[4].fetch_add(1, Relaxed);
     COUNTS[6].fetch_add(us, Relaxed);
+    larp_gpu::hitch::cost(larp_gpu::hitch::Cost::MainJoin, us);
     if us >= MARK.as_micros() as u64 {
         COUNTS[5].fetch_add(1, Relaxed);
     }

@@ -409,7 +409,20 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes that does not overlap
 /// `[src, src + len)` (forward copy, not `memmove`-safe).
+///
+/// What of the source lies on the card alone (`crate::heapsplit`) is read
+/// there.
+#[track_caller]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    match crate::heapsplit::read(src, dst, len) {
+        0 => copy_title(src, dst, len),
+        n if n == len => true,
+        n => copy_title(src.wrapping_add(n), dst.wrapping_add(n), len - n),
+    }
+}
+
+/// [`copy_known`] of title memory itself, whatever the card has.
+pub(crate) fn copy_title(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();

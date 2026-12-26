@@ -75,6 +75,20 @@
 //!   reads as well as `f32`, reads already two or three dwords wide, any
 //!   alignment of 4 or more, and offsets added by `or` where the base's low
 //!   bits are proved zero (from VODKA's raw widening, 175d868 / 2a524c5).
+//! - [`LICM`] (not in [`ALL`]; `LARP_LICM=1`): pure, non-trapping loop-invariant
+//!   instructions are hoisted out of natural loops to their dominating
+//!   preheader (splitting a conditional entry edge lazily when needed).
+//!   `LARP_LICM_CBUF=1` (0 by default) also moves constant buffer rows at
+//!   constant indices out of blocks that run conditionally. From Darner
+//!   ce6bd9ca by Jesper-Andersson (GPL-3.0-or-later).
+//!
+//! - [`MASKS`] (not in [`ALL`]; `LARP_MASK_ALGEBRA=1`): the lane masks' chains of `i1`
+//!   selects, `and`s, `or`s and `xor`s are read as boolean functions of the `i1`s they
+//!   start from, simplified by what the branches above each block say, and made again
+//!   where that takes fewer instructions (`opt/masks.rs`).
+//! - [`HALF_CUT`] (not in [`ALL`]; `LARP_HALF_CUT=1`): an interpolant the lowering
+//!   narrowed to a half toward zero and only widens again is cut on the float's own bits
+//!   (`opt/half_cut.rs`).
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -82,7 +96,12 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
+mod classes;
 mod guarded_facts;
+mod half_cut;
+mod masks;
+#[cfg(test)]
+mod model;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -150,10 +169,64 @@ pub const FAST_FP: u32 = 65536;
 /// an add for a compare and a select. Exact; its own bit so that it can be
 /// left out to compare.
 pub const LEGACY_SIGN: u32 = 1 << 17;
+/// Not in [`ALL`] (opt-in, `LARP_LICM=1` or `LARP_SHADER_OPT` naming it): pure
+/// loop-invariant code motion to dominating loop preheaders (Darner ce6bd9ca).
+pub const LICM: u32 = 1 << 18;
+/// Not in [`ALL`] and not a bit `LARP_SHADER_OPT` names (`LARP_MASK_ALGEBRA=1`,
+/// `emit::rule_passes`): the lane masks' chains of `i1` selects read as boolean functions
+/// and made again where that takes fewer instructions, with what the branches above a
+/// block say about them (`opt/masks.rs`). Exact.
+pub const MASKS: u32 = 1 << 19;
+/// The translator rules of 2026-12-23, each behind a switch of its own and off by
+/// default: beside the passes `LARP_SHADER_OPT` gives, never among them.
+pub const RULES: u32 = MASKS | HALF_CUT;
+/// Not in [`ALL`] and not a bit `LARP_SHADER_OPT` names (`LARP_HALF_CUT=1`): a float the
+/// lowering narrowed to a half toward zero, whose bits only widenings read, cut on its own
+/// bits (`opt/half_cut.rs`). Exact. (Bit 20 is `emit::OPT_F16_OPS`.)
+pub const HALF_CUT: u32 = 1 << 21;
 /// Every pass on by default.
 pub const ALL: u32 = MODULE | FIRST | LOOP_FOLD;
 /// Every bit `LARP_SHADER_OPT` can name: [`ALL`] and the opt-in ones.
-pub const KNOWN: u32 = ALL | FAST_FP;
+pub const KNOWN: u32 = ALL | FAST_FP | LICM;
+/// The bits of [`KNOWN`] that the lowering reads and no pass over the module answers to.
+pub const LOWERING: u32 = FIRST | LOOP_FOLD;
+
+/// What [`Module::optimise`] is given of the passes asked (`emit::shader_opt`): every bit
+/// that is a pass over the module. Taken from [`KNOWN`], not listed: until 2026-12-23 the
+/// caller listed `MODULE | FAST_FP`, which left [`LICM`] out, and `LARP_LICM=1` ran nothing
+/// in any translation. A pass added to [`KNOWN`] reaches the module unless it is named in
+/// [`LOWERING`] (`shader.rs`'s tests hold every bit to that); so do the rules with switches
+/// of their own ([`RULES`]).
+pub const fn module_passes(asked: u32) -> u32 {
+    asked & (KNOWN & !LOWERING | RULES)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the passes the last [`Module::optimise`] on this thread was given.
+    pub(crate) static GIVEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`licm_cbuf`] as asked on this thread.
+    pub(crate) static TEST_LICM_CBUF: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
+/// conditionally ([`Module::can_hoist`]): 0 (the default) none, 1 constant buffer rows at
+/// constant indices, 2 also descriptor handles. At 1 a row is read in front of the test that
+/// guards it (134 programs of the corpus with root constant buffers, 8 without), and that such
+/// a row always lies inside the buffer bound is not shown: off until it is. Keyed by the
+/// shader cache (`crate::SWITCHES`).
+fn licm_cbuf() -> u32 {
+    #[cfg(test)]
+    if let Some(level) = TEST_LICM_CBUF.get() {
+        return level;
+    }
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("LARP_LICM_CBUF").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -456,6 +529,55 @@ struct Tree {
     idom: Vec<usize>,
 }
 
+/// Fine-grained classification of `Effect::Writes` `dx.op.*` calls for
+/// non-aliasing tracking and barrier elimination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    /// Stage output sinks (`storeOutput*`, `emitIndices`, etc.): never alias
+    /// buffers, textures, LDS, private memory, or wave lanes.
+    OutputOnly,
+    /// Resource buffer/texture stores and atomics: invalidate DXIL resource
+    /// reads, never alias LDS, non-escaping private memory, or wave lanes.
+    ResourceMemory,
+    /// `dx.op.barrier`: synchronises shared/UAV memory according to mode bits;
+    /// never aliases non-escaping thread-private memory.
+    Barrier,
+    /// `dx.op.discard` or any unrecognised side-effecting call.
+    All,
+}
+
+fn write_kind(f: &Func) -> WriteKind {
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    if name == "barrier" {
+        WriteKind::Barrier
+    } else if name.starts_with("storeOutput")
+        || name.starts_with("storeVertexOutput")
+        || name.starts_with("storePrimitiveOutput")
+        || matches!(
+            name,
+            "emitIndices" | "setMeshOutputCounts" | "emitStream" | "cutStream"
+        )
+    {
+        WriteKind::OutputOnly
+    } else if name.starts_with("bufferStore")
+        || name.starts_with("rawBufferStore")
+        || name.starts_with("textureStore")
+        || name.starts_with("atomicBinOp")
+        || name.starts_with("atomicCompareExchange")
+    {
+        WriteKind::ResourceMemory
+    } else {
+        WriteKind::All
+    }
+}
+
+/// A natural loop detected via the dominator tree.
+struct NaturalLoop {
+    header: usize,
+    in_loop: Vec<bool>,
+    size: usize,
+}
+
 /// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
@@ -629,12 +751,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | GUARDED | INT_RANGE) != 0)
+        #[cfg(test)]
+        GIVEN.set(passes);
+        // [`HALF_CUT`] first: it reads the lowering's own instructions, before any pass
+        // has changed them, and without the registers nobody reads.
+        if passes & HALF_CUT != 0 && !self.narrowed.is_empty() {
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
+            self.cut_halves();
+        }
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | GUARDED | INT_RANGE | LICM) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         // The rounds below ran out with the module still changing.
         let mut unsettled = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | GUARDED | INT_RANGE) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | GUARDED | INT_RANGE | LICM) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             let merges = passes & (FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE) != 0;
             // Values merged in one round can make two joins the same in
@@ -674,6 +805,15 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if passes & LICM != 0 {
+                    // Hoisted values are visible to REUSE and FOLD outside the loop
+                    // in the next round; the preheader it may split is a new block.
+                    let hoisted = self.licm();
+                    if hoisted {
+                        dead_clean = false;
+                    }
+                    changed |= hoisted;
+                }
                 if !changed {
                     break;
                 }
@@ -684,7 +824,7 @@ impl Module {
         // merges again with its calls' effects taken afresh (a wide load is a new call),
         // and leaves the dead-code pass to run again.
         let mut effects = effects;
-        for (pass, run) in [(COALESCE, Self::coalesce_raw_loads as fn(&mut Self) -> bool), (WIDE, Self::wide_raw_reads), (FINITE_MUL, if passes & LEGACY_SIGN != 0 { Self::simplify_legacy_mul_signed } else { Self::simplify_legacy_mul }), (IDIOMS, Self::fold_idioms), (FAST_FP, Self::contract_float_mads)] {
+        for (pass, run) in [(MASKS, Self::simplify_masks as fn(&mut Self) -> bool), (COALESCE, Self::coalesce_raw_loads), (WIDE, Self::wide_raw_reads), (FINITE_MUL, if passes & LEGACY_SIGN != 0 { Self::simplify_legacy_mul_signed } else { Self::simplify_legacy_mul }), (IDIOMS, Self::fold_idioms), (FAST_FP, Self::contract_float_mads)] {
             if passes & pass != 0 && run(self) {
                 dead_clean = false;
                 effects = effects.map(|_| self.effects());
@@ -1508,6 +1648,314 @@ impl Module {
             | "dot4" => true,
             _ => false,
         }
+    }
+
+    /// Whether instruction `i` inside a loop is pure, non-trapping, and safe to
+    /// hoist to the loop preheader (`guaranteed`: `i` executes on every entry
+    /// to the loop with the exact same active lanes as the preheader, before
+    /// any `dx.op.discard` or unknown side-effecting call).
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
+                self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
+            }
+            Op::Bin(Bin::SDiv, _, rhs) => self
+                .int_k(*rhs)
+                .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Gep(..) => true,
+            Op::Load(p) => {
+                // (A load outside a block that surely runs stays: the constant-table
+                // speculation main has needs its pointer tracing, which this tree lacks.)
+                let _ = p;
+                self.class(effects, i) == Effect::Pure && guaranteed
+            }
+            Op::Call(f, _) => {
+                if effects[*f as usize] != Effect::Pure {
+                    return false;
+                }
+                if guaranteed {
+                    return true;
+                }
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if let Op::Call(_, args) = &self.insts[i as usize].op
+                    && self.is_speculatable_pure_call(name, args)
+                {
+                    return true;
+                }
+                // `LARP_LICM_CBUF=1` (0 by default): a constant buffer row at a constant index reads
+                // the same in every lane and cannot fault (the translation's rows lie inside the
+                // buffer it binds), so it may leave a loop from a block that runs conditionally.
+                // At 2, a descriptor handle too: making one reads nothing until it is used (the
+                // use stays where it was).
+                (licm_cbuf() >= 1
+                    && name.starts_with("cbufferLoadLegacy")
+                    && matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                        if args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())))
+                    || (licm_cbuf() >= 2
+                        && matches!(name, "createHandleFromHeap" | "createHandleFromBinding" | "annotateHandle"))
+            }
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => false,
+        }
+    }
+
+    /// Whether every operand of instruction `i` is defined outside the loop
+    /// `in_loop` and dominates `dom_target`.
+    fn operands_invariant(
+        &self,
+        i: u32,
+        in_loop: &[bool],
+        def_block: &[usize],
+        idom: &[usize],
+        dom_target: usize,
+    ) -> bool {
+        let mut ok = true;
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(op) = v {
+                let b = def_block[op as usize];
+                if b == usize::MAX || in_loop[b] || !dominates(idom, b, dom_target) {
+                    ok = false;
+                }
+            }
+        });
+        ok
+    }
+
+    /// Splits conditional entry edge `entry_pred -> header` into
+    /// `entry_pred -> ph -> header`, updating header phis, `tree`, and outer
+    /// loop memberships.
+    fn split_preheader(
+        &mut self,
+        entry_pred: usize,
+        header: usize,
+        tree: &mut Tree,
+        loops: &mut [NaturalLoop],
+        cur_idx: usize,
+    ) -> usize {
+        let ph = self.new_block();
+        self.blocks[ph].term = Some(Term::Br(header));
+        match self.blocks[entry_pred].term {
+            Some(Term::CondBr(c, t, f)) => {
+                let t = if t == header { ph } else { t };
+                let f = if f == header { ph } else { f };
+                self.blocks[entry_pred].term = Some(Term::CondBr(c, t, f));
+            }
+            _ => unreachable!("split_preheader called on non-CondBr predecessor"),
+        }
+        for n in 0..self.blocks[header].phis.len() {
+            let p = self.blocks[header].phis[n];
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, from) in incoming {
+                    if *from == entry_pred {
+                        *from = ph;
+                    }
+                }
+            }
+        }
+        tree.idom.push(entry_pred);
+        tree.idom[header] = ph;
+        tree.preds.push(vec![entry_pred]);
+        for p in &mut tree.preds[header] {
+            if *p == entry_pred {
+                *p = ph;
+            }
+        }
+        tree.children.push(vec![header]);
+        for c in &mut tree.children[entry_pred] {
+            if *c == header {
+                *c = ph;
+            }
+        }
+        if let Some(pos) = tree.order.iter().position(|&b| b == header) {
+            tree.order.insert(pos, ph);
+        }
+        for (k, lp) in loops.iter_mut().enumerate() {
+            let in_outer = k != cur_idx && lp.in_loop[entry_pred] && lp.in_loop[header];
+            lp.in_loop.push(in_outer);
+            if in_outer {
+                lp.size += 1;
+            }
+        }
+        ph
+    }
+
+    /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
+    /// natural loops (innermost first) to their dominating preheader.
+    fn licm(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let mut tree = self.dominator_tree();
+        // Group all backedges `(latch -> header)` by header.
+        let mut latches_by_header: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if dominates(&tree.idom, s, b) {
+                    latches_by_header.entry(s).or_default().push(b);
+                }
+            }
+        }
+        if latches_by_header.is_empty() {
+            return false;
+        }
+        let n_blocks = self.blocks.len();
+        let mut loops: Vec<NaturalLoop> = Vec::with_capacity(latches_by_header.len());
+        for (header, latches) in latches_by_header {
+            if header == 0 {
+                continue;
+            }
+            let mut in_loop = vec![false; n_blocks];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let size = in_loop.iter().filter(|&&x| x).count();
+            loops.push(NaturalLoop {
+                header,
+                in_loop,
+                size,
+            });
+        }
+        // Innermost loops first, deterministically ordered by header.
+        loops.sort_by_key(|l| (l.size, l.header));
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        for idx in 0..loops.len() {
+            let header = loops[idx].header;
+            let outside_preds: Vec<usize> = tree.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| !loops[idx].in_loop[p])
+                .collect();
+            if outside_preds.len() != 1 {
+                continue;
+            }
+            let entry_pred = outside_preds[0];
+            let mut preheader = match self.blocks[entry_pred].term {
+                Some(Term::Br(t)) if t == header => Some(entry_pred),
+                Some(Term::CondBr(_, t, f)) if (t == header) != (f == header) => None,
+                _ => continue,
+            };
+
+            // Blocks reached unconditionally from `header` along a single-pred /
+            // single-succ `Term::Br` chain without any intervening
+            // `WriteKind::All` call (e.g. `dx.op.discard`). Instructions in
+            // these blocks (before any `WriteKind::All` in the block itself)
+            // run on every loop entry with the exact same active lanes as the
+            // preheader, preserving dynamic uniformity and preventing
+            // speculation past conditional branches or discards.
+            let mut guaranteed_blocks = vec![false; self.blocks.len()];
+            let mut cur = header;
+            loop {
+                if guaranteed_blocks[cur] {
+                    break;
+                }
+                guaranteed_blocks[cur] = true;
+                let has_barrier_exit = self.blocks[cur].body.iter().any(|&inst_id| {
+                    matches!(self.insts[inst_id as usize].op, Op::Call(f, _)
+                        if effects[f as usize] == Effect::Writes
+                            && write_kind(&self.funcs[f as usize]) == WriteKind::All)
+                });
+                if has_barrier_exit {
+                    break;
+                }
+                match self.blocks[cur].term {
+                    Some(Term::Br(next))
+                        if loops[idx].in_loop[next]
+                            && next != header
+                            && tree.preds[next].len() == 1
+                            && tree.preds[next][0] == cur =>
+                    {
+                        cur = next;
+                    }
+                    _ => break,
+                }
+            }
+            let loop_blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| loops[idx].in_loop[b])
+                .collect();
+
+            loop {
+                let mut round_changed = false;
+                for &b in &loop_blocks {
+                    let mut guaranteed = guaranteed_blocks[b];
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        if let Op::Call(f, _) = self.insts[i as usize].op
+                            && effects[f as usize] == Effect::Writes
+                            && write_kind(&self.funcs[f as usize]) == WriteKind::All
+                        {
+                            guaranteed = false;
+                        }
+                        let dom_target = preheader.unwrap_or(entry_pred);
+                        if self.can_hoist(&effects, i, guaranteed)
+                            && self.operands_invariant(
+                                i,
+                                &loops[idx].in_loop,
+                                &def_block,
+                                &tree.idom,
+                                dom_target,
+                            )
+                        {
+                            let ph = match preheader {
+                                Some(ph) => ph,
+                                None => {
+                                    let ph = self.split_preheader(
+                                        entry_pred,
+                                        header,
+                                        &mut tree,
+                                        &mut loops,
+                                        idx,
+                                    );
+                                    preheader = Some(ph);
+                                    ph
+                                }
+                            };
+                            self.blocks[ph].body.push(i);
+                            def_block[i as usize] = ph;
+                            round_changed = true;
+                            any_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round_changed {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// What kind of instruction `i` is for merging.
@@ -3563,6 +4011,21 @@ impl Module {
     /// (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
     /// analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
     /// impossible or unobservable at every use (accounting for host FTZ).
+    ///
+    /// NOT a source of bounds here, and not to be made one: a sampled texture's channel as
+    /// [0, 1] or [-1, 1] "because its format is normalised" (rule 4 of 2026-12-23, looked at
+    /// twice). The translator never knows a view's format, so the claim would have to be
+    /// checked by the host at every draw, with a second pipeline for the draws that fail it.
+    /// Counted on the five surface programs with every doubt settled in the rule's favour
+    /// (every texture normalised, no -0 rule, no overflow): 0.3 to 1.6 % of their static
+    /// instructions. Against that: programs that
+    /// pick textures from the view heap by a computed index pass no table the host could
+    /// check; the host may give a view another format than the title asked (`fits`, a UNORM
+    /// view of a typed float texture is made float); a title's heap sampler carries any
+    /// border colour, a NaN included, whatever the format; every program would have two
+    /// pipelines (0.3 to 1.8 s of driver compile each, and their memory); and the check
+    /// would run on the recording threads, which are the limit in heavy scenes, to save
+    /// card time.
     fn simplify_legacy_mul(&mut self) -> bool {
         self.simplify_legacy_mul_with(false)
     }
@@ -8480,7 +8943,7 @@ mod tests {
     fn pass_bits_are_distinct_and_every_one_is_on_by_default() {
         let bits = [
             DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, FINITE_MUL, HOIST, GUARDED, LOOP_FOLD,
-            INT_RANGE, IDIOMS, WIDE, DOM_LOADS, FAST_FP, LEGACY_SIGN,
+            INT_RANGE, IDIOMS, WIDE, DOM_LOADS, FAST_FP, LEGACY_SIGN, LICM,
         ];
         let mut seen = 0;
         for b in bits {
@@ -8491,6 +8954,7 @@ mod tests {
         assert_eq!(seen, KNOWN);
         assert_eq!(ALL, 65535 | LEGACY_SIGN);
         assert_eq!(ALL & FAST_FP, 0, "FAST_FP is opt-in");
+        assert_eq!(ALL & LICM, 0, "LICM is opt-in");
         assert_eq!(crate::emit::parse_shader_opt(Some("65536")), FAST_FP);
         assert_eq!(crate::emit::parse_shader_opt(Some("262143")), ALL | FAST_FP);
         // push-1216's passes, without LEGACY_SIGN.
@@ -8501,5 +8965,255 @@ mod tests {
             crate::emit::parse_shader_opt(Some("511")),
             ALL & !(HOIST | GUARDED | LOOP_FOLD | INT_RANGE | IDIOMS | WIDE | DOM_LOADS | LEGACY_SIGN)
         );
+    }
+
+    #[test]
+    fn licm_hoists_pure_invariants_splits_cond_entry_and_respects_traps() {
+        // Part 1: conditional entry + nested invariant chain + safe vs unsafe div/rem + reads/lanes.
+        let build = || {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+            let (k0, k1, k3, k7, km1) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(3),
+                k.m.i32(7),
+                k.m.i32(u32::MAX),
+            );
+            let n = k.m.call(k.b, inp, vec![k0, k0]);
+            let a = k.m.call(k.b, inp, vec![k1, k0]);
+            let d = k.m.call(k.b, inp, vec![k1, k1]); // potentially 0!
+            let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+
+            let idx = k.m.phi(head, i32t);
+            let acc = k.m.phi(head, i32t);
+            // Pure loop-invariant chain: must hoist into lazily split preheader.
+            let inv1 = k.m.bin(head, Bin::Mul, a, k3);
+            let inv2 = k.m.bin(head, Bin::Add, inv1, k7);
+            let inv_div_safe = k.m.bin(head, Bin::UDiv, inv2, k3);
+            let inv_cb = k.m.call(head, cb, vec![k0, k1]);
+            // Negative controls: MUST NOT hoist!
+            let unsafe_udiv = k.m.bin(head, Bin::UDiv, a, d);
+            let unsafe_sdiv_m1 = k.m.bin(head, Bin::SDiv, a, km1);
+            let mem_read = k.m.call(head, k.reads, vec![k0, k1]);
+            let lane_op = k.m.call(head, wave, vec![a, k1]);
+            // Combine everything into loop accumulator.
+            let t0 = k.m.bin(head, Bin::Add, acc, inv_div_safe);
+            let t1 = k.m.bin(head, Bin::Add, t0, inv_cb);
+            let t2 = k.m.bin(head, Bin::Add, t1, mem_read);
+            let t3 = k.m.bin(head, Bin::Add, t2, lane_op);
+            let t4 = k.m.bin(head, Bin::Xor, t3, unsafe_udiv);
+            let next_acc = k.m.bin(head, Bin::Xor, t4, unsafe_sdiv_m1);
+            let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+            let more = k.m.cmp(head, pred::IULT, next_idx, n);
+            k.m.terminate(head, Term::CondBr(more, head, exit));
+            k.m.set_phi(idx, vec![(k0, k.b), (next_idx, head)]);
+            k.m.set_phi(acc, vec![(k0, k.b), (next_acc, head)]);
+
+            let final_acc = k.m.phi(exit, i32t);
+            k.m.set_phi(final_acc, vec![(k0, k.b), (next_acc, head)]);
+            k.m.call(exit, k.writes, vec![k0, final_acc]);
+            k.m.terminate(exit, Term::Ret);
+            (k.m, k.b, head, inv1, inv2, inv_div_safe, inv_cb, unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op)
+        };
+
+        let (mut m, entry, head, inv1, inv2, inv_div_safe, inv_cb, unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op) =
+            build();
+        m.optimise(LICM);
+        // Edge `entry -> head` must have been split into a new preheader block.
+        let Some(Term::CondBr(_, ph, _)) = m.blocks[entry].term else {
+            panic!("entry should stay CondBr");
+        };
+        assert_ne!(ph, head, "conditional entry must split a dedicated preheader");
+        assert!(matches!(m.blocks[ph].term, Some(Term::Br(h)) if h == head));
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => unreachable!(),
+        };
+        // Invariant chain hoisted to `ph` in definition order!
+        for v in [inv1, inv2, inv_div_safe, inv_cb] {
+            assert!(m.blocks[ph].body.contains(&inst_id(v)), "{v:?} should be hoisted to preheader");
+            assert!(!m.blocks[head].body.contains(&inst_id(v)), "{v:?} should leave loop header");
+        }
+        // Negative controls stayed inside `head`!
+        for v in [unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op] {
+            assert!(m.blocks[head].body.contains(&inst_id(v)), "{v:?} must NOT be hoisted");
+            assert!(!m.blocks[ph].body.contains(&inst_id(v)), "{v:?} must NOT be in preheader");
+        }
+        // Header phis updated to reference `ph` instead of `entry`!
+        for &p in &m.blocks[head].phis {
+            let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
+            assert!(inc.iter().any(|&(_, from)| from == ph), "phi must name split preheader");
+            assert!(!inc.iter().any(|&(_, from)| from == entry), "phi must not name stale entry");
+        }
+        m.write();
+
+        // Part 2: nested loop hoists doubly-invariant expression out of BOTH loops.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let (outer, inner, outer_latch, exit) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        k.m.terminate(k.b, Term::Br(outer));
+        let oi = k.m.phi(outer, i32t);
+        k.m.terminate(outer, Term::Br(inner));
+        let ii = k.m.phi(inner, i32t);
+        let dbl_inv = k.m.bin(inner, Bin::Add, x, k4);
+        let use_it = k.m.bin(inner, Bin::Add, dbl_inv, ii);
+        k.m.call(inner, k.writes, vec![ii, use_it]);
+        let next_ii = k.m.bin(inner, Bin::Add, ii, k1);
+        let in_more = k.m.cmp(inner, pred::IULT, next_ii, k4);
+        k.m.terminate(inner, Term::CondBr(in_more, inner, outer_latch));
+        k.m.set_phi(ii, vec![(k0, outer), (next_ii, inner)]);
+        let next_oi = k.m.bin(outer_latch, Bin::Add, oi, k1);
+        let out_more = k.m.cmp(outer_latch, pred::IULT, next_oi, k4);
+        k.m.terminate(outer_latch, Term::CondBr(out_more, outer, exit));
+        k.m.set_phi(oi, vec![(k0, k.b), (next_oi, outer_latch)]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(LICM);
+        assert!(
+            k.m.blocks[k.b].body.contains(&inst_id(dbl_inv)),
+            "doubly-invariant op must hoist all the way to entry"
+        );
+        assert!(!k.m.blocks[outer].body.contains(&inst_id(dbl_inv)));
+        assert!(!k.m.blocks[inner].body.contains(&inst_id(dbl_inv)));
+        k.m.write();
+    }
+
+    #[test]
+    fn licm_moves_a_constant_row_out_of_a_loop_from_a_conditional_block() {
+        // `LARP_LICM_CBUF=1` (the default is 0): a constant buffer row at a constant index,
+        // its handle made before the loop, leaves the loop although the block it is in runs
+        // only for some rounds; a row at an index the loop computes stays.
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected V::Inst, got {v:?}"),
+        };
+        let mut k = kit();
+        let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+        let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let heap = k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k3, k4, k59, k218) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(4), k.m.i32(59), k.m.i32(218));
+        let no = k.m.bool(false);
+        let cond_val = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let handle = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+        let (head, guarded, latch, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let has = k.m.cmp(head, pred::NE, cond_val, k0);
+        k.m.terminate(head, Term::CondBr(has, guarded, latch));
+        let row = k.m.call(guarded, cb, vec![k59, handle, k3]);
+        let moving = k.m.call(guarded, cb, vec![k59, handle, idx]);
+        let sum = k.m.bin(guarded, Bin::Add, row, moving);
+        k.m.call(guarded, k.writes, vec![idx, sum]);
+        k.m.terminate(guarded, Term::Br(latch));
+        let next = k.m.bin(latch, Bin::Add, idx, k1);
+        let more = k.m.cmp(latch, pred::IULT, next, k4);
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+
+        TEST_LICM_CBUF.set(Some(1));
+        k.m.optimise(LICM);
+        TEST_LICM_CBUF.set(None);
+        assert!(!k.m.blocks[guarded].body.contains(&inst_id(row)), "the constant row leaves the loop");
+        assert!(k.m.blocks[guarded].body.contains(&inst_id(moving)), "a row at the loop's index stays");
+    }
+
+    #[test]
+    fn licm_negative_control_speculative_resources_stay_in_a_conditional_block() {
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected V::Inst, got {v:?}"),
+        };
+
+        // Conditional `if (valid)` inside loop MUST NOT speculatively hoist
+        //     createHandleFromHeap (even with nonUniform=true or const idx),
+        //     annotateHandle, cbufferLoadLegacy, or getDimensions, while pure
+        //     math (`unary.f32`) in the same conditional block still hoists.
+        {
+            let mut k = kit();
+            let (i32t, i1t, f32t) = (k.m.int(32), k.m.int(1), k.m.float());
+            let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let aty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
+            let heap =
+                k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+            let ann = k.m.function("dx.op.annotateHandle", aty, Some(Attr::ReadNone), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let dims = k.m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+            let unary = k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+            let (k0, k1, k4, k13, k59, k72, k216, k218) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(4),
+                k.m.i32(13),
+                k.m.i32(59),
+                k.m.i32(72),
+                k.m.i32(216),
+                k.m.i32(218),
+            );
+            let (yes, no) = (k.m.bool(true), k.m.bool(false));
+            let slot = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let cond_val = k.m.call(k.b, k.reads, vec![k1, k0]);
+            let xf = k.m.cast(k.b, Cast::Bitcast, slot, f32t);
+
+            let (head, guarded, latch, exit) = (
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+            );
+            k.m.terminate(k.b, Term::Br(head));
+            let idx = k.m.phi(head, i32t);
+            let has_valid = k.m.cmp(head, pred::NE, cond_val, k0);
+            k.m.terminate(head, Term::CondBr(has_valid, guarded, latch));
+
+            let h_dyn_nu = k.m.call(guarded, heap, vec![k218, slot, no, yes]);
+            let h_const = k.m.call(guarded, heap, vec![k218, k0, no, no]);
+            let h_ann = k.m.call(guarded, ann, vec![k216, h_dyn_nu, k0]);
+            let cb_v = k.m.call(guarded, cb, vec![k59, h_ann]);
+            let dim_v = k.m.call(guarded, dims, vec![k72, h_const]);
+            let pure_sin = k.m.call(guarded, unary, vec![k13, xf]);
+            let sin_i = k.m.cast(guarded, Cast::Bitcast, pure_sin, i32t);
+            let sum = k.m.bin(guarded, Bin::Add, cb_v, dim_v);
+            let sum2 = k.m.bin(guarded, Bin::Add, sum, sin_i);
+            k.m.call(guarded, k.writes, vec![idx, sum2]);
+            k.m.terminate(guarded, Term::Br(latch));
+
+            let next = k.m.bin(latch, Bin::Add, idx, k1);
+            let more = k.m.cmp(latch, pred::IULT, next, k4);
+            k.m.terminate(latch, Term::CondBr(more, head, exit));
+            k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(LICM);
+            for v in [h_dyn_nu, h_const, h_ann, cb_v, dim_v] {
+                assert!(
+                    k.m.blocks[guarded].body.contains(&inst_id(v)),
+                    "guarded resource/query call {v:?} MUST NOT hoist speculatively"
+                );
+                assert!(!k.m.blocks[k.b].body.contains(&inst_id(v)));
+            }
+            assert!(
+                k.m.blocks[k.b].body.contains(&inst_id(pure_sin)),
+                "pure math unary.f32 in guarded block is safe to hoist"
+            );
+            k.m.write();
+        }
     }
 }

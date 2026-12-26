@@ -493,6 +493,92 @@ fn taken_met(at: usize, len: usize) -> String {
     met.join(", ")
 }
 
+/// The buffers the title released last, as (start, end, frame + 1; 0: no
+/// entry): what an ask that meets a taken buffer is set against
+/// ([`released_met`]). The write-combined heap hands a released buffer's
+/// memory to the next creation, so an ask for a whole buffer that reaches a
+/// taken one is, as far as read, a view the title still holds of a buffer
+/// it released (12-18: after an upscaler change; 12-24: two hours into a
+/// session with none). The line then says so, or that it is not so.
+/// Written without a lock: an entry read while it is written may show one
+/// release's start with another's end (a line of the log, nothing else).
+static RELEASED: [[AtomicU64; 3]; RELEASED_KEPT] = [const { [const { AtomicU64::new(0) }; 3] }; RELEASED_KEPT];
+static RELEASED_NEXT: AtomicUsize = AtomicUsize::new(0);
+const RELEASED_KEPT: usize = 4096;
+
+/// The title released the buffer `[start, end)` (`crate::shadow::unregister`).
+pub(crate) fn released(start: u64, end: u64) {
+    released_in(start, end, crate::frame::current());
+}
+
+fn released_in(start: u64, end: u64, frame: u64) {
+    let slot = &RELEASED[RELEASED_NEXT.fetch_add(1, Relaxed) % RELEASED_KEPT];
+    slot[2].store(0, Relaxed);
+    slot[0].store(start, Relaxed);
+    slot[1].store(end, Relaxed);
+    slot[2].store(frame.saturating_add(1), Relaxed);
+}
+
+/// What the last released buffers say of an ask of `[at, at + len)`, for a
+/// log line: the newest release of that very range, else the newest
+/// released buffer that shares a byte with it, else that there is none
+/// among those kept.
+fn released_met(at: usize, len: usize) -> String {
+    let (at, end) = (at as u64, (at as u64).saturating_add(len.max(1) as u64));
+    let mut same: Option<u64> = None;
+    let mut other: Option<(u64, u64, u64)> = None;
+    for slot in &RELEASED {
+        let (start, to, frame) = (slot[0].load(Relaxed), slot[1].load(Relaxed), slot[2].load(Relaxed));
+        if frame == 0 || start >= end || to <= at {
+            continue;
+        }
+        if start == at && to == end {
+            same = Some(same.map_or(frame, |f| f.max(frame)));
+        } else if other.is_none_or(|o| o.2 < frame) {
+            other = Some((start, to, frame));
+        }
+    }
+    match (same, other) {
+        (Some(frame), _) => format!("this very range is a buffer the title released in frame {}", frame - 1),
+        (None, Some((start, to, frame))) => {
+            format!("not a released buffer's range; it meets {start:#x}+{:#x} released in frame {}", to - start, frame - 1)
+        }
+        (None, None) => format!("no buffer among the last {RELEASED_KEPT} released meets it"),
+    }
+}
+
+thread_local! {
+    /// The range the view being asked for reads itself, while its whole
+    /// buffer is looked up ([`view_reads`]): (address, bytes), bytes 0: none.
+    static VIEW_READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Runs `ask`, the lookup of the whole buffer a view is of, with the range
+/// the view itself reads noted for [`ask_reaches_taken`]: a view through a
+/// window reads its own range alone, so the line says whether that range
+/// meets the taken buffer or only the buffer's other bytes do.
+pub(crate) fn view_reads<T>(address: u64, len: u64, ask: impl FnOnce() -> T) -> T {
+    VIEW_READS.with(|v| v.set((address, len)));
+    let answer = ask();
+    VIEW_READS.with(|v| v.set((0, 0)));
+    answer
+}
+
+/// What [`view_reads`] noted, for a log line.
+fn view_met() -> String {
+    match VIEW_READS.with(std::cell::Cell::get) {
+        (_, 0) => "not known".into(),
+        (address, len) => format!(
+            "{address:#x}+{len:#x}, which {}",
+            if touches_taken(address as usize, len as usize) {
+                "meets the taken buffer: the view shows title memory's bytes where the console shows the GPU's"
+            } else {
+                "does not meet the taken buffer: the view shows the bytes the console shows"
+            }
+        ),
+    }
+}
+
 /// How many of a kind of read of bytes the GPU does not keep in title
 /// memory are said one by one ([`stale_read`], [`window_over_taken`]);
 /// after them, each one that doubles the count.
@@ -1652,6 +1738,8 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
             nth,
             frame = crate::frame::current(),
             buffers = %taken_met(at, len),
+            released = %released_met(at, len),
+            view_reads = %view_met(),
             "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
              buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
              said, then each that doubles the count)"
@@ -1704,6 +1792,7 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
             nth,
             frame = crate::frame::current(),
             buffers = %taken_met(at, len),
+            released = %released_met(at, len),
             "title memory read inside a buffer the GPU owns: the bytes there are not what the GPU holds \
              (a reader's first 16 said, then each that doubles its count)"
         );
@@ -1891,6 +1980,47 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From a long session: an ask for 0x1e02c7880+42120 that met
+    /// the buffer 0x1e02cfd70+0x28c taken a frame before. The line could
+    /// not say whether the 42,120 bytes were a buffer the title had
+    /// released. (Addresses far from the other tests'.)
+    #[test]
+    fn an_ask_that_meets_a_taken_buffer_is_set_against_the_released_buffers() {
+        const BASE: u64 = 0x7d00_0000_0000;
+        let (at, len) = (BASE + 0x2c_7880, 42_120usize);
+        assert!(released_met(at as usize, len).starts_with("no buffer among the last"));
+        // A neighbour's release does not answer for it.
+        released_in(BASE + 0x2c_0000, BASE + 0x2c_783c, 7);
+        assert!(released_met(at as usize, len).starts_with("no buffer among the last"));
+        // A buffer released inside it: named, and not taken for the range.
+        released_in(at + 16, at + 4096, 8);
+        let said = released_met(at as usize, len);
+        assert!(said.starts_with("not a released buffer's range; it meets"), "{said}");
+        assert!(said.ends_with("released in frame 8"), "{said}");
+        // The range itself, released twice: the newer one is said.
+        released_in(at, at + len as u64, 291_200);
+        released_in(at, at + len as u64, 9);
+        assert_eq!(
+            released_met(at as usize, len),
+            "this very range is a buffer the title released in frame 291200"
+        );
+    }
+
+    #[test]
+    fn the_line_says_whether_the_views_own_range_meets_the_taken_buffer() {
+        const BASE: u64 = 0x7d10_0000_0000;
+        let taken = BASE + 0x2c_fd70;
+        assert!(take(taken as usize, 0x28c));
+        assert_eq!(view_met(), "not known");
+        let beside = view_reads(BASE + 0x2c_7880, 0x1000, view_met);
+        assert!(beside.contains("does not meet the taken buffer"), "{beside}");
+        let inside = view_reads(BASE + 0x2c_f000, 0x1000, view_met);
+        assert!(inside.contains("which meets the taken buffer"), "{inside}");
+        // Nothing stays noted after the ask.
+        assert_eq!(view_met(), "not known");
+        untake(taken as usize);
+    }
 
     /// The title places its pool at the same address again after a reset of
     /// its renderer: a new placement, though the reservation's range is

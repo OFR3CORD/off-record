@@ -27,6 +27,7 @@ mod asyncres;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod beside;
 mod byteviews;
 mod pix;
 mod made;
@@ -36,8 +37,12 @@ pub mod cardmem;
 mod hostmem;
 mod drivercache;
 mod poolheap;
+mod copyslab;
+mod copycheck;
 mod ownedslab;
 pub mod heapfeed;
+/// The part of that heap the title only writes, in the card's memory itself (`LARP_HEAP_SPLIT=1`).
+pub mod heapsplit;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -90,6 +95,7 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
+mod hairtables;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
@@ -112,6 +118,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+mod pack;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -126,8 +133,13 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rtsizes;
+mod rt_tune;
 mod sampler;
+pub mod aniso;
+pub mod sun_rays;
 pub mod shader_cache;
+pub mod shader_pack;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -148,11 +160,21 @@ mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
+pub mod hitch;
+/// Where the graphics queue ran dry inside a frame, for the log.
+mod holes;
+/// Our own wait before the title's tick in the driver's place, where that leaves the card standing (`LARP_OWN_PACE=1`).
+mod pace;
+/// Buffer views written after their frame's pass over them, for the log.
+mod latewrites;
+/// Whether the view jumped in a long frame, for the log.
+mod jumps;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+mod waverows;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]

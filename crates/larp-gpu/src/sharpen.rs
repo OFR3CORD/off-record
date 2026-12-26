@@ -16,7 +16,9 @@
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
+//! `D3DCompile` on a thread of its own as soon as sharpening is asked for
+//! ([`begin`]; the picture goes on as DLSS makes it until the pipeline is
+//! there: made at the first pass it held a frame for 8.4 s; `crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
 //! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
 //! title's output, so the output's first subresource is copied into a
@@ -55,16 +57,29 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use crate::beside::Beside;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
+/// Asks for a strength, 0 (off) to 1; taken at the next dispatch. In play the pipeline is begun here
+/// (from the first strength above 0), for the mode DLSS runs in.
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), Relaxed);
+    if s > 0.0 && LAST_DLSS.load(Relaxed) != 0 {
+        begin(HDR.load(Relaxed));
+    }
+}
+
+/// The title made an upscaler context that DLSS answers: with sharpening on already (the settings
+/// file) its pipeline is begun here, long before the first picture.
+pub(crate) fn context_made(hdr: bool) {
+    if strength() > 0.0 {
+        begin(hdr);
+    }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -204,7 +219,6 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -212,6 +226,24 @@ struct Pass {
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+struct Pipeline(ID3D12PipelineState);
+// SAFETY: as above.
+unsafe impl Send for Pipeline {}
+// SAFETY: as above.
+unsafe impl Sync for Pipeline {}
+
+/// The pipelines of the SDR mode and of the linear HDR one.
+static PIPELINES: [Beside<Pipeline>; 2] = [Beside::new(), Beside::new()];
+
+/// Has the pipeline of the linear HDR mode (`hdr`) or the SDR one made, once, beside the picture.
+fn begin(hdr: bool) {
+    PIPELINES[usize::from(hdr)].begin("sharpening: NVIDIA Image Scaling's pipeline", move || {
+        let device = &crate::host::host()?.device;
+        let made = pass(device)?.make(device, hdr);
+        made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok().map(Pipeline)
+    });
+}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -286,20 +318,9 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
                 copy: Mutex::new(None),
             })
         }
-    }
-
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
-            .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
-            })
-            .as_ref()
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
@@ -409,7 +430,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    begin(hdr);
+    // (Not there yet: this picture stays as DLSS made it.)
+    let Some(Pipeline(pipeline)) = PIPELINES[usize::from(hdr)].get() else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
@@ -502,4 +525,34 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both modes' shaders compile (no device asked); how long is said, for it is what a frame waited for.
+    #[test]
+    fn both_modes_compile() {
+        use windows::core::s;
+        for hdr in [false, true] {
+            let began = std::time::Instant::now();
+            let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")).expect("NIS compiles");
+            assert!(code.starts_with(b"DXBC"));
+            println!("sharpening, HDR {hdr}: {} bytes in {} ms", code.len(), began.elapsed().as_millis());
+        }
+    }
+
+    /// Asking before DLSS has answered anything begins nothing: there is no device and no mode yet.
+    #[test]
+    fn asking_at_the_start_only_notes_the_strength() {
+        ask(0.3);
+        assert_eq!(strength(), 0.3);
+        assert!(PIPELINES.iter().all(|p| p.get().is_none()));
+        ask(f64::NAN);
+        assert_eq!(strength(), 0.0);
+        ask(7.0);
+        assert_eq!(strength(), 1.0);
+        ask(0.0);
+    }
 }

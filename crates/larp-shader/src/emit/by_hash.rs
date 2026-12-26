@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -21,7 +22,8 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`WAVE_FIRSTS`], [`STRIPPED_GONE`],
+//!   [`LIT_SHADOW_BYTES`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -85,6 +87,31 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (the length and the FNV-1a of the program's code as
+/// stored, the bytes of thread-group shared memory the program has on the host). For code that
+/// [`CODE`] changes, on every host, to keep more in LDS than the title's build of the program
+/// does, and keyed as those rules are so that the two cannot part: the lowering takes an LDS
+/// address to be inside the program's LDS (the shortcut at `lower`'s `ds_*` instructions). What
+/// each program keeps there: with the entries.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    let len = code.len();
+    if !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    let fnv = code_key(code);
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -325,6 +352,22 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs that store a packed shadow byte (round(63 sqrt(v)) in bits 0-5, a class in bits 6-7)
+/// in the atlas the lighting reads as a byte over 255, and the offsets of those `image_store`s:
+/// the lowering stores the byte the lighting reads there, which keeps the class too
+/// (`Lower::lit_shadow_byte`). Why, and the other writers and readers of that atlas:
+/// `shaders/replace/shadow_atlas_byte.hlsli`. From Jaxe 6282ec2 by DexterZoo (GPL-3.0-or-later).
+const LIT_SHADOW_BYTES: &[(u64, &[usize])] = include!("by_hash/lit_shadow_bytes.rs");
+
+fn lit_shadow_bytes_of(h: u64) -> &'static [usize] {
+    LIT_SHADOW_BYTES.iter().find(|e| e.0 == h).map_or(&[], |e| e.1)
+}
+
+/// Whether the `image_store` at `offset` of the program being emitted is one of [`LIT_SHADOW_BYTES`].
+pub(super) fn lit_shadow_byte(offset: usize) -> bool {
+    lit_shadow_bytes_of(current_hash()).contains(&offset)
+}
+
 /// Ours (Dec 6, a trial): programs whose scalar buffer loads from raw views (`s_buffer_load_dwordx2`
 /// .. `x16` through an SRV) are emitted as loads of up to four dwords each, as the console's one
 /// instruction reads them, instead of one `rawBufferLoad` a dword (`lower::Lower::smem`). PIX on
@@ -345,6 +388,38 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// Programs that sample a cube array through the console's 2D array dimension, and the byte
+/// offset of that sample (`lower::array_kind`): the streetlamp light programs' far-lamp profile.
+/// The title's view of it is a cube array; read as a 2D array the sample reads the wrong
+/// texels, and distant street lamps light nothing. `LARP_CUBE_ARRAYS=0` turns it off.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Programs of one console wave a group that read the first lane of a value that differs between
+/// the lanes, in a region not every lane enters, and go by it for all 64 lanes. On a host of
+/// 32-lane waves the lowering otherwise takes each half's own first lane there (the shortcut at
+/// `v_readfirstlane_b32` in `lower`): right where the lanes agree, wrong where the program asks
+/// whether they do. Listed, that read is refused, and the program gets a form in which every
+/// lane stands there and the halves exchange. What each program reads: with the entries.
+///
+/// A list, not a rule for every such read: the half that has the wave's first lane can give its
+/// value to the other only where both stand at a group barrier, and behind a branch one half may
+/// not be there. The other forms bring both there by taking the branch for the whole wave or by
+/// leaving it out, which costs barriers in every program, and nearly all such reads are of
+/// values the lanes agree on. Of 2,682 compute programs 47 have the read in the form they get;
+/// these two compare with it.
+/// `LARP_WAVE_FIRSTS=0` turns it off.
+const WAVE_FIRSTS: &[u64] = include!("by_hash/wave_firsts.rs");
+
+fn wave_firsts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WAVE_FIRSTS").ok().as_deref().map(str::trim) != Some("0"))
+}
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -373,6 +448,10 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`WIDE_CONSTANTS`].
     pub wide_constants: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the sample that reads a cube array.
+    pub cube_array_sample: Option<usize>,
+    /// [`WAVE_FIRSTS`].
+    pub wave_firsts: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -415,6 +494,9 @@ fn lowering_of(h: u64) -> Lowering {
         // Every program since Dec 6 (the 10-program trial gave +10-17% fps at equal draws and
         // validated); the list stays as the trial's record.
         wide_constants: WIDE_CONSTANTS.contains(&h) || wide_for_all(h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
+        wave_firsts: (WAVE_FIRSTS.contains(&h) || super::wave_exact() & super::WAVE_EXACT_FIRSTS != 0)
+            && wave_firsts_on(),
     }
 }
 
@@ -451,6 +533,8 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             wide_constants: true,
+            cube_array_sample: None,
+            wave_firsts: false,
         }) };
 }
 
@@ -507,7 +591,50 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+    rule_for_host(h, super::host_nvidia())
+}
+
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
+    // (Ported from larpcity/larp 28560643 by Christopher Pearce, #5601, GPL-3.0-or-later.)
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
+    WHOLE
+        .iter()
+        .find(|e| e.0 == h)
+        .map(|e| e.1)
+        .or_else(|| lane_pairs_more(h).then_some(Rule::LanePairs))
+}
+
+/// Programs given [`Rule::LanePairs`] while `LARP_LANE_PAIRS_MORE=1` is set, unless [`WHOLE`]
+/// names them: wave64 compute programs whose thread group is one console wave and whose
+/// translation for a host of 32-lane waves has the two host waves exchange wave-wide values
+/// through group memory, two group barriers an exchange. As lane pairs the one host wave of
+/// 32 threads holds the console's 64 lanes: no exchange, no barrier between host waves, and a
+/// group whose wave has nothing to do leaves at the console's own early branch, where the
+/// exchange form walks every barrier first. It is the console's program lane for lane, as for
+/// the programs [`WHOLE`] gives the rule to; it is twice the code a thread, so it is not
+/// always the faster form, and each entry says what was measured. Off unless asked for, until
+/// the entries are shown in the game. `LARP_LANE_PAIRS_MORE=<hash>,<hash>` (16 hex digits
+/// each) names the programs itself, for a comparison of one program's two forms
+/// (`tests/native_pair.rs`). The rule a program gets is part of its cache key
+/// ([`rules_for`], tag 3), so a run with the switch translates these programs anew and keeps
+/// the others'.
+const LANE_PAIRS_MORE: &[u64] = include!("by_hash/lane_pairs_more.rs");
+
+fn lane_pairs_more(h: u64) -> bool {
+    // (the list's programs, or the programs the switch names)
+    static ASKED: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (list, named) = ASKED.get_or_init(|| {
+        let v = std::env::var("LARP_LANE_PAIRS_MORE").unwrap_or_default();
+        let v = v.trim();
+        let named: Vec<u64> =
+            v.split(',').map(str::trim).filter(|x| x.len() == 16).filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
+        (v == "1", named)
+    });
+    *list && LANE_PAIRS_MORE.contains(&h) || named.contains(&h)
 }
 
 /// [`rules_for`] of a program no table names.
@@ -567,13 +694,15 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 and 9 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
 /// for a one-wave wave64 CS with a loop there,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
-/// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
+/// and `counted.rs` for backward branches; tag 26 for the host's answer to
+/// `LARP_WAVE_ROWS` in the programs it can change, `wave_rows::keyed`);
+/// [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
@@ -656,6 +785,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {
+        push_tag!(9);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -697,6 +832,8 @@ fn rules_digest_with_scoped(
             rounded_points,
             uint_buffer,
             wide_constants,
+            cube_array_sample,
+            wave_firsts,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -727,6 +864,13 @@ fn rules_digest_with_scoped(
         if rounded_points {
             f.u64(10);
         }
+        if let Some(offset) = cube_array_sample {
+            f.u64(23);
+            f.u64(offset as u64);
+        }
+        if wave_firsts {
+            f.u64(24);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -735,6 +879,15 @@ fn rules_digest_with_scoped(
     }
     if stripped_gone_of(h) {
         push_tag!(6);
+        any = true;
+    }
+    let lit = lit_shadow_bytes_of(h);
+    if !lit.is_empty() {
+        push_tag!(24);
+        f.u64(lit.len() as u64);
+        for &at in lit {
+            f.usize(at);
+        }
         any = true;
     }
     // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
@@ -787,6 +940,13 @@ fn rules_digest_with_scoped(
     if features.backward_branch || has_site {
         push_tag!(17);
         f.bytes(scoped_counted);
+        any = true;
+    }
+    // `LARP_WAVE_ROWS` where the host found rows (`wave_rows.rs`): the programs whose waves
+    // may then be numbered by the group index, and only those, are another translation than
+    // on a card that said no or was not asked. Nothing where the form is off.
+    if program.is_some_and(|p| super::wave_rows::keyed(p, host_wave32)) {
+        push_tag!(26);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -859,6 +1019,28 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// The six streetlamp programs [`CUBE_ARRAYS`] names get their sample's offset in their
+    /// lowering details (and a digest of their own); another program gets none.
+    #[test]
+    fn cube_arrays_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, Some(offset), "{h:016x}");
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    /// Each program [`WAVE_FIRSTS`] names gets the whole wave's first lane in its lowering
+    /// details (and a digest of its own); another program does not.
+    #[test]
+    fn wave_firsts_reach_the_lowering() {
+        assert!(!WAVE_FIRSTS.is_empty());
+        for &h in WAVE_FIRSTS {
+            assert!(lowering_of(h).wave_firsts, "{h:016x}");
+        }
+        assert!(!lowering_of(0).wave_firsts);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -866,7 +1048,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -881,6 +1063,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("WAVE_FIRSTS", WAVE_FIRSTS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -893,6 +1076,32 @@ mod tests {
         }
     }
 
+    /// An entry of [`LDS_BYTES`] goes with code [`CODE`] replaces on every host (the header's
+    /// LDS is right for the title's own code), in a header's 512-byte steps and inside the
+    /// 32 KiB a host group may have; and it is in a program's digest.
+    #[test]
+    fn lds_bytes_go_with_replaced_code() {
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(
+                CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "{len} bytes, {fnv:#018x}: LDS for code no rule of CODE replaces on every host"
+            );
+            assert!(
+                bytes.is_multiple_of(512) && bytes <= 32 * 1024,
+                "{fnv:#018x}: {bytes} bytes of LDS"
+            );
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+        }
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0020;
+        let mut p = cs_program(false, [8, 8, 1]);
+        p.code = vec![0x00, 0x00, 0x81, 0xBF, 0x00, 0x00, 0x80, 0xBF]; // s_endpgm, s_nop
+        let mut tags = Vec::new();
+        let _ = rules_digest(UNLISTED, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&9), "{tags:?}");
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&p.code, &header), 1536);
+    }
+
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
@@ -900,7 +1109,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 6);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -921,6 +1130,40 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
         }
+    }
+
+    /// `LARP_WAVE_ROWS` with the host's yes is in the digest of a wave64 compute program of a
+    /// one-row group on a 32-lane host, and of no other program; with the form off, in none.
+    #[test]
+    fn tag26_keys_the_one_row_wave64_programs_on_the_hosts_wave_rows_answer() {
+        use crate::emit::wave_rows::TEST_WAVE_ROWS;
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0026;
+        let digest = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let d = rules_digest(UNLISTED, Some(p), Rules::default(), host_wave32, Some(&mut tags));
+            (d, tags.contains(&26))
+        };
+        for threads in [[64, 1, 1], [128, 1, 1], [256, 1, 1]] {
+            let p = cs_program(true, threads);
+            TEST_WAVE_ROWS.set(Some(false));
+            let (off, tagged) = digest(&p, true);
+            assert!(!tagged, "{threads:?}: keyed with the form off");
+            TEST_WAVE_ROWS.set(Some(true));
+            let (on, tagged) = digest(&p, true);
+            assert!(tagged, "{threads:?}: not keyed with rows found");
+            assert_ne!(on, off, "{threads:?}: the answer must change the digest");
+            assert!(!digest(&p, false).1, "{threads:?}: keyed on a host of 64-lane waves");
+        }
+        // The control: programs the form never takes keep their digest whatever the answer.
+        for p in [cs_program(true, [8, 8, 1]), cs_program(true, [32, 1, 1]), cs_program(false, [64, 1, 1])] {
+            TEST_WAVE_ROWS.set(Some(false));
+            let off = digest(&p, true);
+            TEST_WAVE_ROWS.set(Some(true));
+            let on = digest(&p, true);
+            assert_eq!(on, off);
+            assert!(!on.1);
+        }
+        TEST_WAVE_ROWS.set(None);
     }
 
     #[test]
@@ -1239,6 +1482,7 @@ mod tests {
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(LIT_SHADOW_BYTES.iter().map(|e| e.0))
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1261,6 +1505,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && lit_shadow_bytes_of(h1) == lit_shadow_bytes_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
@@ -1271,13 +1516,9 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::stripped_gone_of;
+    use super::{Rule, rule_for_host, stripped_gone_of};
 
-    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
-    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
-    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
-    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
-    /// program.
+    /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
         0xd7db57731ada919b,
         0xb4b0427232707598,
@@ -1289,6 +1530,16 @@ mod tiled_shadow_tests {
         0x922e1d0ee1e19a85,
         0xbe6ce5d849d51127,
     ];
+
+    #[test]
+    fn cascades_alpha_pairs_on_nvidia_only() {
+        let alpha = 0x922e_1d0e_e1e1_9a85;
+        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false), None);
+        for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
+            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+        }
+    }
 
     #[test]
     fn every_shadow_program_is_stripped_gone() {
@@ -1305,5 +1556,20 @@ mod tiled_shadow_tests {
         }
         assert!(!super::lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(super::BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The programs of the lane-pairs switch get no rule while it is off (the tests run
+    /// without it), none of them is in `WHOLE`, where the switch could not reach it, and
+    /// none is named twice.
+    #[test]
+    fn the_lane_pairs_switch_is_off_and_its_programs_have_no_other_rule() {
+        if std::env::var_os("LARP_LANE_PAIRS_MORE").is_some() {
+            return;
+        }
+        for (i, &h) in super::LANE_PAIRS_MORE.iter().enumerate() {
+            assert!(super::WHOLE.iter().all(|e| e.0 != h), "{h:016x} is in WHOLE");
+            assert!(!super::LANE_PAIRS_MORE[..i].contains(&h), "{h:016x} twice");
+            assert_eq!(super::rule_of(h), None, "{h:016x}");
+        }
     }
 }

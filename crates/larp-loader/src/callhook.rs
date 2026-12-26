@@ -1,4 +1,4 @@
-//! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
+//! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0-or-later, TrustNo1,
 //! Darner by TrustNo1, release v2026.12.04.01) for the native mouse camera
 //! (`larp_hle::mousehook`). Unchanged but for this note.
 //!
@@ -55,6 +55,34 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
     code.len() >= 5
         && code[0] == 0xE8
         && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize == target
+}
+
+/// Where the `jmp rel32` that `code` (5 bytes at address `site`) begins
+/// with goes; `None` if it begins with something else.
+pub fn jump_target(code: &[u8], site: usize) -> Option<usize> {
+    (code.len() >= 5 && code[0] == 0xE9)
+        .then(|| (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize)
+}
+
+/// An entry hook in front of someone else's: `entry` begins with a
+/// `jmp rel32` that another hook put there (a mod loader's detour). The
+/// jump is turned to a thunk that runs `before` and then jumps where the
+/// other's jump went, so theirs runs as before, after ours, with the same
+/// registers. (`larp_hle` `titlemenu`: a mod may detour a function it hooks too.)
+///
+/// # Safety
+/// As [`hook_entry`]: `entry` is mapped code no thread runs meanwhile.
+pub unsafe fn hook_before_jump(entry: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, 5) };
+    let Some(theirs) = jump_target(found, entry) else {
+        bail!("bytes at {entry:#x} are {found:02x?}, no jump of another hook");
+    };
+    let thunk = place(entry, &before_thunk(before as usize, &[], theirs))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
 }
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
@@ -224,6 +252,15 @@ pub fn after_stub(after: After) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jump_s_target_is_read_and_other_bytes_are_none() {
+        // jmp +0x10 at 0x1000 goes to 0x1015; a jump back; the control: a push is no jump.
+        assert_eq!(jump_target(&[0xE9, 0x10, 0, 0, 0], 0x1000), Some(0x1015));
+        assert_eq!(jump_target(&[0xE9, 0xFB, 0xFF, 0xFF, 0xFF], 0x1000), Some(0x1000));
+        assert_eq!(jump_target(&[0x41, 0x56, 0x56, 0x57, 0x53], 0x1000), None);
+        assert_eq!(jump_target(&[0xE9, 0x10, 0], 0x1000), None);
+    }
     use std::sync::Mutex;
 
     static SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
@@ -312,6 +349,44 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    static BEFORE_THEIRS: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_before_theirs(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        BEFORE_THEIRS.lock().unwrap().push(unsafe { *regs });
+    }
+
+    #[test]
+    fn a_hook_in_front_of_another_s_jump_runs_ours_then_theirs() {
+        // Theirs (another hook's code): lea rax,[rcx+rdx]; add rax,1000; ret.
+        let theirs = code_page(record as *const () as usize, &[0x48, 0x8D, 0x04, 0x11, 0x48, 0x05, 0xE8, 0x03, 0, 0, 0xC3]);
+        // The function as they left it: jmp theirs (5 bytes), then what is left of its own code.
+        let entry = code_page(theirs, &[0x90, 0x90, 0x90, 0x90, 0x90, 0x57, 0x53, 0xC3]);
+        // The control: no jump there yet, so ours refuses and the bytes stay.
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_before_jump(entry, record_before_theirs) }.is_err());
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 5) }, &[0x90; 5]);
+        let mut jump = vec![0xE9];
+        jump.extend(rel32(entry + 5, theirs).unwrap());
+        // SAFETY: our page, not running.
+        unsafe { write_code(entry, &jump) }.unwrap();
+        assert_eq!(jump_target(&jump, entry), Some(theirs));
+        // SAFETY: our executable page: a two-argument Win64 routine through their jump.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(40, 2), 1042, "theirs alone");
+        // SAFETY: our page, not running.
+        unsafe { hook_before_jump(entry, record_before_theirs) }.unwrap();
+        BEFORE_THEIRS.lock().unwrap().clear();
+        assert_eq!(f(40, 2), 1042, "theirs still runs, with the same arguments");
+        assert_eq!(f(7, 8), 1015);
+        let seen = BEFORE_THEIRS.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|r| (r.rcx, r.rdx)).collect::<Vec<_>>(), [(40, 2), (7, 8)]);
+        // The bytes after the jump are untouched (their hook's own trampoline may hold a copy of them).
+        // SAFETY: our page.
+        assert_eq!(unsafe { std::slice::from_raw_parts((entry + 5) as *const u8, 3) }, &[0x57, 0x53, 0xC3]);
     }
 
     #[test]

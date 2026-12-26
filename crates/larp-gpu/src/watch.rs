@@ -1336,15 +1336,18 @@ fn write_told(at: usize, len: usize) {
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    our_write_told(at, len, write, write_told)
+}
+
+/// [`our_write`] with what tells the consumers that read title memory at
+/// their own pace (`told`: [`write_told`]) given, so that a test sees when
+/// it is called.
+fn our_write_told<R>(at: usize, len: usize, write: impl FnOnce() -> R, told: impl FnOnce(usize, usize)) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
@@ -1352,6 +1355,15 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     unobserve(at, end);
     let r = write();
     drop(g);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only now,
+    // so they are counted and uploaded again, as for [`writing`]. Told once
+    // the bytes are in and the guards' lock is let go, as the runtime's
+    // writes are ([`kernel_wrote`]): told before, a drain on another thread
+    // between the telling and the write uploaded the bytes from before it,
+    // and nothing told it again (Legend c6d629b by fixafail, by way of FUNK
+    // f0e5e5c; GPL-3.0-or-later).
+    told(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -2076,6 +2088,27 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod tests {
+    /// The textures over a range the layer writes are told once the bytes
+    /// are in: told before, an upload between the two took the old bytes.
+    #[test]
+    fn our_write_tells_the_texture_events_after_the_bytes_are_in() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let r = super::our_write_told(
+            0x7000_0000,
+            64,
+            || {
+                order.borrow_mut().push("write");
+                7
+            },
+            |at, len| {
+                assert_eq!((at, len), (0x7000_0000, 64));
+                order.borrow_mut().push("told");
+            },
+        );
+        assert_eq!(r, 7);
+        assert_eq!(*order.borrow(), ["write", "told"]);
+    }
+
     use super::*;
 
     fn empty_guards() -> Guards {

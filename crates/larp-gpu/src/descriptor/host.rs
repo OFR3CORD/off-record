@@ -348,6 +348,30 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// What the log says where the host would take the larger view heap and the run gets the smaller one all
+/// the same, for replacements (`without`, by name) that have no version for the larger. Nothing on a host
+/// that caps the heap itself (NVIDIA): there it costs nothing.
+fn smaller_heap_line(takes_larger: bool, without: &[String]) -> Option<String> {
+    (takes_larger && !without.is_empty()).then(|| {
+        format!(
+            "host view heaps: this card takes {UNCAPPED_VIEWS} views, but the run gets {PORTABLE_VIEWS}: {} shader \
+             replacements have no version for the larger heap ({})",
+            without.len(),
+            without.join(", ")
+        )
+    })
+}
+
+#[test]
+fn the_smaller_heap_is_told_only_where_a_replacement_is_the_reason() {
+    let without = ["10efcf59eb60cca7.compute".to_owned(), "db875f50a166bd91.mesh".to_owned()];
+    let line = smaller_heap_line(true, &without).expect("a host that takes the larger heap is told");
+    assert!(line.contains("2 shader replacements"), "{line}");
+    assert!(without.iter().all(|name| line.contains(name.as_str())), "{line}");
+    assert_eq!(smaller_heap_line(false, &without), None, "the host's own cap is the reason");
+    assert_eq!(smaller_heap_line(true, &[]), None, "nothing is missing");
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -378,12 +402,17 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let without = crate::shader_replace::missing_wide_variants();
+        let missing_wide_variants = without.len();
+        let takes_larger = fits(UNCAPPED_VIEWS);
+        let views = if missing_wide_variants == 0 && takes_larger {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
+        if let Some(line) = smaller_heap_line(takes_larger, &without) {
+            tracing::warn!("{line}");
+        }
         tracing::info!(
             views,
             missing_wide_variants,
@@ -575,7 +604,7 @@ impl HostHeap {
                     let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
-                    let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
+                    let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes, crate::hitch::CardUse::Table);
                     let (buffer, data) = match made {
                         Some(made) => made,
                         None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
@@ -2228,6 +2257,9 @@ impl HostHeap {
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if by == By::Write && view.is_buffer() {
+                crate::latewrites::wrote(prev_made != 0);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2682,7 +2714,9 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+        // (the view's own range noted for the line of an ask that meets a
+        // buffer the GPU owns)
+        && let Some(shadow) = crate::regions::view_reads(address, len, || crate::shadow::found(base, width))
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
@@ -4113,7 +4147,8 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            // (and its anisotropic filtering, `crate::aniso`; unset: as it came)
+            let desc = crate::aniso::adjust(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

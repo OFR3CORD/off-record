@@ -173,6 +173,12 @@ struct File {
     /// the same source compiled with `LARP_QUAD_MASK`, which kills the
     /// pixels a draw's quad sample mask leaves out ([`apply_quad`]).
     quad: Option<Box<File>>,
+    /// The same program compiled with `LARP_DIRECT_CONSTANTS` (`direct/`, with its own wide
+    /// form): it reads the table constant views its `.direct` file names through root SRVs
+    /// of their own ([`DIRECT`], [`with_direct`]), not through the lists.
+    direct: Option<Box<File>>,
+    /// Of a [`File::direct`] form: the views its `.direct` file names.
+    direct_constants: Vec<larp_shader::emit::DirectConstant>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -200,6 +206,17 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     hash.update(&[u8::from(shadow_rewrite())]);
     hash.update(&[u8::from(vodka_clouds())]);
+    hash.update(&[crate::sun_rays::chosen().count() as u8]);
+    hash.update(&[u8::from(sun_full_rate())]);
+    hash.update(&[u8::from(shadow_least_width_off())]);
+    hash.update(&[u8::from(replace_direct())]);
+    // (nothing where they are used, so that a card with rows keeps its manifest)
+    for (name, _) in crate::waverows::NATIVES_ON_ROWS {
+        if !crate::waverows::native_allowed(name) {
+            hash.update(b"refused for its rows");
+            hash.update(name.as_bytes());
+        }
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -237,6 +254,22 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "shadow-batched/heap-2097152",
         QUAD,
         "quad/heap-2097152",
+        RR,
+        "rr/heap-2097152",
+        "sun-rays-1",
+        "sun-rays-1/heap-2097152",
+        "sun-rays-1/wave32",
+        "sun-rays-1/wave32/heap-2097152",
+        "sun-rays-2",
+        "sun-rays-2/heap-2097152",
+        "sun-rays-2/wave32",
+        "sun-rays-2/wave32/heap-2097152",
+        SUN_FULL_RATE,
+        "sun-full-rate/heap-2097152",
+        "shadow-least-width-0",
+        "shadow-least-width-0/heap-2097152",
+        DIRECT,
+        "direct/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -278,8 +311,21 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Whether the folder that was read has a file for the program, used on this card or not.
+pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else { return false };
+    matches!(FOLDER.get(), Some(Ok(_))) && ReplacementHash::parse(hash).is_some_and(|hash| files().contains_key(&(hash, stage)))
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    if skipped().iter().any(|s| s == hash) {
+        return None;
+    }
+    // (a source that takes its waves for rows of threads, on a card that showed another layout)
+    if stage == "compute" && !crate::waverows::native_allowed(hash) {
+        return None;
+    }
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
 }
@@ -335,6 +381,25 @@ fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
 
+/// `LARP_SHADER_REPLACE_SKIP=<hash>[,<hash>...]`: these programs' replacements are not used, their
+/// translations are: one build with and without them, for a timed pair or to find the one a fault
+/// goes with. (The variable is not in the manifest's list of names without effect on pipelines, so
+/// a run with it has a manifest of its own.) Read once and said.
+fn skipped() -> &'static [String] {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    SKIP.get_or_init(|| {
+        let skip = parse_skip(&std::env::var("LARP_SHADER_REPLACE_SKIP").unwrap_or_default());
+        if !skip.is_empty() {
+            tracing::info!(?skip, "shader replacements: left out, the translations run (LARP_SHADER_REPLACE_SKIP)");
+        }
+        skip
+    })
+}
+
+fn parse_skip(value: &str) -> Vec<String> {
+    value.split([',', ';', ' ']).map(|h| h.trim().to_ascii_lowercase()).filter(|h| ReplacementHash::parse(h).is_some()).collect()
+}
+
 /// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
 /// `none`, in any case, the spaces around it left out. (`OFF` was taken
 /// for a folder of that name, and `off-record run` stopped at the start.)
@@ -360,12 +425,30 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// Active replacements that cannot be used with the wide descriptor heap.
-pub(super) fn missing_wide_variants() -> usize {
-    FOLDER
-        .get()
-        .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+/// Active replacements that cannot be used with the wide descriptor heap, by name
+/// (`<hash>.<stage>`), in order. The build refuses a source that would become one.
+pub(super) fn missing_wide_variants() -> Vec<String> {
+    let mut names: Vec<String> = FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or_else(Vec::new, |files| {
+        files
+            .iter()
+            .filter(|(_, file)| file.wide.is_none())
+            .map(|((hash, stage), _)| format!("{:016x}.{stage}", hash.0))
+            .collect()
+    });
+    names.sort_unstable();
+    names
+}
+
+/// A built folder, asked as the layer asks it at the start: no replacement may keep a run on the
+/// smaller view heap. (`set LARP_SHADER_REPLACE=<the build's target\shader-replace>`, then
+/// `cargo test -p larp-gpu --lib form_for_the_larger_heap -- --ignored`)
+#[test]
+#[ignore = "needs a built folder, named in LARP_SHADER_REPLACE"]
+fn every_replacement_of_a_build_has_its_form_for_the_larger_heap() {
+    assert!(std::env::var_os("LARP_SHADER_REPLACE").is_some(), "LARP_SHADER_REPLACE names no built folder");
+    open().expect("the folder");
+    assert!(!files().is_empty(), "the folder holds no replacement");
+    assert_eq!(missing_wide_variants(), Vec::<String>::new(), "of {} replacements", files().len());
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -399,6 +482,45 @@ fn folder() -> Result<PathBuf, String> {
         );
     }
     Ok(taken)
+}
+
+/// The folder the build compiles shaders into, for what it puts there beside the replacements
+/// and the layer reads whether or not replacements are on (`crate::waverows`'s probes, in
+/// `probe/`): the folder `LARP_SHADER_REPLACE` names, unless that is an off value, else the
+/// one [`folder`] finds from the executable's place. Nothing is logged and nothing is read.
+pub(crate) fn built_folder() -> Result<PathBuf, String> {
+    let named = std::env::var_os("LARP_SHADER_REPLACE");
+    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
+    built_folder_from(named.as_deref(), exe.parent().unwrap_or(Path::new(".")))
+}
+
+/// [`built_folder`] for a `LARP_SHADER_REPLACE` of `named` and an executable in `at`.
+fn built_folder_from(named: Option<&std::ffi::OsStr>, at: &Path) -> Result<PathBuf, String> {
+    let off = named.and_then(std::ffi::OsStr::to_str).is_some_and(off_value);
+    if let Some(dir) = named.filter(|_| !off).and_then(named_folder) {
+        return Ok(dir);
+    }
+    let looked = candidates(at);
+    first_folder(&looked).ok_or_else(|| {
+        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+        format!("none of these folders exists: {}", looked.join(", "))
+    })
+}
+
+/// A named folder is taken as it is, an off value and no value fall back to the folders
+/// beside the executable, and where none of those exists the error names them.
+#[cfg(test)]
+#[test]
+fn the_built_folder_is_the_named_one_or_the_one_by_the_executable() {
+    use std::ffi::OsStr;
+    let nowhere = Path::new(r"Z:\no-such-larp-folder\bin");
+    assert_eq!(built_folder_from(Some(OsStr::new(r" D:\x\shaders ")), nowhere), Ok(PathBuf::from(r"D:\x\shaders")));
+    for off in [None, Some("0"), Some("off"), Some(" NONE "), Some("   ")] {
+        let err = built_folder_from(off.map(OsStr::new), nowhere).expect_err("no folder there");
+        assert!(err.contains("no-such-larp-folder") && err.contains("shader-replace"), "{off:?}: {err}");
+    }
+    // The control: an off value is never taken for a folder's name.
+    assert_ne!(built_folder_from(Some(OsStr::new("0")), nowhere), Ok(PathBuf::from("0")));
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -544,7 +666,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &mut refused, larp_shader::emit::rr_enabled());
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -601,6 +723,94 @@ const SHADOW_BATCHED: &str = "shadow-batched";
 const WAVE32: &str = "wave32";
 /// The build's folder of pixel replacements' quad mask variants ([`apply_quad`]).
 const QUAD: &str = "quad";
+/// The build's folder of the replacements that differ under DLSS Ray Reconstruction (sources
+/// that read `LARP_RR_HISTORY`), which `LARP_RR=1` takes in place of the default files.
+const RR: &str = "rr";
+/// The build's folder of replacements compiled with `LARP_DIRECT_CONSTANTS`: each with a
+/// `<hash>.<stage>.direct` file beside it, one line per table constant view the form reads
+/// through a root SRV of its own, `<register> <root parameter of the table> <entry> <end>`
+/// (the raw SRV `t<register> space1`, 128 to 143; the view at that entry of the table, 32
+/// bytes an entry; the end of the bytes the code reads of it, at most 65536; decimal or
+/// `0x` hex, `#` begins a comment). The host binds each as it binds a translation's
+/// (`larp_shader::emit::DirectConstant`, `crate::draw`'s `direct_constants`): the view's
+/// bytes, zeros past what a list read. The form must read such a view through its root SRV
+/// only: its entry is in no list. The plain file stays the form for a pipeline whose root
+/// signature has no room, for the quad mask variant and for AMD's pinned form.
+const DIRECT: &str = "direct";
+
+/// Whether replacements' [`DIRECT`] forms are used (on unless `LARP_REPLACE_DIRECT` is an
+/// off word), read once. It changes the pipelines made.
+fn replace_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_REPLACE_DIRECT").is_none() || larp_core::switch::on("LARP_REPLACE_DIRECT")
+    })
+}
+
+/// A [`DIRECT`] form's `.direct` file.
+fn read_direct(path: &Path) -> Result<Vec<larp_shader::emit::DirectConstant>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_direct(&text).map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// [`read_direct`]'s lines.
+fn parse_direct(text: &str) -> Result<Vec<larp_shader::emit::DirectConstant>, String> {
+    let number = |w: &str| match w.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => w.parse().ok(),
+    };
+    let mut out: Vec<larp_shader::emit::DirectConstant> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let words: Vec<u32> = line.split_whitespace().map_while(number).collect();
+        let &[slot, table, entry, end] = &words[..] else {
+            return Err(format!("line {}: not `<register> <root parameter> <entry> <end>`", n + 1));
+        };
+        let root_slot = u8::try_from(slot).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s));
+        let (Some(root_slot), Ok(table_param), true) = (root_slot, u8::try_from(table), (1..=1 << 16).contains(&end)) else {
+            return Err(format!("line {}: a register outside 128..143, or an end outside 1..65536", n + 1));
+        };
+        if out.iter().any(|d| d.root_slot == root_slot || (d.table_param, d.entry) == (table_param, entry)) {
+            return Err(format!("line {}: a register or a view named twice", n + 1));
+        }
+        out.push(larp_shader::emit::DirectConstant { root_slot, table_param, entry, end });
+    }
+    if out.is_empty() {
+        return Err("it names no view".to_owned());
+    }
+    out.sort_by_key(|d| d.root_slot);
+    Ok(out)
+}
+
+/// `host` (a replaced program's interface: its translation through the lists, [`with_views`])
+/// with the views a [`DIRECT`] form reads through root SRVs of their own, as a translation
+/// declares its own; why not otherwise (the plain form is used then): a table the program
+/// has none of, or no room in the stage's share of the root signature.
+fn with_direct(host: &HostShader, direct: &[larp_shader::emit::DirectConstant], stage: &str) -> Result<HostShader, String> {
+    let mut with = host.clone();
+    for d in direct {
+        if !host.user_data.iter().any(|u| u.root == RootType::Table && u.slot == d.table_param) {
+            return Err(format!("its .direct file names root parameter {}, which is no table of the program's", d.table_param));
+        }
+        if !with.root_srvs.contains(&d.root_slot) {
+            with.root_srvs.push(d.root_slot);
+        }
+    }
+    with.direct_constants = direct.to_vec();
+    let budget = if stage == "compute" {
+        larp_shader::emit::DIRECT_BUDGET_COMPUTE
+    } else {
+        larp_shader::emit::DIRECT_BUDGET_GRAPHICS
+    };
+    let dwords = with.root_dwords_bound();
+    if dwords > budget {
+        return Err(format!("with its .direct file's views its bindings take {dwords} root signature dwords, past the stage's {budget}"));
+    }
+    Ok(with)
+}
 
 /// Whether `191ecaed66eea3b1` is upstream's structured rewrite (on unless
 /// `LARP_SHADOW_REWRITE` is an off word), read once. It changes the pipeline made.
@@ -621,9 +831,75 @@ fn vodka_clouds() -> bool {
     })
 }
 
+/// The file of `fname` compiled for a count of sun shadow rays other than four
+/// (`crate::sun_rays`, the build's `sun-rays-<n>` folder `sub`), in place of `base`: with its
+/// own wide form and its own form pinned to waves of 32 (and that one's wide form). None
+/// where the folder has no such file: the program is not one of the sun's, or the folder is
+/// of a build before the counts.
+fn sun_rays_variant(sub: &Path, fname: &std::ffi::OsStr, base: &File, refused: &mut u64) -> Option<File> {
+    let mut variant = load_variant(&sub.join(fname), base, "sun rays", refused)?;
+    variant.wide = load_variant(&sub.join("heap-2097152").join(fname), base, "sun rays wide", refused).map(Box::new);
+    let pinned = sub.join(WAVE32);
+    if let Some(mut wave32) = load_variant(&pinned.join(fname), base, "sun rays wave32", refused) {
+        wave32.wide =
+            load_variant(&pinned.join("heap-2097152").join(fname), base, "sun rays wave32 wide", refused).map(Box::new);
+        variant.wave32 = Some(Box::new(wave32));
+    }
+    Some(variant)
+}
+
+/// The build's folder of the two sun shadow tile sorting replacements (`67353810417f6c19`,
+/// `4e9b58cc637d9272`) compiled with `SUN_FULL_RATE`: every traced tile in the class of the
+/// fullest ray rate (`shaders/replace/sun_tile_classes.hlsli`).
+const SUN_FULL_RATE: &str = "sun-full-rate";
+/// The two programs with such a variant.
+const SUN_TILE_SORTS: [&str; 2] = ["67353810417f6c19.compute.dxil", "4e9b58cc637d9272.compute.dxil"];
+
+/// Whether the sun shadow's tile sorting replacements are their full-rate variants: only
+/// with `LARP_SUN_FULL_RATE` an on word (the title's own classes otherwise), or unset with
+/// `LARP_RR=1` and `LARP_RR_SUN_RAW=1`, which want a sample of this frame for every pixel (`crate::dlss::rr`'s `sun`;
+/// Fidelity fd1500e, 808squigg, does the same), read once. It
+/// changes the pipeline made. Both programs take it or neither: the second writes a tile
+/// into the list the first counted it in.
+fn sun_full_rate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::switch::on("LARP_SUN_FULL_RATE")
+            || (crate::dlss::rr::sun::raw_asked() && std::env::var_os("LARP_SUN_FULL_RATE").is_none())
+    })
+}
+
+/// The local lights' ray-traced shadows: whether the Poisson denoiser
+/// (CS_DenoiseShadowMaskPoissonDisc, `b1eb5db361c10621`) runs with the console's rule
+/// (`LARP_LOCAL_SHADOW_LEAST_WIDTH=0`), which stores a tile of width 0 as traced: one black or
+/// white ray a pixel, the same every frame, so a narrow shadow edge has teeth and specks that
+/// stand still. Without the switch every tile is denoised with a width of at least 5 render
+/// pixels (the plain file): an improvement on the console's picture, not a
+/// repair of ours. It changes the pipeline made.
+fn shadow_least_width_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_LOCAL_SHADOW_LEAST_WIDTH").is_ok_and(|v| v.trim() == "0"))
+}
+/// The program with that form.
+const DENOISE_POISSON: &str = "b1eb5db361c10621.compute.dxil";
+
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+/// `rr`: DLSS Ray Reconstruction is asked for, whose forms ([`RR`]) go in place of the default files.
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64, rr: bool) {
+    attach_variants_for(dir, files, refused, rr, crate::sun_rays::chosen());
+}
+
+/// [`attach_variants`] for a count of sun shadow rays.
+fn attach_variants_for(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    refused: &mut u64,
+    rr: bool,
+    rays: crate::sun_rays::SunRays,
+) {
+    let sun = rays.folder().map(|folder| dir.join(folder));
+    let mut sun_taken = 0usize;
     if !vodka_clouds()
         && files.remove(&("0908c3a85098c08c".to_owned(), "compute")).is_some()
     {
@@ -651,6 +927,52 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 batched.join(&fname).display()
             );
         }
+        if rr
+            && let Some(mut rr) = load_variant(&dir.join(RR).join(&fname), file, "Ray Reconstruction", refused)
+        {
+            rr.wide = load_variant(&dir.join(RR).join("heap-2097152").join(&fname), file, "Ray Reconstruction wide", refused)
+                .map(Box::new);
+            tracing::info!(program = %fname.to_string_lossy(), "shader replacements: Ray Reconstruction's form (LARP_RR=1)");
+            *file = rr;
+            continue;
+        }
+        // The sun's shadow programs compiled for the rays chosen (`crate::sun_rays`).
+        if let Some(sub) = &sun
+            && let Some(variant) = sun_rays_variant(sub, &fname, file, refused)
+        {
+            *file = variant;
+            sun_taken += 1;
+            continue;
+        }
+        if sun_full_rate() && SUN_TILE_SORTS.iter().any(|name| fname == *name) {
+            let folder = dir.join(SUN_FULL_RATE);
+            if let Some(mut full) = load_variant(&folder.join(&fname), file, "full rate", refused) {
+                full.wide =
+                    load_variant(&folder.join("heap-2097152").join(&fname), file, "full rate wide", refused).map(Box::new);
+                tracing::info!(file = ?fname, "shader replacements: the sun shadow's tiles all in the full-rate class (LARP_SUN_FULL_RATE=1)");
+                *file = full;
+                continue;
+            }
+            tracing::warn!(
+                "shader replacements: LARP_SUN_FULL_RATE=1 but {} is missing; the title's classes are used",
+                folder.join(&fname).display()
+            );
+        }
+        if shadow_least_width_off() && fname == DENOISE_POISSON {
+            let folder = dir.join("shadow-least-width-0");
+            if let Some(mut console) = load_variant(&folder.join(&fname), file, "shadow least width 0", refused) {
+                console.wide =
+                    load_variant(&folder.join("heap-2097152").join(&fname), file, "shadow least width 0 wide", refused)
+                        .map(Box::new);
+                tracing::info!(file = ?fname, "shader replacements: the local shadows' denoiser stores a tile of width 0 as traced, the console's rule (LARP_LOCAL_SHADOW_LEAST_WIDTH=0)");
+                *file = console;
+                continue;
+            }
+            tracing::warn!(
+                "shader replacements: LARP_LOCAL_SHADOW_LEAST_WIDTH=0 but {} is missing; the least width of 5 is used",
+                folder.join(&fname).display()
+            );
+        }
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
@@ -668,11 +990,46 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                     .map(Box::new);
             file.wave32 = Some(Box::new(pinned));
         }
+        if let Some(mut direct) = load_variant(&dir.join(DIRECT).join(&fname), file, "direct constants", refused) {
+            let list = Path::new(&fname).with_extension("direct");
+            match read_direct(&dir.join(DIRECT).join(list)) {
+                Ok(views) => {
+                    direct.wide = load_variant(
+                        &dir.join(DIRECT).join("heap-2097152").join(&fname),
+                        file,
+                        "direct constants wide",
+                        refused,
+                    )
+                    .map(|mut wide| {
+                        wide.direct_constants.clone_from(&views);
+                        Box::new(wide)
+                    });
+                    direct.direct_constants = views;
+                    file.direct = Some(Box::new(direct));
+                }
+                Err(why) => {
+                    *refused += 1;
+                    tracing::warn!("direct constants shader replacement refused: {why}; the plain form is used");
+                }
+            }
+        }
         if let Some(mut quad) = load_variant(&dir.join(QUAD).join(&fname), file, "quad mask", refused) {
             quad.wide =
                 load_variant(&dir.join(QUAD).join("heap-2097152").join(&fname), file, "quad mask wide", refused)
                     .map(Box::new);
             file.quad = Some(Box::new(quad));
+        }
+    }
+    if let Some(sub) = &sun {
+        if sun_taken == 0 {
+            tracing::warn!(
+                rays = rays.count(),
+                "shader replacements: LARP_SUN_RAYS chose {} but {} has no program: the sun's shadows trace four rays a pixel",
+                rays.count(),
+                sub.display()
+            );
+        } else {
+            tracing::info!(rays = rays.count(), programs = sun_taken, "shader replacements: the sun's shadow programs trace this many rays a pixel");
         }
     }
 }
@@ -889,6 +1246,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         wave32: None,
         quad: None,
+        direct: None,
+        direct_constants: Vec::new(),
     };
     Ok(((hash, stage), file))
 }
@@ -1119,7 +1478,11 @@ fn initialized_nvidia_shadow_info<T>(
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+///
+/// With `lists` the plain form, which reads every table constant view through the lists; without
+/// it the [`DIRECT`] form where the folder has one for the program and it fits (not AMD's pinned
+/// form, which has none).
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader, lists: bool) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
@@ -1196,7 +1559,30 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    // Its direct form, with the views its `.direct` file names on root SRVs of their own.
+    // (the form of the file chosen above: the plain one's or its wide one's; none of the others')
+    let direct_form = if lists || !replace_direct() {
+        None
+    } else if std::ptr::eq(file, base) {
+        base.direct.as_deref()
+    } else if base.wide.as_deref().is_some_and(|w| std::ptr::eq(file, w)) {
+        base.direct.as_deref().and_then(|d| d.wide.as_deref())
+    } else {
+        None
+    };
+    let direct = direct_form
+        .and_then(|d| match with_views(host, &d.views).and_then(|with| with_direct(&with, &d.direct_constants, stage)) {
+            Ok(with) => Some((d, with)),
+            Err(why) => {
+                tracing::warn!(hash, stage, file = %d.path.display(), "direct constants form not used: {why}; the plain form is");
+                None
+            }
+        });
+    let (file, with) = match direct {
+        Some((d, with)) => (d, Ok(with)),
+        None => (file, with_views(host, &file.views)),
+    };
+    let with = match with {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1244,6 +1630,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .collect();
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
+    host.waves = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1397,6 +1784,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],
+        waves: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
@@ -1449,10 +1837,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
     }
     for &(words, compare) in &f.samplers {
-        let mut s = StaticSampler::from_words(words);
-        if compare {
-            s.filter |= 0x80;
-        }
+        let s = StaticSampler::from_words_for(words, compare);
         host.samplers.push(words);
         host.static_samplers.push(s);
     }
@@ -1743,9 +2128,16 @@ mod tests {
 
 #[cfg(test)]
 mod env_tests {
-    use super::{named_folder, off_value};
+    use super::{named_folder, off_value, parse_skip};
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[test]
+    fn programs_to_leave_out_are_named_by_their_hashes() {
+        assert!(parse_skip("").is_empty());
+        assert_eq!(parse_skip("2fe078146e7045ff"), ["2fe078146e7045ff"]);
+        assert_eq!(parse_skip(" 2FE078146E7045FF, bad01f53f53248e5 ;x, 12"), ["2fe078146e7045ff", "bad01f53f53248e5"], "what is no hash is left out");
+    }
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {
@@ -1765,6 +2157,38 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+}
+
+#[cfg(test)]
+mod rr_tests {
+    use super::{HashMap, RR, attach_variants, load};
+    use std::path::Path;
+
+    /// The lighting history `34fb51b8a0312e82` has a form for Ray Reconstruction, in both heap
+    /// sizes, that binds what the default does; only `LARP_RR=1` takes it. Needs the program's
+    /// build (`apps/larp/build.rs`) to have run.
+    #[test]
+    fn ray_reconstruction_takes_the_history_that_leaves_rays_out() {
+        let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        let name = "34fb51b8a0312e82.compute.dxil";
+        assert!(built.join(RR).join(name).is_file(), "build the program first");
+        let taken = |rr: bool| {
+            let (key, file) = load(&built.join(name)).expect("the default loads");
+            let mut files = HashMap::from([(key, file)]);
+            let mut refused = 0;
+            attach_variants(&built, &mut files, &mut refused, rr);
+            assert_eq!(refused, 0);
+            files.into_values().next().expect("one file")
+        };
+        let bytes = |dir: &Path| load(&dir.join(name)).expect("it loads").1.bytes;
+        let (plain, history) = (taken(false), taken(true));
+        assert_eq!(plain.bytes, bytes(&built));
+        assert_eq!(history.bytes, bytes(&built.join(RR)));
+        assert_ne!(plain.bytes, history.bytes);
+        assert_eq!(history.wide.as_ref().expect("a wide form").bytes, bytes(&built.join(RR).join("heap-2097152")));
+        let shown = |f: &super::File| f.bindings.iter().map(|b| b.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&plain), shown(&history), "the same interface");
     }
 }
 
@@ -1798,10 +2222,30 @@ mod quad_tests {
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
+            waves: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),
         }
+    }
+
+    /// A replaced program's interface with a direct form's views: root SRVs of their own beside the
+    /// lists', the views named as a translation names its own; refused for a table the program has
+    /// not, and past the stage's share of the root signature.
+    #[test]
+    fn a_direct_form_adds_its_views_to_the_lists_interface() {
+        use larp_shader::emit::{DIRECT_BUDGET_GRAPHICS, DirectConstant, SLOT_DIRECT_BASE};
+        let host = deferred_lighting_interface();
+        let d = |k: u8, table_param, entry| DirectConstant { root_slot: SLOT_DIRECT_BASE + k, table_param, entry, end: 64 };
+        let with = super::with_direct(&host, &[d(0, 1, 28), d(1, 0, 123)], "compute").unwrap();
+        assert_eq!(with.root_srvs, [252, 253, SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1]);
+        assert_eq!(with.direct_constants, [d(0, 1, 28), d(1, 0, 123)]);
+        assert_eq!(with.root_dwords_bound(), host.root_dwords_bound() + 4);
+        assert!(super::with_direct(&host, &[d(0, 3, 1)], "compute").is_err(), "no table at root parameter 3");
+        let many: Vec<_> = (0..16).map(|k| d(k, 0, u32::from(k))).collect();
+        assert!(host.root_dwords_bound() + 32 > DIRECT_BUDGET_GRAPHICS);
+        assert!(super::with_direct(&host, &many, "pixel").is_err(), "past a pixel stage's share");
+        assert!(super::with_direct(&host, &many, "compute").is_ok());
     }
 
     /// The quad mask variants the build makes of the two deferred lighting
@@ -1829,5 +2273,143 @@ mod quad_tests {
             let (_, quad) = load(&built.join(QUAD).join(name)).expect("the variant loads");
             assert_ne!(plain.bytes, quad.bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod sun_rays_tests {
+    use super::{attach_variants_for, load};
+    use crate::sun_rays::SunRays;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    /// The twenty RTShadowTrace32HQ / RTShadowTrace32TemporalHQ programs.
+    const SUN: [&str; 20] = [
+        "1250dc0656b3c091", "221925bf9ed4e06e", "22f3f0f74693bff9", "43ce3255529b200a", "534b3645dd344ab2",
+        "693d1d787d4a22eb", "7ec122fc9eedf367", "813783478ebb80e6", "881646f629ed5b13", "9701445db7a7e2f9",
+        "9ad3577822ed8af2", "a41f0b553a07e79d", "a96bb7e19625fc8d", "b1e1f8b58b12a8bb", "c2d3fdeffa839418",
+        "d50c03da6d935d87", "e9c39e7efe3c508d", "f656e96a62bb116b", "fb515ca95d694c18", "ffd9788ba9fec033",
+    ];
+
+    fn built() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace")
+    }
+
+    /// The folder's own files of the sun's programs and of one that is not the sun's, as `read` loads them.
+    fn base() -> HashMap<(String, &'static str), super::File> {
+        SUN.iter()
+            .copied()
+            .chain(["191ecaed66eea3b1"])
+            .map(|hash| {
+                let path = built().join(format!("{hash}.compute.dxil"));
+                assert!(path.is_file(), "{} (build the program first)", path.display());
+                load(&path).expect("the replacement loads")
+            })
+            .collect()
+    }
+
+    /// What a container binds, in order.
+    fn bound(file: &super::File) -> Vec<(u32, u32, u32, u32, bool)> {
+        let mut all: Vec<_> = file.bindings.iter().map(|b| (b.kind, b.space, b.lower, b.upper, b.structure)).collect();
+        all.sort();
+        all
+    }
+
+    /// The build makes every sun program for one and two rays, in every form the four-ray
+    /// program has (the 2M-slot heap, waves of 32, both); each differs from the four-ray file
+    /// and from the other count's, and binds nothing the four-ray file does not, so the
+    /// interface the host makes for one fits the others. Needs the program's build
+    /// (`apps/larp/build.rs`) to have run.
+    #[test]
+    fn every_sun_program_is_built_for_one_and_two_rays_and_fits_the_interface() {
+        let four = base();
+        for hash in SUN {
+            let name = format!("{hash}.compute.dxil");
+            let own = &four[&(hash.to_owned(), "compute")];
+            let mut counts = Vec::new();
+            for rays in [SunRays::One, SunRays::Two] {
+                let sub = built().join(rays.folder().expect("a folder of its own"));
+                for (form, plain) in [
+                    (sub.clone(), built()),
+                    (sub.join("heap-2097152"), built().join("heap-2097152")),
+                    (sub.join("wave32"), built().join("wave32")),
+                    (sub.join("wave32").join("heap-2097152"), built().join("wave32").join("heap-2097152")),
+                ] {
+                    assert_eq!(form.join(&name).is_file(), plain.join(&name).is_file(), "{}", form.join(&name).display());
+                    if !plain.join(&name).is_file() {
+                        continue;
+                    }
+                    let (_, file) = load(&form.join(&name)).expect("the variant loads");
+                    let (_, plain) = load(&plain.join(&name)).expect("the four-ray form loads");
+                    assert_ne!(file.bytes, plain.bytes, "{}", form.join(&name).display());
+                    let allowed = bound(&plain);
+                    for binding in bound(&file) {
+                        assert!(allowed.contains(&binding), "{}: binds {binding:?}", form.join(&name).display());
+                    }
+                }
+                let (_, file) = load(&sub.join(&name)).expect("the variant loads");
+                assert!(file.bytes.len() < own.bytes.len(), "{hash}: fewer rays, less code");
+                counts.push(file.bytes);
+            }
+            assert_ne!(counts[0], counts[1]);
+            assert!(counts[0].len() < counts[1].len(), "{hash}: one ray is the least code");
+        }
+    }
+
+    /// A count takes its files in place of the sun's programs and of nothing else; four takes
+    /// the folder's own.
+    #[test]
+    fn a_count_replaces_the_sun_programs_only() {
+        let four = base();
+        for rays in [SunRays::One, SunRays::Two, SunRays::Four] {
+            let mut files = base();
+            let mut refused = 0;
+            attach_variants_for(&built(), &mut files, &mut refused, false, rays);
+            assert_eq!(refused, 0);
+            for ((hash, stage), file) in &files {
+                let own = &four[&(hash.clone(), *stage)];
+                let sun = SUN.contains(&hash.as_str());
+                let folder = file.path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or_default();
+                match rays.folder().filter(|_| sun) {
+                    Some(sub) => {
+                        assert_eq!(folder, sub, "{hash}");
+                        assert_ne!(file.bytes, own.bytes, "{hash}");
+                        assert!(file.wide.is_some(), "{hash}: its wide form");
+                        // (the sun's programs declare their wave size, so the build pins none of them)
+                        let pinned = built().join("wave32").join(format!("{hash}.compute.dxil")).is_file();
+                        assert_eq!(file.wave32.is_some(), pinned, "{hash}: its wave32 form, where the plain file has one");
+                        assert_eq!(file.views.len(), own.views.len());
+                    }
+                    None => assert_eq!(file.bytes, own.bytes, "{hash}"),
+                }
+            }
+        }
+    }
+
+    /// A folder of a build before the counts has no `sun-rays-<n>`: the four-ray files stay.
+    #[test]
+    fn a_folder_without_the_counts_keeps_four_rays() {
+        let four = base();
+        let mut files = base();
+        let mut refused = 0;
+        attach_variants_for(Path::new("no-such-folder"), &mut files, &mut refused, false, SunRays::One);
+        assert_eq!(refused, 0);
+        for (key, file) in &files {
+            assert_eq!(file.bytes, four[key].bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_direct_file_names_registers_tables_entries_and_ends() {
+    use larp_shader::emit::DirectConstant;
+    let d = |root_slot, table_param, entry, end| DirectConstant { root_slot, table_param, entry, end };
+    assert_eq!(
+        parse_direct("# the pass's constants\n129 0 123 0x9e0\n128 1 28 528 # first\n\n").unwrap(),
+        [d(128, 1, 28, 528), d(129, 0, 123, 0x9e0)]
+    );
+    for bad in ["", "# nothing", "127 0 1 16", "144 0 1 16", "128 0 1 0", "128 0 1 65537", "128 0 1", "128 0 1 16 2", "128 0 1 16\n128 0 2 16", "128 0 1 16\n129 0 1 16", "128 x 1 16"] {
+        assert!(parse_direct(bad).is_err(), "{bad:?}");
     }
 }

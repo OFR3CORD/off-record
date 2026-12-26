@@ -149,6 +149,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 grid = uint2(distance_width, distance_height);
     int2 center = int2(min(id.xy * grid / uint2(width, height), grid - 1));
     float distance = distance_in[center].x;
+    // A distance that is no number, or endless, is none: it is looked for beside, as where there was no
+    // ray. (Darner 2b62ac91 by trustno1-coder, GPL-3.0-or-later.)
+    if (!isfinite(distance)) {
+        distance = 0.0;
+    }
     bool center_traced = has_owner != 0u
         ? (owner_in[center] != 0xffffffffu && (owner_in[center] & 0xa0000000u) == 0x80000000u)
         : (distance != 0.0);
@@ -399,5 +404,45 @@ mod tests {
         let bytecode = super::super::compile_cs(SOURCE, "main")
             .expect("glass guides HLSL must compile");
         assert!(!bytecode.is_empty());
+    }
+
+    /// Glass in front of everything, rays that went 10, and one texel each that is no number, endless, or
+    /// left the scene (-1): the first two take their neighbour's distance, the last stays far away.
+    #[test]
+    fn a_distance_that_is_no_number_is_its_neighbours() {
+        use super::super::passrig::{Input, Picture, halves, run};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const SIZE: [u32; 2] = [16, 8];
+        let layer = Picture::of(DXGI_FORMAT_R32G32_UINT, SIZE, |_, _| {
+            (u64::from(0x7ff_7ffu32) | u64::from(0.02f32.to_bits()) << 32).to_le_bytes()
+        });
+        let behind = Picture::of(DXGI_FORMAT_R32_FLOAT, SIZE, |_, _| 0.01f32.to_le_bytes());
+        let distance = Picture::of(DXGI_FORMAT_R16G16_FLOAT, SIZE, |x, y| {
+            let half: u32 = match (x, y) {
+                (3, 3) => 0x7e00,
+                (8, 3) => 0x7c00,
+                (12, 3) => 0xbc00,
+                _ => 0x4900,
+            };
+            half.to_le_bytes()
+        });
+        let mut words = [0u32; 20];
+        words[..2].copy_from_slice(&SIZE);
+        words[16..18].copy_from_slice(&SIZE);
+        let wide = || Picture::of(super::super::convert::ALBEDO_FORMAT, SIZE, |_, _| [0; 8]);
+        let outputs = [
+            wide(),
+            wide(),
+            Picture::of(super::super::convert::HIT_FORMAT, SIZE, |_, _| [0; 2]),
+            Picture::of(DXGI_FORMAT_R32_FLOAT, SIZE, |_, _| [0; 4]),
+            wide(),
+        ];
+        let inputs = [Input::Texture(layer), Input::Texture(behind), Input::Texture(distance), Input::NoTexture];
+        let Some(out) = run(SOURCE, "main", 8, SIZE, &words, &inputs, &outputs) else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let at = |x| halves(&out[2], SIZE[0], [x, 3], 1)[0];
+        assert_eq!([at(1), at(3), at(8), at(12)], [10.0, 10.0, 10.0, 65504.0]);
     }
 }

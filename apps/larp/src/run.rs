@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+mod tree_quality;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -236,6 +238,14 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // Who runs and who waits in a late frame (`LARP_LATE_FRAMES=<ms>`; on for the test channel).
+    if larp_gpu::channel::measuring("LARP_LATE_FRAMES") {
+        let ms = std::env::var("LARP_LATE_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 1);
+        larp_loader::watch_late_frames(ms.unwrap_or(0), || {
+            let (presents, runs, world, presenter) = larp_gpu::hitch::frame_now();
+            larp_loader::LateFrame { presents, runs, world, presenter }
+        });
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -271,6 +281,8 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // SAFETY: the loaded image is live and no title thread has started.
+    unsafe { tree_quality::install(&hash, &image)? };
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
@@ -292,6 +304,8 @@ pub fn run(
     crate::record_guard::install(&hash, image.base());
     // The phone's exposure step for a frame (PengVIn 9293224).
     crate::phone_exposure::install(&hash, image.base());
+    // SAFETY: the image is mapped and its threads have not started; `identify` compared its hash.
+    unsafe { crate::reflections::install(larp_game::identify(&hash).is_some(), image.base()) };
     // Screen effects the title's code makes: aim and speed vignette, lens flare (both on
     // unless their switch says off; `screen_patches`).
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -299,6 +313,10 @@ pub fn run(
     unsafe {
         screen_patches(image.base(), image.info().size_of_image as usize)
     };
+    // The first speed of an object just made (dots in the ray-traced sun shadows of still things,
+    // `LARP_FIRST_SPEED`; larp-more-better PR #578).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -309,6 +327,9 @@ pub fn run(
     // script functions run after it, on the script thread (`larp_hle::scripthook`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::scripthook::install(&hash, image.base()) };
+    // A row of ours in the title's own settings menu (`LARP_TITLE_MENU`, off by default).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::titlemenu::install(&hash, image.base()) };
     // Xbox impulse triggers: the title's trigger levels and vehicle feedback
     // (on unless LARP_IMPULSE_TRIGGERS=0).
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -343,6 +364,14 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     println!("title exited with {code}");
+    if larp_core::leaving::has_foreign_code() {
+        // The title's main thread returned. Past here the process would end by the ordinary way.
+        larp_hle::modules::lifecycle::end_mods(std::time::Instant::now());
+        tracing::info!(code, "larp: ending at once, without the libraries' clean-up (the title returned)");
+        larp_core::leaving::leave();
+        larp_core::logging::shutdown();
+        larp_core::leaving::end_hard(0)
+    }
     Ok(())
 }
 
@@ -1123,7 +1152,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 23] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1185,6 +1214,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "max" => Some("max"),
             _ => None,
         }),
+        // Ray-traced sun shadow rays (`larp_gpu::sun_rays`); default hands nothing over.
+        ("sun_shadow_rays", "LARP_SUN_RAYS", sun_rays_setting),
+        // Fuller ray-traced reflections (`crate::reflections`); off hands nothing over.
+        ("fuller_reflections", "LARP_RT_REFLECTIONS", fuller_reflections_setting),
         // Supersampling (`larp_core::supersample`, Darner 3054daf6).
         ("supersampling", "LARP_SUPERSAMPLING", |v| match v {
             "1.25" => Some("1.25"),
@@ -1245,9 +1278,105 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
+    // The settings file's anisotropic filtering (`larp_gpu::aniso`), unless LARP_ANISO is set.
+    if std::env::var_os("LARP_ANISO").is_none()
+        && let Some(to) = larp_hle::settings::layer_value(&settings, "anisotropic_filtering").as_deref().and_then(aniso_setting)
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("LARP_ANISO", to) };
+        println!("settings       anisotropic_filtering: LARP_ANISO={to}");
+    }
+    // The settings file's sun shadow rays (`larp_gpu::sun_rays`), unless LARP_SUN_RAYS is set
+    // (by the environment, or just above by the menu's row).
+    if std::env::var_os("LARP_SUN_RAYS").is_none()
+        && let Some(to) = larp_hle::settings::layer_value(&settings, "rt_sun_shadow_rays").as_deref().and_then(sun_rays_setting)
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("LARP_SUN_RAYS", to) };
+        println!("settings       rt_sun_shadow_rays: LARP_SUN_RAYS={to}");
+    }
+    // The settings file's fuller reflections (`crate::reflections`), unless LARP_RT_REFLECTIONS is set
+    // (by the environment, or just above by the menu's switch).
+    if std::env::var_os("LARP_RT_REFLECTIONS").is_none()
+        && larp_hle::settings::layer_value(&settings, "rt_reflections").is_some_and(|v| v.trim().eq_ignore_ascii_case("full"))
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("LARP_RT_REFLECTIONS", "full") };
+        println!("settings       rt_reflections: LARP_RT_REFLECTIONS=full");
+    }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
+/// The menu's `sun_shadow_rays` or the settings file's `rt_sun_shadow_rays` as `LARP_SUN_RAYS` takes it: 1, 2 or 4;
+/// `default`, nothing and anything else leave the layer's own count (`larp_gpu::sun_rays::DEFAULT`).
+fn sun_rays_setting(value: &str) -> Option<&'static str> {
+    match larp_gpu::sun_rays::SunRays::parse(value)?.count() {
+        1 => Some("1"),
+        2 => Some("2"),
+        _ => Some("4"),
+    }
+}
+
+#[cfg(test)]
+mod sun_rays_setting_tests {
+    use super::sun_rays_setting;
+
+    #[test]
+    fn only_one_two_and_four_set_the_sun_shadow_rays() {
+        assert_eq!(sun_rays_setting("1"), Some("1"));
+        assert_eq!(sun_rays_setting(" 2 "), Some("2"));
+        assert_eq!(sun_rays_setting("4"), Some("4"));
+        for other in ["default", "", "0", "3", "8", "on", "high"] {
+            assert_eq!(sun_rays_setting(other), None, "{other}");
+        }
+    }
+}
+/// The menu's `fuller_reflections` as `LARP_RT_REFLECTIONS` takes it: only On (`1`) says anything.
+fn fuller_reflections_setting(value: &str) -> Option<&'static str> {
+    (value == "1").then_some("full")
+}
+
+#[cfg(test)]
+mod fuller_reflections_setting_tests {
+    use super::fuller_reflections_setting;
+
+    #[test]
+    fn only_on_asks_for_the_fuller_reflections() {
+        assert_eq!(fuller_reflections_setting("1"), Some("full"));
+        for other in ["0", "", "off", "default", "2"] {
+            assert_eq!(fuller_reflections_setting(other), None, "{other}");
+        }
+    }
+}
+/// The settings file's `anisotropic_filtering` as `LARP_ANISO` takes it: 2, 4, 8 or 16 (an `x`
+/// after it allowed); `default`, off and anything else leave the title's own filtering.
+fn aniso_setting(value: &str) -> Option<&'static str> {
+    match value.trim().trim_end_matches(['x', 'X']) {
+        "2" => Some("2"),
+        "4" => Some("4"),
+        "8" => Some("8"),
+        "16" => Some("16"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod aniso_setting_tests {
+    use super::aniso_setting;
+
+    #[test]
+    fn only_the_steps_set_anisotropic_filtering() {
+        assert_eq!(aniso_setting("16"), Some("16"));
+        assert_eq!(aniso_setting(" 8x "), Some("8"));
+        assert_eq!(aniso_setting("4"), Some("4"));
+        assert_eq!(aniso_setting("2X"), Some("2"));
+        assert_eq!(aniso_setting("default"), None);
+        assert_eq!(aniso_setting("off"), None);
+        assert_eq!(aniso_setting("1"), None);
+        assert_eq!(aniso_setting("32"), None);
+    }
+}
+
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp

@@ -9,8 +9,8 @@ mod small;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use paint::Snapshot;
@@ -25,8 +25,33 @@ const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
 
-/// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
-static OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// The output the panel was last asked for: `width << 32 | height` (0: not yet), and
+/// [`Output::squeeze`] the same way.
+static OUTPUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// An output a picture is made for: its size, and how much narrower and lower a picture is drawn
+/// on it than it is seen, in 4096ths (`super::squeeze_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Output {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) squeeze: (u32, u32),
+}
+
+impl Output {
+    pub(super) fn squeeze_by(self) -> (f32, f32) {
+        (self.squeeze.0 as f32 / 4096.0, self.squeeze.1 as f32 / 4096.0)
+    }
+}
+
+/// The overlay asks for a corner picture for `output` at a present: the next is made for it. (The
+/// two words are not one: a painter that reads them as they change makes a picture for neither
+/// output, which is not shown, and the next is right.)
+pub(super) fn asked(output: Output) {
+    let two = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
+    OUTPUT[0].store(two(output.width, output.height), Ordering::Relaxed);
+    OUTPUT[1].store(two(output.squeeze.0, output.squeeze.1), Ordering::Relaxed);
+}
 
 /// The frames recorded while the panel shows.
 struct Recorder {
@@ -105,7 +130,7 @@ impl Recorder {
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
-        let (_, height) = output();
+        let height = output().height;
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
@@ -126,50 +151,37 @@ impl Recorder {
     }
 }
 
-/// The output's size the overlay last asked a corner picture for (1920 x 1080 before it asked).
-pub(super) fn output() -> (u32, u32) {
-    match OUTPUT.load(Ordering::Relaxed) {
-        0 => (1920, 1080),
-        v => ((v >> 32) as u32, v as u32),
+/// The output the overlay last asked a corner picture for (1920 x 1080 before it asked).
+pub(super) fn output() -> Output {
+    let [size, squeeze] = OUTPUT.each_ref().map(|v| v.load(Ordering::Relaxed));
+    let two = |v: u64| ((v >> 32) as u32, v as u32);
+    match size {
+        0 => Output { width: 1920, height: 1080, squeeze: (4096, 4096) },
+        _ => Output { width: two(size).0, height: two(size).1, squeeze: two(squeeze) },
     }
 }
 
-/// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
-
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
 fn painter() -> Sender<Snapshot> {
-    let (to, from) = std::sync::mpsc::channel::<Snapshot>();
-    let _ = std::thread::Builder::new()
-        .name("larp-perf-panel".into())
-        .spawn(move || paint_loop(from));
-    to
-}
-
-fn paint_loop(from: Receiver<Snapshot>) {
-    while let Ok(mut s) = from.recv() {
-        // Only the newest.
-        while let Ok(newer) = from.try_recv() {
-            s = newer;
-        }
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            continue;
-        }
+    let paint = |s: Snapshot| {
+        RECORDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
         let strip = if super::classic_panels() {
             let mut canvas = small::paint(&s, s.height);
             shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-            Arc::new((canvas.w, canvas.h, straight(&canvas.px)))
+            (canvas.w, canvas.h, straight(&canvas.px))
         } else {
-            Arc::new(super::sleek::pill(&pill_of(&s), s.height))
+            super::sleek::pill(&pill_of(&s), s.height)
         };
-        let painted_for = (output().0, s.height);
+        Some((super::Ready::new(strip, Output { height: s.height, ..output() })?, ()))
+    };
+    super::painting("larp-perf-panel", super::Place::Corner, paint, |(), put| {
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip, painted_for));
+            put();
         }
-    }
+    })
 }
 
 /// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
@@ -234,15 +246,6 @@ fn pill_of(s: &Snapshot) -> super::sleek::Pill {
         counted: s.counted,
         detail: super::panels::shows(super::panels::Part::SmallDetail),
     }
-}
-
-/// A painter for the overlay giving `strip`, if it was painted for that output (`painted_for`).
-pub(super) fn shows(strip: Strip, painted_for: (u32, u32)) -> super::Painter {
-    Arc::new(move |w, h| {
-        OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
-    })
 }
 
 #[cfg(test)]

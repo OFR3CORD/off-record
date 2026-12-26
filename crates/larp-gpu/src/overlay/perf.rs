@@ -178,6 +178,8 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+#[cfg(test)]
+pub(super) use sampler::sample_card;
 
 /// The classic medium panel over sample frames, drawn as the corner draws it at 96 DPI
 /// (`super::preview_classic_panels`).
@@ -272,7 +274,26 @@ mod sampler {
         columns: u16,
         /// The sleek look's painting thread for this showing ([`card_painter`]); it ends when
         /// the sampler goes.
-        to_paint: Option<std::sync::mpsc::Sender<sleek::Card>>,
+        to_paint: Option<std::sync::mpsc::Sender<Sampler>>,
+    }
+
+    impl Sampler {
+        /// What was recorded so far, for the painting thread: it takes the figures from it
+        /// ([`Sampler::card`]: the lows, the process's and the card's memory), not the thread
+        /// that presents.
+        fn recorded(&self) -> Sampler {
+            Sampler {
+                session: self.session,
+                last: self.last,
+                times: self.times.clone(),
+                minute: self.minute.clone(),
+                minute_ms: self.minute_ms,
+                refreshed: self.refreshed,
+                presents: self.presents.clone(),
+                columns: self.columns,
+                to_paint: None,
+            }
+        }
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -341,10 +362,10 @@ mod sampler {
             super::super::show_in_corner(panel);
             return;
         }
-        // The sleek card: its figures taken here, painted on a thread of its own.
-        let card = s.card();
+        // The sleek card: its figures taken, painted and made ready on a thread of its own.
+        let recorded = s.recorded();
         let session = s.session;
-        let _ = s.to_paint.get_or_insert_with(|| card_painter(session)).send(card);
+        let _ = s.to_paint.get_or_insert_with(|| card_painter(session)).send(recorded);
     }
 
     /// The classic panel over two seconds of sample frames.
@@ -367,27 +388,45 @@ mod sampler {
         (p.width, p.height, p.pixels)
     }
 
+    /// The sleek card over sample frames, for a test.
+    #[cfg(test)]
+    pub(in super::super) fn sample_card(height: u32) -> (u32, u32, Vec<[u8; 4]>) {
+        let times: VecDeque<f32> = (0..graph(COLUMNS)).map(|i| 16.1 + (i as f32 * 0.7).sin()).collect();
+        let s = Sampler {
+            session: 0,
+            last: Instant::now(),
+            minute: times.iter().copied().cycle().take(3600).collect(),
+            minute_ms: 0.0,
+            times,
+            refreshed: None,
+            presents: VecDeque::new(),
+            columns: COLUMNS,
+            to_paint: None,
+        };
+        sleek::card(&s.recorded().card(), height)
+    }
+
     /// Starts the thread that paints the sleek card for the showing `session`; it ends when its
     /// sender (the sampler's) goes.
-    fn card_painter(session: u32) -> std::sync::mpsc::Sender<sleek::Card> {
-        let (to, from) = std::sync::mpsc::channel::<sleek::Card>();
-        let _ = std::thread::Builder::new().name("larp-perf-card".into()).spawn(move || {
-            while let Ok(mut card) = from.recv() {
-                // Only the newest.
-                while let Ok(newer) = from.try_recv() {
-                    card = newer;
-                }
-                let output = super::super::painted::output();
-                let picture = std::sync::Arc::new(sleek::card(&card, output.1));
-                // Under the sampler's lock, which F9 and the menu take to change the size: a
-                // card painted as the panel goes is not shown after.
-                let held = lock();
-                if held.as_ref().is_some_and(|s| s.session == session) && Size::of(TOGGLES.load(Ordering::Acquire)) == Size::Medium {
-                    super::super::show_painted_in_corner(super::super::painted::shows(picture, output));
-                }
+    fn card_painter(session: u32) -> std::sync::mpsc::Sender<Sampler> {
+        let paint = move |recorded: Sampler| {
+            let output = super::super::painted::output();
+            let card = {
+                // (It asks the driver for the card's memory: not begun once the process
+                // leaves, and the end waits for it.)
+                let _call = larp_core::leaving::driver_call()?;
+                recorded.card()
+            };
+            Some((super::super::Ready::new(sleek::card(&card, output.height), output)?, ()))
+        };
+        super::super::painting("larp-perf-card", super::super::Place::Corner, paint, move |(), put| {
+            // Under the sampler's lock, which F9 and the menu take to change the size: a
+            // card painted as the panel goes is not shown after.
+            let held = lock();
+            if held.as_ref().is_some_and(|s| s.session == session) && Size::of(TOGGLES.load(Ordering::Acquire)) == Size::Medium {
+                put();
             }
-        });
-        to
+        })
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {

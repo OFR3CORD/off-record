@@ -102,6 +102,15 @@ pub const SLOT_TABLES: u8 = 252;
 /// that view's dword in the lists ([`SLOT_TABLES`]). Clear of the title's
 /// root parameters (below 64) and of every slot of ours above.
 pub const SLOT_DIRECT_BASE: u8 = 128;
+/// With `LARP_MESH_CARRY=safe` (`super::bitcode::carry`): the bytes from the address of a
+/// root shader resource view of the title's (a root parameter below `TITLE_ROOT_SLOTS`)
+/// that the host keeps inside the buffer it binds, whatever the title bound
+/// (`larp-gpu`'s `State::root_srv`: a view with fewer bytes left in its host copy is bound as a
+/// copy with zeros after). A read at a fixed offset whose bytes end inside them is harmless
+/// on a path the program does not take.
+pub const ROOT_VIEW_TAIL: u32 = 256;
+/// The title's root parameters lie below this slot; ours above.
+const TITLE_ROOT_SLOTS: u8 = 64;
 /// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
 pub const MAX_DIRECT_SLOTS: u8 = 16;
 
@@ -299,6 +308,24 @@ pub const USER_REFLECTION_RESOLVE: u32 = 0x10c;
 /// opacity mode (moving `1 - smudge_alpha` transmittance darkening into UAV alpha as well).
 /// (Darner c5d44fa5, Paul Hachmang.)
 pub const USER_GLASS_SMUDGE_UAV: u32 = 0x10d;
+/// `RootType::Other` code of a user-data dword the host computes for a program whose tables'
+/// constant views are root constant buffers read where they lie (`super::rooted_in_place`):
+/// four bits a view, view `k` (`t<`[`SLOT_DIRECT_BASE`]` + k>`'s place, as a constant buffer)
+/// in bits `4 * (k % 8)` of the dword asked for with `dword` `k / 8`: the rows of 16 bytes
+/// (0 to 15, [`direct_rows`]) by which the root constant buffer the host binds begins before
+/// the view's first byte. A root constant buffer begins on 256 bytes and a console view on
+/// 16: the host binds the 256 bytes below the view and the program adds the rows to the row
+/// of every load through it, so the card reads the view's bytes where they lie.
+pub const USER_DIRECT_ROWS: u32 = 0x10e;
+
+/// For a table's constant view whose first byte is at host address `at`, read to `end`
+/// bytes through a root constant buffer bound at the 256 bytes below ([`USER_DIRECT_ROWS`]):
+/// the rows the program adds, 0 to 15. None where no row count says it: a first byte off 16
+/// bytes, or a read that would pass the 64 KiB a constant buffer view shows.
+pub fn direct_rows(at: u64, end: u32) -> Option<u32> {
+    let below = (at & 0xFF) as u32;
+    (below.is_multiple_of(16) && below + end <= 1 << 16).then_some(below / 16)
+}
 pub const GLASS_SMUDGE_SLOT_MASK: u32 = 0x00FF_FFFF;
 pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 
@@ -410,6 +437,10 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// The end of the bytes read through each root view of a table's constants
+    /// ([`SLOT_DIRECT_BASE`]), by root slot (`super::DirectConstant::end`): what the host
+    /// keeps readable there. Set by the lowering before [`Shader::finish`].
+    pub direct_ends: Vec<(u8, u32)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
@@ -510,6 +541,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            direct_ends: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
@@ -957,20 +989,75 @@ impl Shader {
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
+            // The passes share what they read alike (`LARP_MESH_CARRY`).
+            let mode = super::mesh_carry();
+            let reach = if mode == super::bitcode::carry::Carry::Safe { self.root_reach() } else { Default::default() };
+            let carried = self.m.carry_mesh_fold_reads_within(mode, &reach);
+            super::note_mesh_carry(&carried);
             true
         } else {
             false
         }
     }
 
+    /// What the host keeps readable of the root views this shader reads, whatever a draw
+    /// binds there (`super::bitcode::carry::Reach`, for `LARP_MESH_CARRY=safe`):
+    /// - the tables' lists ([`SLOT_TABLES`]) are a view in a descriptor table, which bounds
+    ///   every read (`larp-gpu`'s `pipeline::host`: "a one-view table");
+    /// - the view heap's tables ([`SLOT_SHIFTS`], [`SLOT_STRIDES`]) are buffers of
+    ///   [`SLOT_STRIDES_COUNT`] dwords, and so are the zeros bound without a view heap;
+    /// - a table's constants ([`SLOT_DIRECT_BASE`]) are bound with their `end` bytes, as a
+    ///   root shader resource view or a root constant buffer, and with 64 KiB of zeros for
+    ///   no view (`State::direct_constants`, `direct_plan`);
+    /// - the title's root shader resource views with [`ROOT_VIEW_TAIL`] bytes;
+    /// - the user data are root constants, which cover what the shader declares.
+    ///
+    /// Nothing is said of the title's root constant buffers and of every other view of ours.
+    fn root_reach(&self) -> super::bitcode::carry::Reach {
+        use super::bitcode::carry::Reach;
+        let direct = |slot: u8| self.direct_ends.iter().find(|d| d.0 == slot).map(|d| d.1);
+        let mut views = Vec::new();
+        for &(slot, _) in &self.root_srvs {
+            let bytes = if slot == SLOT_TABLES {
+                Some(Reach::BOUNDED)
+            } else if slot == SLOT_SHIFTS || slot == SLOT_STRIDES {
+                Some(SLOT_STRIDES_COUNT * 4)
+            } else if is_direct_constant_slot(slot) {
+                direct(slot)
+            } else if slot < TITLE_ROOT_SLOTS {
+                Some(ROOT_VIEW_TAIL)
+            } else {
+                None
+            };
+            if let Some(bytes) = bytes {
+                views.push(((u32::from(slot), ROOT_CBV_SPACE, 0), bytes));
+            }
+        }
+        for &(slot, _) in &self.root_cbvs {
+            if is_direct_constant_slot(slot)
+                && let Some(bytes) = direct(slot)
+            {
+                views.push(((u32::from(slot), ROOT_CBV_SPACE, 2), bytes));
+            }
+        }
+        let user = (self.user_data * 4).next_multiple_of(16);
+        if user != 0 {
+            views.push(((0, USER_DATA_SPACE, 2), user));
+        }
+        Reach { views }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if super::even_meetings() && self.threads.is_some_and(|t| t.iter().product::<u32>() > 64) {
+            self.m.even_meetings(i64::from(super::lower::MEETING_MODE));
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::FAST_FP);
+        let passes = super::bitcode::opt::module_passes(super::shader_opt());
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1515,6 +1602,75 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// A compute program with a loop that makes `a * 3 + 7` again each time round, `a` read
+    /// before the loop: what loop-invariant code motion moves.
+    fn looped() -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+        let (zero, one, three, seven, four) = (s.m.i32(0), s.m.i32(1), s.m.i32(3), s.m.i32(7), s.m.i32(4));
+        let (undef, mask) = (s.m.undef(s.t.i32), s.m.i8(15));
+        let (i32t, res_ret, voidt) = (s.t.i32, s.t.res_ret, s.t.void);
+        let loaded = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, zero, undef, mask, four]);
+        let (n, a) = (s.m.extract(b, loaded, 0), s.m.extract(b, loaded, 1));
+        let (head, exit) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, Term::Br(head));
+        let (idx, acc) = (s.m.phi(head, i32t), s.m.phi(head, i32t));
+        let invariant = s.m.bin(head, Bin::Mul, a, three);
+        let invariant = s.m.bin(head, Bin::Add, invariant, seven);
+        let mixed = s.m.bin(head, Bin::Xor, acc, invariant);
+        let next_acc = s.m.bin(head, Bin::Add, mixed, idx);
+        let next_idx = s.m.bin(head, Bin::Add, idx, one);
+        let more = s.m.cmp(head, crate::emit::bitcode::pred::IULT, next_idx, n);
+        s.m.terminate(head, Term::CondBr(more, head, exit));
+        s.m.set_phi(idx, vec![(zero, b), (next_idx, head)]);
+        s.m.set_phi(acc, vec![(zero, b), (next_acc, head)]);
+        let at = s.m.i32(64);
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, at, undef, next_acc, next_acc, next_acc, next_acc, mask, four]);
+        s.m.terminate(exit, Term::Ret);
+        s.finish()
+    }
+
+    /// `finish` hands every pass asked to the module: each bit `LARP_SHADER_OPT` can name
+    /// is either one the lowering reads or arrives at `optimise`. (LICM did not, from the
+    /// day it was ported until 2026-12-23: the mask here listed the passes one by one.)
+    #[test]
+    fn every_pass_asked_reaches_the_module() {
+        use crate::emit::bitcode::opt::{ALL, DEAD, FAST_FP, GIVEN, KNOWN, LICM, LOWERING, MODULE, RULES, module_passes};
+        assert_eq!(KNOWN & RULES, 0, "a rule has a switch of its own, not a bit of LARP_SHADER_OPT");
+        for k in 0..32 {
+            let bit = 1u32 << k;
+            if (KNOWN | RULES) & bit == 0 {
+                assert_eq!(module_passes(bit), 0, "bit {k} is no pass");
+                continue;
+            }
+            // (with dead code removal beside it: a lone bit must not be dropped either)
+            GIVEN.set(0);
+            super::super::with_shader_opt(bit | DEAD, looped);
+            if LOWERING & bit != 0 {
+                assert_eq!(GIVEN.get() & bit, 0, "bit {k} is the lowering's");
+            } else {
+                assert_eq!(GIVEN.get() & bit, bit, "pass bit {k} was asked and did not reach the module");
+            }
+        }
+        assert_eq!(module_passes(KNOWN), MODULE | FAST_FP | LICM);
+        assert_eq!(module_passes(ALL), MODULE);
+        assert_eq!(module_passes(RULES), RULES);
+    }
+
+    /// The switch does something: the looped program is another program with loop-invariant
+    /// code motion than without, and the same each time.
+    #[test]
+    fn a_loops_invariant_code_moves_only_when_licm_is_asked() {
+        use crate::emit::bitcode::opt::{ALL, LICM};
+        let without = super::super::with_shader_opt(ALL, looped);
+        let with = super::super::with_shader_opt(ALL | LICM, looped);
+        assert_ne!(without, with, "LICM changes the translation of a loop with invariant code");
+        assert_eq!(with, super::super::with_shader_opt(ALL | LICM, looped));
+        assert_eq!(without, super::super::with_shader_opt(ALL, looped));
     }
 }
 

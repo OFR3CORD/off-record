@@ -12,12 +12,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR};
 
@@ -118,6 +118,54 @@ mod suspend_tests {
 
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The same with mods on, and all the time a save under way gets before the mods end: a script loader may add the
+/// mods' data to each save on its way to disk, and one it is taken out of would lack them.
+const SAVE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Every window of this process goes from the screen: the title's, and those mods have opened. With mods an
+/// end takes seconds after the title has stopped, and a picture that stands still looks like a crash.
+/// Asked of the windows' own threads, not waited for.
+fn hide_windows() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        let mut process = 0;
+        // SAFETY: a window handle Windows just named; one that is gone meanwhile makes each call fail.
+        unsafe {
+            wm::GetWindowThreadProcessId(hwnd, &mut process);
+            if process == GetCurrentProcessId() && wm::IsWindowVisible(hwnd) != 0 {
+                wm::ShowWindowAsync(hwnd, wm::SW_HIDE);
+            }
+        }
+        1
+    }
+    // SAFETY: the callback has the shape Windows asks for and keeps nothing.
+    unsafe { wm::EnumWindows(Some(hide), 0) };
+}
+
+/// The mods' orderly end, on every way out a player can take, before anything of ours is closed.
+/// `began`: when this end began. Waits for the title's save first. Without mods nothing.
+pub fn end_mods(began: Instant) {
+    if !larp_core::leaving::has_foreign_code() {
+        return;
+    }
+    larp_core::leaving::limit_end();
+    hide_windows();
+    // The title stops nothing any more: a pad would shake on until the mods are done.
+    super::gameinput::shutdown();
+    let waited = Instant::now();
+    while super::xgamesave::saving() {
+        if began.elapsed() >= SAVE_DEADLINE {
+            tracing::warn!("title: a save is still not finished {} s after the end began; the mods end now", SAVE_DEADLINE.as_secs());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ms = waited.elapsed().as_millis() as u64;
+    let (saves, longest_ms) = super::xgamesave::saves_made();
+    tracing::info!(waited_ms = ms, saves, longest_ms, "title: its saves of this run; now the mods end");
+    larp_core::leaving::goodbye();
+}
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -408,9 +456,12 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
+    let began = Instant::now();
+    larp_core::leaving::limit_end();
     let finish = move |how: &str| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
+        end_mods(began);
         if let Some(then) = then.take() {
             then();
         }
@@ -426,7 +477,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        std::thread::sleep(if larp_core::leaving::has_foreign_code() { SAVE_DEADLINE } else { SUSPEND_DEADLINE });
         late("did not finish suspending in time");
     });
 }
@@ -438,6 +489,18 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let mut command = std::process::Command::new(exe);
+            command.args(args);
+            start_after_us(command);
+        }
+        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+}
+
+/// Starts `command`, a `larp` that takes this one's place ([`wait_for_previous`]).
+pub(crate) fn start_after_us(mut command: std::process::Command) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -452,16 +515,11 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
+    if duplicated {
+        command.env(RELAUNCHED_FROM, (me as usize).to_string());
+    }
+    match command.spawn() {
+        Ok(child) => tracing::info!(pid = child.id(), args = ?command.get_args(), "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
     }
 }
@@ -490,11 +548,13 @@ pub fn wait_for_previous() {
 fn end() {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
+    // No thread of ours is ended inside the driver for the log's sake.
+    larp_core::leaving::leave();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_core::logging::shutdown();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // As the console ends a suspended title.
+    larp_core::leaving::end_hard(0)
 }
 
 pub(crate) fn module() -> HleModule {

@@ -204,8 +204,8 @@ pub const ACTIONS: &[Def] = &[
     a("add_cash_100k", D),
     a("add_cash_1m", D),
     a("switch_character", H),
-    a("jason_profile", H),
-    a("lucia_profile", H),
+    a("first_lead_profile", H),
+    a("second_lead_profile", H),
     a("wet_all", H),
     a("wet_skin", H),
     a("wet_hair", H),
@@ -339,7 +339,7 @@ pub fn spawn_vehicle(key: u64) {
 }
 /// Whether `LARP_CONTROLS=native` asks for a title plug-in to own the
 /// keyboard and mouse: the trainer's hotkeys and its keyboard steering stand
-/// aside, as larp's own keys do (`mouse::ControlsMode::Native`, keys-1215).
+/// aside, as larp's own keys do (`mouse::ControlsMode::Native`).
 pub(crate) fn native_controls() -> bool {
     use crate::modules::gameinput::mouse;
     mouse::controls_mode() == mouse::ControlsMode::Native

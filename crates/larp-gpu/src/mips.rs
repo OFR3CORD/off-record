@@ -2011,15 +2011,82 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// The names dropped from the kept side and not asked for since: the
+    /// texture's bytes, and all the bytes dropped up to its own drop
+    /// ([`Asked`]). Emptied past [`DROPPED_NAMES`].
+    dropped: HashMap<Name, (u64, u64)>,
+    /// All the bytes dropped from the kept side so far.
+    dropped_bytes: u64,
+}
+
+/// Names of dropped textures remembered at most ([`Store::dropped`]).
+const DROPPED_NAMES: usize = 1 << 20;
+
+/// What the changes asked of the store, counted in every build and said
+/// with the memory line ([`asked_line`]): answered from a texture shown,
+/// from a kept one, not on the card; and of those not on the card, the ones
+/// whose texture had been kept and was dropped for the limit, by how much
+/// more the kept side would have had to hold for the texture to be there
+/// still (the bytes dropped after it, the least recently kept going first):
+/// up to [`AGAIN_STEPS`] MiB each, then more. Counts, then bytes.
+#[derive(Clone, Copy)]
+enum Asked {
+    Shown = 0,
+    Kept = 1,
+    NotThere = 2,
+    /// The first of the four steps; their bytes follow at +4.
+    Again = 3,
+}
+const AGAIN_STEPS: [u64; 3] = [384, 896, 1920];
+static ASKED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Which step of [`AGAIN_STEPS`] `after` bytes dropped since belong to.
+fn again_step(after: u64) -> usize {
+    AGAIN_STEPS.iter().position(|&mb| after <= mb << 20).unwrap_or(AGAIN_STEPS.len())
+}
+
+/// The asked counts since the last such line ([`Asked`]), for the memory
+/// line: how much of what the title's streaming asks for was dropped from
+/// the kept side before, and what limit would have kept it.
+pub(crate) fn asked_line() -> String {
+    let c: [u64; 11] = std::array::from_fn(|i| ASKED[i].swap(0, Relaxed));
+    let again = |i: usize| format!("{} ({} MB)", c[Asked::Again as usize + i], c[Asked::Again as usize + 4 + i] >> 20);
+    format!(
+        "level changes answered from a texture shown {}, from a kept one {}, not on the card {}; of those not on the \
+         card, dropped from the kept side before: {} that {} MiB more kept would have held, {} that {} MiB more, {} \
+         that {} MiB more, {} only with more than that",
+        c[0],
+        c[1],
+        c[2],
+        again(0),
+        AGAIN_STEPS[0],
+        again(1),
+        AGAIN_STEPS[1],
+        again(2),
+        AGAIN_STEPS[2],
+        again(3),
+    )
 }
 
 impl Store {
+    /// A name asked for is not on the card (counted): whether it was
+    /// dropped from the kept side before, and how long ago in bytes.
+    fn not_there(&mut self, name: Name) {
+        ASKED[Asked::NotThere as usize].fetch_add(1, Relaxed);
+        if let Some((bytes, at)) = self.dropped.remove(&name) {
+            let step = again_step(self.dropped_bytes.saturating_sub(at));
+            ASKED[Asked::Again as usize + step].fetch_add(1, Relaxed);
+            ASKED[Asked::Again as usize + 4 + step].fetch_add(bytes, Relaxed);
+        }
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            self.not_there(name);
             return None;
         };
         if s.key != *key {
@@ -2038,8 +2105,10 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            ASKED[Asked::Kept as usize].fetch_add(1, Relaxed);
         } else {
             add(FROM_SHOWN, 1);
+            ASKED[Asked::Shown as usize].fetch_add(1, Relaxed);
         }
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
@@ -2238,6 +2307,11 @@ impl Store {
         let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if self.dropped.len() >= DROPPED_NAMES {
+            self.dropped.clear();
+        }
+        self.dropped.insert(name, (s.bytes, self.dropped_bytes));
+        self.dropped_bytes += s.bytes;
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -2291,6 +2365,29 @@ mod retained_levels_tests {
         assert!(partial.eq(3..7));
         assert_eq!(retained_levels(2, 5, (2, 2)).collect::<Vec<_>>(), [2, 3, 4]);
         assert_eq!(retained_levels(0, 6, (2, 4)).collect::<Vec<_>>(), [0, 1, 4, 5]);
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::{Name, Store, again_step};
+
+    #[test]
+    fn a_dropped_name_asked_again_is_counted_once_by_the_bytes_dropped_after_it() {
+        assert_eq!(again_step(0), 0);
+        assert_eq!(again_step(384 << 20), 0);
+        assert_eq!(again_step((384 << 20) + 1), 1);
+        assert_eq!(again_step(896 << 20), 1);
+        assert_eq!(again_step(1920 << 20), 2);
+        assert_eq!(again_step(4 << 30), 3);
+        let mut store = Store::default();
+        let name = Name { path: 7, index: 1, first: 2 };
+        store.dropped.insert(name, (1 << 20, 0));
+        store.dropped_bytes = 500 << 20;
+        store.not_there(name);
+        assert!(!store.dropped.contains_key(&name), "asked again: counted once");
+        store.not_there(name);
+        assert!(store.dropped.is_empty());
     }
 }
 

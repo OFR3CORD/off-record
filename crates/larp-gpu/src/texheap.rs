@@ -219,7 +219,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     // The pool of targets' heaps at the targets' residency priority; the
                     // streamed textures' pools at the default (`crate::residency`, from
                     // larpcity/larp 6308c71 (#1450), GPL-3.0-or-later).
-                    let target_priority = crate::residency::for_target_heaps();
+                    let target_priority = crate::residency::for_target_heaps(block);
                     larp_d3d12ma_options(allocator_flags());
                     larp_d3d12ma_create(
                         host.device.as_raw(),
@@ -657,7 +657,7 @@ mod tests {
                 device.as_raw(),
                 adapter.as_raw(),
                 TEST_BLOCK,
-                crate::residency::for_target_heaps(),
+                crate::residency::for_target_heaps(TEST_BLOCK),
                 &mut allocator,
             )
             .ok()

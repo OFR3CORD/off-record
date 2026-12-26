@@ -107,7 +107,7 @@ impl Event {
 }
 
 /// How many [`Event`]s there are.
-const EVENTS: usize = 9;
+pub(crate) const EVENTS: usize = 9;
 
 /// Whether the title-side hooks are all in ([`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -552,11 +552,13 @@ pub fn transient_pool(range: (usize, usize)) {
 }
 
 /// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
-/// against title memory, at each flip and at each list's submission.
+/// against title memory, at each flip and at each list's submission. Not
+/// with the split asked for (`crate::heapsplit`): title memory does not
+/// have the bytes of the part the title writes in place.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1") && !crate::heapsplit::asked())
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -570,6 +572,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        crate::staging::let_go(released);
     }
 }
 
@@ -612,7 +615,9 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
-    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+    // (Title memory itself: also what the layer has just written there of
+    // the part the title writes in place, on its way to the card.)
+    if crate::safecopy::copy_title(src as *const u8, dst, len) {
         return;
     }
     count(FAULTED, 1);
@@ -1124,6 +1129,24 @@ impl Drop for Mapped {
     }
 }
 
+/// Where the card buffer of the title's heap `[start, start + len)` is
+/// mapped, for the title to write a part of it in place
+/// (`crate::heapsplit`): the buffer is made and filled now if it is not yet.
+/// Or why there is no such place.
+pub(crate) fn mapping(start: usize, len: usize) -> Result<usize, &'static str> {
+    if !on() {
+        return Err("the heap is not fed");
+    }
+    // (The first who asks for a copy of the heap has it made.)
+    if crate::shadow::find(start as u64, 1).is_none() {
+        return Err("no title buffer lies over the heap yet");
+    }
+    if !holds(start as u64, len as u64) || RANGE[0].load(Ordering::Acquire) != start as u64 {
+        return Err("the card buffer is not of this heap");
+    }
+    direct().ok_or("the heap is fed through copies: its card buffer is not mapped (LARP_FEED_DIRECT, resizable BAR)")
+}
+
 /// The mapped card buffer's first byte once [`fill_direct`] has filled it,
 /// or 0 when the heap is fed through copies.
 static DIRECT: AtomicUsize = AtomicUsize::new(0);
@@ -1173,7 +1196,7 @@ fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
 /// Writes out the write-combined stores before the stripe locks go, so a
 /// later writer and a later submission see whole bytes, in order.
 #[inline]
-fn store_fence() {
+pub(crate) fn store_fence() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is always there on x86-64.
     unsafe {
@@ -1192,6 +1215,36 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     write((base + a) as *mut u8);
     store_fence();
     drop(guards);
+}
+
+/// The direct feed's card buffer read back: the bytes it holds now for title memory
+/// `[address, address + into.len())`, what the card reads there in place, taken under the
+/// stripes' locks as an announcement's write is. False (nothing read) when the heap is
+/// fed through copies, with no card buffer mapped, or the range is not all in the heap.
+/// For `crate::copycheck` alone: the buffer is write-combined memory, slow to read.
+pub(crate) fn card_bytes(address: u64, into: &mut [u8]) -> bool {
+    let Some(base) = direct() else {
+        return false;
+    };
+    let (hs, he) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
+    let (a, len) = (address as usize, into.len());
+    if len == 0 || a < hs || a.saturating_add(len) > he {
+        return false;
+    }
+    let (from, to) = (a - hs, a - hs + len);
+    let set = stripes(from, to);
+    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
+    for i in stripe_order(set) {
+        guards.push(STRIPES[i].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    // SAFETY: `[from, to)` lies in the mapped card buffer, which is never unmapped once
+    // kept ([`Mapped::keep`]); `into` is the caller's and apart from it.
+    unsafe { std::ptr::copy_nonoverlapping((base + from) as *const u8, into.as_mut_ptr(), len) };
+    drop(guards);
+    true
 }
 
 /// [`fill`] for the direct feed: the whole range goes from title memory
@@ -1445,6 +1498,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
+    // What the title wrote into the card's memory itself.
+    if crate::heapsplit::in_place(address, len, event) {
+        return;
+    }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (
@@ -1564,7 +1621,9 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
-    let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    // (By title memory's addresses, whatever the title's pointers are.)
+    let mut own: Vec<(usize, usize)> =
+        ranges.iter().filter(|&&(a, b)| a < b).map(|&(a, b)| (crate::heapsplit::in_title(a), crate::heapsplit::in_title(a) + (b - a))).collect();
     own.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
     for (a, b) in own {
@@ -2578,6 +2637,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    crate::heapsplit::line(frames);
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;

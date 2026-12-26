@@ -127,6 +127,9 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    // No thread of ours is ended inside the driver for the log's sake (a
+    // bounded wait, under the watchdog).
+    larp_core::leaving::leave();
     // Queued log lines are written before the other threads end (a bounded
     // wait); the writer thread is kept, as ending it mid-write would leave
     // stderr's lock taken.
@@ -144,6 +147,7 @@ extern "C" fn detach_all() {
             )
         };
     }
+    larp_core::leaving::end_of_exit();
 }
 
 /// Ends this process when the title images do not detach in time. It does

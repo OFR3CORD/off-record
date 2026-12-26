@@ -52,6 +52,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+#[path = "blobs/packed.rs"]
+mod packed;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
@@ -115,6 +117,12 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// The pack in `entries` (`packed`, `LARP_PACK_BLOBS`): read before the files, and
+    /// what new blobs are stored in. `None` without the switch or when it does not open.
+    pack: Option<Arc<crate::pack::Pack>>,
+    /// Whether a blob found as a file is copied into `pack` by the writer ([`read`]): the
+    /// run's store, not the tests', which copy by hand.
+    copies: bool,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -183,11 +191,16 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, pack: None, copies: false }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if let Some(pack) = &self.pack
+            && packed::key_of(name).is_some_and(|key| pack.contains(&key))
+        {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -212,9 +225,13 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let mut store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            if packed::on() {
+                store.pack = packed::open(entries);
+                store.copies = true;
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -567,6 +584,35 @@ fn note_in_play(from_blob: bool, driver: Duration) {
     counts.add(driver);
 }
 
+thread_local! {
+    /// What the creations on this thread took since [`maker_parts_start`], in
+    /// microseconds: reading blobs from our store, the driver's creation calls
+    /// with a blob, and its creation calls without one (a compile).
+    static MAKER_PARTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Starts this thread's count of what its creations take
+/// ([`maker_parts_take`]): `super::make`'s maker calls it before it makes a
+/// pipeline, so that a draw that waited for that pipeline can say where the
+/// maker's time went.
+pub(crate) fn maker_parts_start() {
+    MAKER_PARTS.set([0; 3]);
+}
+
+/// Microseconds since [`maker_parts_start`] on this thread: reading blobs,
+/// the driver creating from a blob, the driver creating without one.
+pub(crate) fn maker_parts_take() -> [u64; 3] {
+    MAKER_PARTS.replace([0; 3])
+}
+
+fn maker_part(which: usize, took: Duration) {
+    MAKER_PARTS.with(|parts| {
+        let mut now = parts.get();
+        now[which] += took.as_micros() as u64;
+        parts.set(now);
+    });
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
@@ -584,6 +630,8 @@ enum Found {
 enum BlobData {
     Pending(Arc<[u8]>),
     File(Vec<u8>),
+    /// Read from the pack (`packed`): the blob alone.
+    Packed(Vec<u8>),
 }
 
 impl BlobData {
@@ -591,8 +639,19 @@ impl BlobData {
         match self {
             Self::Pending(data) => data,
             Self::File(bytes) => &bytes[HEADER..],
+            Self::Packed(blob) => blob,
         }
     }
+}
+
+/// The blob of an entry's file `bytes`, if the file is whole: our header with the blob's
+/// length and hash, then the blob.
+fn entry_blob(bytes: &[u8]) -> Option<&[u8]> {
+    let whole = bytes.len() > HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+    whole.then(|| &bytes[HEADER..])
 }
 
 /// The entry named `name`: still in the writer's queue, or on disk.
@@ -603,15 +662,35 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    // The pack first (`packed`): a read by position of a file that is open already. An
+    // entry there whose bytes fail their check is absent, and looked for as a file.
+    let key = store.pack.as_ref().and_then(|_| packed::key_of(name));
+    if let (Some(pack), Some(key)) = (&store.pack, &key)
+        && let Some(blob) = pack.get(key)
+    {
+        packed::FROM_PACK.fetch_add(1, Relaxed);
+        COUNTS.read.add(began.elapsed());
+        return Found::Blob(BlobData::Packed(blob));
+    }
+    let path = path_of(dir, name);
+    let bytes = std::fs::read(&path);
+    if store.pack.is_some() {
+        packed::FILES_OPENED.fetch_add(1, Relaxed);
+    }
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+            let whole = entry_blob(&bytes).is_some();
+            // A whole entry kept as a file, with a pack this process writes: copied into the
+            // pack by the writer, so that its next first use opens no file.
+            if whole
+                && store.copies
+                && let (Some(pack), Some(key)) = (&store.pack, key)
+                && pack.writer()
+            {
+                copy_soon(pack, key, &bytes[HEADER..]);
+            }
             if !whole {
                 Found::Damaged
             } else if crate::perf_flags::hot_pipelines() {
@@ -761,7 +840,9 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let looked = store.map_or(Found::Absent, |store| read(store, name));
+    maker_part(0, began.elapsed());
+    let (found, replace) = match looked {
         Found::Blob(data) => {
             let blob = data.payload();
             let created = Instant::now();
@@ -774,6 +855,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    maker_part(1, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -786,6 +868,7 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    maker_part(1, created.elapsed());
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -821,6 +904,7 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    maker_part(2, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -865,9 +949,47 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+        /// The pack it goes into in place of a file (`packed`), if there is one.
+        pack: Option<Arc<crate::pack::Pack>>,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// A blob found as a file, to copy into the pack (`packed`). Its file stays: files are
+    /// removed by the pre-compile alone (`flush`, `packed::pack_loose`, `LARP_PACK_MOVE`),
+    /// never by a run of the game, whose end must not wait for thousands of files.
+    Copy { pack: Arc<crate::pack::Pack>, key: crate::pack::Key, blob: Arc<[u8]> },
+    /// The pack written to the disk (`Pack::flush`), and nothing else.
+    Settle { pack: Arc<crate::pack::Pack> },
+}
+
+/// Has the writer copy the blob of the file `file`, found at a pipeline's first use, into
+/// `pack`; put off (counted) while the writer is far behind, since each queued copy holds
+/// its blob.
+fn copy_soon(pack: &Arc<crate::pack::Pack>, key: crate::pack::Key, blob: &[u8]) {
+    if COUNTS.queue.load(Relaxed) >= packed::COPY_QUEUE_MOST {
+        packed::NOT_COPIED.fetch_add(1, Relaxed);
+        return;
+    }
+    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    if !send(Job::Copy { pack: pack.clone(), key, blob: Arc::from(blob) }) {
+        COUNTS.queue.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Has the writer flush the pack (two disk syncs, no file read back or removed); counted
+/// in the queue, so the end waits for it.
+fn settle_soon() {
+    let Some(pack) = store().and_then(|store| store.pack.clone()) else { return };
+    COUNTS.queue.fetch_add(1, Relaxed);
+    if !send(Job::Settle { pack }) {
+        COUNTS.queue.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
@@ -887,6 +1009,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        pack: store.pack.clone(),
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
@@ -1065,14 +1188,34 @@ fn send(job: Job) -> bool {
             for job in jobs {
                 pace::writer(COUNTS.queue.load(Relaxed));
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pending, name, blob, replace, pack } => {
+                        // Into the pack; as a file when there is none or it takes no more.
+                        if !packed::store(pack.as_deref(), &name, &blob, replace) {
+                            write(&dir, &name, &blob, replace);
+                        }
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
                         write_used();
+                        if let Some(pack) = store().and_then(|store| store.pack.as_ref()) {
+                            pack.flush();
+                        }
+                        // The packed translations with them (`LARP_PACK_SHADERS`), on their
+                        // own thread.
+                        crate::shader_pack::settle_soon();
                         say("a save of the list");
+                    }
+                    Job::Copy { pack, key, blob } => {
+                        use crate::pack::Put;
+                        if matches!(pack.put(&key, &blob, false), Put::Stored | Put::Already) {
+                            packed::COPIED.fetch_add(1, Relaxed);
+                        }
+                        COUNTS.queue.fetch_sub(1, Relaxed);
+                    }
+                    Job::Settle { pack } => {
+                        pack.flush();
+                        COUNTS.queue.fetch_sub(1, Relaxed);
                     }
                 }
             }
@@ -1150,6 +1293,7 @@ pub(crate) fn save_soon() {
 /// `LARP_BLOB_WRITER=0`), then says the counts.
 pub(crate) fn end() {
     let began = Instant::now();
+    settle_soon();
     let limit = pace::end_wait(COUNTS.queue.load(Relaxed));
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(10));
@@ -1164,8 +1308,23 @@ pub(crate) fn end() {
 /// manifest (`super::manifest`) for the game's next start, then says the
 /// counts.
 pub(crate) fn flush() {
+    settle_soon();
     while COUNTS.queue.load(Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // With `LARP_PACK_MOVE`: every blob still kept as a file goes into the pack, and each
+    // file is removed once its copy is verified (`packed::pack_loose`).
+    if packed::moving()
+        && let Some(store) = store()
+        && let (Some(entries), Some(pack)) = (&store.entries, &store.pack)
+    {
+        let began = Instant::now();
+        let done = packed::pack_loose(entries, pack, true, entry_blob);
+        tracing::info!(
+            ?done,
+            secs = format_args!("{:.1}", began.elapsed().as_secs_f64()),
+            "pipeline blobs: the folder's files packed (LARP_PACK_MOVE)"
+        );
     }
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
@@ -1174,6 +1333,8 @@ pub(crate) fn flush() {
     }
     write_used();
     say("the end of off-record warm");
+    crate::shader_pack::finish_warm();
+    crate::shader_pack::say("the end of off-record warm");
 }
 
 /// The pipelines this run asked for, by name: made, loaded from their blobs
@@ -1286,6 +1447,14 @@ fn say(at: &str) {
          thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
          with a blob and without by kind, and the MB of the blobs created with by kind"
     );
+    say_pack(at);
+}
+
+/// The pack's own line after the counts' (`packed::say`), when there is one.
+fn say_pack(at: &str) {
+    if let Some(pack) = store().and_then(|store| store.pack.as_ref()) {
+        packed::say(at, pack);
+    }
 }
 
 /// The diagnostics report's line (`copystat`).

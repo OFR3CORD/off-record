@@ -38,6 +38,10 @@
 // TIER1-PLAN.md Step 4.
 
 #include "view_heap_layout.hlsli"
+#include "table_constants.hlsli"
+// The constant views the program's translation reads through root SRVs of its own, read so in the direct form
+// (tools/direct_views.py; register, root parameter of the table, entry, end of the bytes read).
+LARP_DIRECT_VIEW(128, 0, 3, 32);
 
 static uint _114;
 
@@ -76,12 +80,12 @@ void comp_main()
     uint tbl_64 = min(_18.Load(min((((_50 + 64u) >> 5u) << 2u), 2147483584u)), NULL_SLOT);
     uint tbl_0 = min(_18.Load(min(((_50 >> 5u) << 2u), 2147483584u)), NULL_SLOT);
     uint tbl_32 = min(_18.Load(min((((_50 + 32u) >> 5u) << 2u), 2147483584u)), NULL_SLOT);
-    uint _64 = _18.Load(min((((_50 + 96u) >> 5u) << 2u), 2147483584u));
+    uint _64 = LARP_DIRECT_WORD(128, _18.Load(min((((_50 + 96u) >> 5u) << 2u), 2147483584u)));
     bool _68 = (_64 >> 31u) != 0u;
     uint _73 = _68 ? (_64 << 4u) : 0u;
     uint _74 = min((_68 ? HEAP_VIEW_SLOT : _64), NULL_SLOT);
     uint _81 = min((_73 + 16u), 2147483584u) >> 2u;
-    float4 _95 = asfloat(uint4(heap_bab(_74).Load((_81) << 2u), heap_bab(_74).Load((_81 + 1u) << 2u), heap_bab(_74).Load((_81 + 2u) << 2u), heap_bab(_74).Load((_81 + 3u) << 2u)));
+    float4 _95 = asfloat(uint4(LARP_DIRECT_OR(128, heap_bab(_74)).Load((_81) << 2u), LARP_DIRECT_OR(128, heap_bab(_74)).Load((_81 + 1u) << 2u), LARP_DIRECT_OR(128, heap_bab(_74)).Load((_81 + 2u) << 2u), LARP_DIRECT_OR(128, heap_bab(_74)).Load((_81 + 3u) << 2u)));
     uint _97 = asuint(_95.x);
     uint _99 = asuint(_95.y);
     uint _101 = asuint(_95.z);
@@ -131,7 +135,7 @@ void comp_main()
     {
         uint _111 = gl_LocalInvocationID.y << 2u;
         uint _113 = min(_73, 2147483584u) >> 2u;
-        float3 _123 = asfloat(uint3(_114, heap_bab(_74).Load((_113 + 1u) << 2u), heap_bab(_74).Load((_113 + 2u) << 2u)));
+        float3 _123 = asfloat(uint3(_114, LARP_DIRECT_OR(128, heap_bab(_74)).Load((_113 + 1u) << 2u), LARP_DIRECT_OR(128, heap_bab(_74)).Load((_113 + 2u) << 2u)));
         uint _128 = gl_LocalInvocationID.y << 6u;
         uint _131 = (gl_WorkGroupID.x << 6u) + _111;
         uint _132 = gl_LocalInvocationID.x << 2u;
@@ -1146,7 +1150,7 @@ void comp_main()
         uint _10949 = (_10935 & 65535u) | ((_10934 & 65535u) << 16u);
         uint _10953 = (_10933 & 65535u) | ((_10932 & 65535u) << 16u);
         uint _10967 = tbl_32;
-        uint _10970 = min((((heap_bab(_74).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _10919) + _10918)) >> 2u), 134217727u);
+        uint _10970 = min((((LARP_DIRECT_OR(128, heap_bab(_74)).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _10919) + _10918)) >> 2u), 134217727u);
         uint4 _10971 = heap_rwbuf4(_10967)[_10970];
         uint _10977 = (_10971.x & 65535u) | ((_10971.y & 65535u) << 16u);
         uint _10983 = (_10971.z & 65535u) | ((_10971.w & 65535u) << 16u);
@@ -1168,7 +1172,7 @@ void comp_main()
         uint _11216 = (_10931 & 65535u) | ((_10930 & 65535u) << 16u);
         uint _11220 = (_10929 & 65535u) | ((_10928 & 65535u) << 16u);
         uint _11234 = tbl_32;
-        uint _11237 = min((((heap_bab(_74).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11203) + _10918)) >> 2u), 134217727u);
+        uint _11237 = min((((LARP_DIRECT_OR(128, heap_bab(_74)).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11203) + _10918)) >> 2u), 134217727u);
         uint4 _11238 = heap_rwbuf4(_11234)[_11237];
         uint _11244 = (_11238.x & 65535u) | ((_11238.y & 65535u) << 16u);
         uint _11250 = (_11238.z & 65535u) | ((_11238.w & 65535u) << 16u);
@@ -1190,7 +1194,7 @@ void comp_main()
         uint _11483 = (_10927 & 65535u) | ((_10926 & 65535u) << 16u);
         uint _11487 = (_10925 & 65535u) | ((_10924 & 65535u) << 16u);
         uint _11501 = tbl_32;
-        uint _11504 = min((((heap_bab(_74).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11470) + _10918)) >> 2u), 134217727u);
+        uint _11504 = min((((LARP_DIRECT_OR(128, heap_bab(_74)).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11470) + _10918)) >> 2u), 134217727u);
         uint4 _11505 = heap_rwbuf4(_11501)[_11504];
         uint _11511 = (_11505.x & 65535u) | ((_11505.y & 65535u) << 16u);
         uint _11517 = (_11505.z & 65535u) | ((_11505.w & 65535u) << 16u);
@@ -1212,7 +1216,7 @@ void comp_main()
         uint _11750 = (_10923 & 65535u) | ((_10922 & 65535u) << 16u);
         uint _11754 = (_10921 & 65535u) | ((_10920 & 65535u) << 16u);
         uint _11768 = tbl_32;
-        uint _11771 = min((((heap_bab(_74).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11737) + _10918)) >> 2u), 134217727u);
+        uint _11771 = min((((LARP_DIRECT_OR(128, heap_bab(_74)).Load(min(_73, 2147483584u)) << 3u) + ((_101 * _11737) + _10918)) >> 2u), 134217727u);
         uint4 _11772 = heap_rwbuf4(_11768)[_11771];
         uint _11778 = (_11772.x & 65535u) | ((_11772.y & 65535u) << 16u);
         uint _11784 = (_11772.z & 65535u) | ((_11772.w & 65535u) << 16u);

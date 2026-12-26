@@ -31,7 +31,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -87,6 +87,62 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// A quad mask variant made ahead for its blob alone ([`Pending::quad_ahead`]):
+    /// released once made, like a listed pipeline no draw has asked for, so that
+    /// its first fade loads it rather than compiles it.
+    ahead: bool,
+    /// Whether it draws a character's decorations ([`crate::draw::is_decoration_pass`]):
+    /// looked for in its pixel shader when first asked ([`Pending::lasting`]).
+    decorates: OnceLock<bool>,
+    /// What its making took on the thread that made it ([`MakeTimes`]).
+    times: MakeTimes,
+}
+
+/// What the making of a pipeline took, kept for a draw or dispatch that
+/// waits for it ([`wait_for`]): its line and the long frame's note then say
+/// whether the wait was the makers' queue, a blob read, the driver loading
+/// the blob, or the driver compiling. Written by the maker (a worker, or the
+/// title thread that claimed it) before the pipeline is given out; a few
+/// stores a pipeline, read only by a thread that waited.
+#[derive(Default)]
+struct MakeTimes {
+    /// When the maker began, in microseconds on [`since_start_us`]'s clock; 0
+    /// while nobody has.
+    began: AtomicU64,
+    /// The whole making, and of it: blobs read, the driver's creation from a
+    /// blob, the driver's creation without one (`super::blobs::maker_parts_take`).
+    whole: AtomicU64,
+    read: AtomicU64,
+    load: AtomicU64,
+    compile: AtomicU64,
+    /// Of the whole making, how much the maker's thread was at work, in thousandths, and 1 (0: not
+    /// known). Next to nothing: it stood, at a lock or for bytes from the disk.
+    at_work: AtomicU64,
+    /// A waiter has added them to the long frame's costs (`crate::hitch`):
+    /// once, however many threads waited for the pipeline.
+    said: AtomicBool,
+}
+
+/// Where a wait of `waited` microseconds that began at `started` went
+/// ([`MakeTimes`]): `[before a maker began, blobs read, the driver from a
+/// blob, the driver compiling, the rest of the making]`. The making's parts
+/// are whole even where the maker began before the wait did.
+fn wait_parts(times: &MakeTimes, started: u64, waited: u64) -> [u64; 5] {
+    let began = times.began.load(Ordering::Relaxed);
+    let queue = if began == 0 { waited } else { began.saturating_sub(started).min(waited) };
+    let (read, load, compile) = (
+        times.read.load(Ordering::Relaxed),
+        times.load.load(Ordering::Relaxed),
+        times.compile.load(Ordering::Relaxed),
+    );
+    let other = times.whole.load(Ordering::Relaxed).saturating_sub(read + load + compile);
+    [queue, read, load, compile, other]
+}
+
+/// Microseconds since the process first asked, never 0.
+fn since_start_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -140,6 +196,9 @@ impl Pending {
             shadow_caster,
             preload_first: AtomicBool::new(false),
             base: None,
+            ahead: false,
+            decorates: OnceLock::new(),
+            times: MakeTimes::default(),
         }
     }
 
@@ -163,7 +222,22 @@ impl Pending {
             shadow_caster: false,
             preload_first: AtomicBool::new(false),
             base: Some(base.clone()),
+            ahead: false,
+            decorates: OnceLock::new(),
+            times: MakeTimes::default(),
         }
+    }
+
+    /// [`Pending::quad_of`] made at the start for its blob alone, kept only if
+    /// a draw asks for it ([`queue_listed`]).
+    pub(crate) fn quad_ahead(base: &Arc<Pending>) -> Pending {
+        Pending { ahead: true, ..Self::quad_of(base) }
+    }
+
+    /// Whether it is a quad mask variant kept resident once made (under the
+    /// commit guard, [`keeps_quad_variant`]): not one made ahead for its blob.
+    fn kept_variant(&self) -> bool {
+        self.base.is_some() && !self.ahead
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -199,6 +273,13 @@ impl Pending {
             done.notify_all();
             return;
         }
+        // For a thread that waits for it ([`MakeTimes`]).
+        let making = Instant::now();
+        let worked = crate::draw::PassClock::now();
+        self.times.at_work.store(0, Ordering::Relaxed);
+        self.times.said.store(false, Ordering::Relaxed);
+        self.times.began.store(since_start_us(), Ordering::Relaxed);
+        super::blobs::maker_parts_start();
         let host = || {
             // Recorded in a slot that survives a crash (`super::crashguard`).
             let _compiling = super::crashguard::compiling(&self.key);
@@ -234,7 +315,8 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_quad =
+            !compute && keeps_quad_variant(self.kept_variant(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
@@ -319,6 +401,14 @@ impl Pending {
             done.notify_all();
             return;
         };
+        {
+            let [read, load, compile] = super::blobs::maker_parts_take();
+            self.times.read.store(read, Ordering::Relaxed);
+            self.times.load.store(load, Ordering::Relaxed);
+            self.times.compile.store(compile, Ordering::Relaxed);
+            self.times.at_work.store((worked.since().share() * 1000.0) as u64 + 1, Ordering::Relaxed);
+            self.times.whole.store(making.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -390,11 +480,15 @@ impl Pending {
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
-    /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// results are read by later passes and frames, the title's
+    /// decoration passes draw its characters' skin once, while it loads, and
+    /// its lookup tables are drawn once.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| crate::draw::TABLE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || *self.decorates.get_or_init(|| {
+                self.shaders.iter().any(|s| s.stage == "pixel" && crate::draw::is_decoration_pass(&s.container))
+            })
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -897,6 +991,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // A quad mask variant made before for its blob ([`fades_ahead`]): a
+        // worker loads it in milliseconds, so the fade's first draw waits for
+        // it, a few milliseconds of the frame at most, rather than being drawn
+        // whole (a tree or a person popping in) until a compile ends.
+        if p.made.get().is_none()
+            && quad_blob_wait(p.base.is_some(), p.warmed.load(Ordering::Relaxed), quad_variant_waits())
+        {
+            wait_budgeted(p, frame, QUAD_BLOB_WAIT);
+        }
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
@@ -969,7 +1072,7 @@ enum BudgetedWait {
 
 /// Wait policy for pipelines not yet ready in [`ready`]:
 ///
-/// - `lasting` pipelines (compute + `BAKE_PIXEL_SHADERS`, including lasting
+/// - `lasting` pipelines ([`Pending::lasting`], including lasting
 ///   quad mask variants) always use `DefaultPath`.
 /// - Non-lasting quad mask variants are never waited for unless
 ///   `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`], #1640) — and even then
@@ -1006,6 +1109,18 @@ fn budgeted_wait(
         Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// The most a frame waits for quad mask variants loaded from their blobs
+/// ([`quad_blob_wait`]), over all its draws.
+const QUAD_BLOB_WAIT: Duration = Duration::from_millis(4);
+
+/// Whether a draw waits, within [`QUAD_BLOB_WAIT`], for a quad mask variant
+/// not made yet: one made and released for its blob ([`Pending::quad_ahead`],
+/// or a listed one let go), which a worker loads rather than compiles. Not
+/// with `LARP_QUAD_VARIANT_WAIT=1`, whose draws wait for any variant.
+fn quad_blob_wait(is_quad_variant: bool, warmed: bool, quad_variant_waits: bool) -> bool {
+    is_quad_variant && warmed && !quad_variant_waits
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1284,6 +1399,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let started_us = since_start_us();
+    let ahead = waiting();
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1312,12 +1429,25 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    crate::hitch::cost(crate::hitch::Cost::PipelineWait, waited.as_micros() as u64);
+    // Where the wait went, from the maker's own times: in the long frame's
+    // note once a pipeline (several threads wait for the same one), in this
+    // wait's line below for each.
+    let parts = wait_parts(&p.times, started_us, waited.as_micros() as u64);
+    if !p.times.said.swap(true, Ordering::Relaxed) {
+        use crate::hitch::Cost;
+        let kinds =
+            [Cost::PipelineQueue, Cost::PipelineRead, Cost::PipelineLoad, Cost::PipelineCompile, Cost::PipelineOther];
+        for (kind, us) in kinds.into_iter().zip(parts) {
+            crate::hitch::cost(kind, us);
+        }
+    }
     if long_in_play(waited, holding_input()) {
-        // Said for the first 16 and then at each power of two: which pipeline
+        // Said for the first [`LONG_WAITS_SAID`] and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
+        if nth <= LONG_WAITS_SAID || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
@@ -1338,7 +1468,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
-                "pipeline: a draw or dispatch waited for its pipeline in play"
+                before_a_maker_began_ms = format_args!("{:.1}", parts[0] as f64 / 1e3),
+                maker_blob_read_ms = format_args!("{:.1}", parts[1] as f64 / 1e3),
+                maker_driver_from_blob_ms = format_args!("{:.1}", parts[2] as f64 / 1e3),
+                maker_driver_compile_ms = format_args!("{:.1}", parts[3] as f64 / 1e3),
+                maker_rest_ms = format_args!("{:.1}", parts[4] as f64 / 1e3),
+                // (-1: not known. Little of a long making: it stood, at a lock or for the disk.)
+                maker_at_work_percent = format_args!("{:.0}", (p.times.at_work.load(Ordering::Relaxed) as f64 - 1.0).max(-10.0) / 10.0),
+                being_made_at_its_start = ahead,
+                pc_memory_free_mb = crate::host::available_physical_ram().map(|b| b >> 20),
+                "pipeline: a draw or dispatch waited for its pipeline in play (created_in_play and the two \
+                 driver totals before it count only pipelines made by a waiting thread; the maker_ fields are \
+                 this pipeline's own making, by whichever thread)"
             );
         }
     }
@@ -1355,7 +1496,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 }
 
 /// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
+const LONG_WAIT: Duration = Duration::from_millis(50);
+/// How many such waits are each said in the log: several threads wait for one pipeline, a line each.
+const LONG_WAITS_SAID: u64 = 64;
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1624,6 +1767,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    crate::hitch::cost(crate::hitch::Cost::PipelineWait, whole.as_micros() as u64);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1887,6 +2031,10 @@ fn queue_listed() -> u64 {
     super::manifest::load();
     let with_variant = super::created::quads();
     let [mut queued, mut variants] = [0u64; 2];
+    // The pipelines that can take the quad sample mask, and the target sets
+    // of those whose variant an earlier draw asked for ([`fades_ahead`]).
+    let mut can_fade: Vec<Arc<Pending>> = Vec::new();
+    let mut fade_sets: HashSet<String> = HashSet::new();
     // What is read here is also what the first save of the list needs
     // of the files (`super::created::seed`), so that the blobs' writer
     // does not read and key them again; only when both read whole.
@@ -1912,9 +2060,17 @@ fn queue_listed() -> u64 {
         {
             queue(&shared(Pending::quad_of(&p)));
             variants += 1;
+            if with_variant.contains(p.key()) {
+                fade_sets.insert(g.target_set());
+            }
+        } else if p.graphics.as_deref().is_some_and(GraphicsState::takes_quad_mask) {
+            can_fade.push(Arc::clone(&p));
         }
         p
     }));
+    // After every listed pipeline and the variants drawn before: the variants
+    // of the others that draw where fades were drawn, made for their blobs.
+    let ahead = fades_ahead(can_fade, &fade_sets, |p| queue(&shared(Pending::quad_ahead(p))));
     let (without_shader, catalog_bytes, catalog_mapped) = match read {
         Some(Ok(read)) => {
             let n = read.without_shader;
@@ -1936,6 +2092,7 @@ fn queue_listed() -> u64 {
         listed = queued + without_shader,
         queued,
         quad_mask_variants = variants,
+        quad_mask_variants_ahead = ahead,
         without_a_stored_shader = without_shader,
         ms = began.elapsed().as_millis() as u64,
         peak_private_mib = peak_private >> 20,
@@ -1943,6 +2100,33 @@ fn queue_listed() -> u64 {
         "pipelines: those of the title's creations in earlier runs are queued"
     );
     queued + without_shader
+}
+
+/// The quad mask variants made ahead at the start, for their blobs alone
+/// ([`Pending::quad_ahead`]): of each pipeline in `can_fade` that draws to a
+/// target set in `fade_sets`, the sets that variants drawn in earlier runs
+/// draw to, `queue_ahead` is called; how many. The title sets the mask for
+/// the fading draws of its G-buffer lists (LOD cross-fades, entities fading
+/// in and out), and a pipeline says that it fades only at its first such
+/// draw: a variant first asked for there is compiled, 0.3-1.8 s, and its
+/// draws are drawn whole until then (`BudgetedWait::SkipQuadVariant`), so a
+/// tree or a person pops instead of fading. One whose blob is on disk is
+/// loaded within the draw's wait instead ([`quad_blob_wait`]). Not kept
+/// resident: of the pipelines of those sets, most never fade (#109
+/// narrowed the prewarm to the variants drawn before for that reason).
+fn fades_ahead(
+    can_fade: Vec<Arc<Pending>>,
+    fade_sets: &HashSet<String>,
+    mut queue_ahead: impl FnMut(&Arc<Pending>),
+) -> u64 {
+    let mut ahead = 0;
+    for p in can_fade {
+        if p.graphics.as_deref().is_some_and(|g| fade_sets.contains(&g.target_set())) {
+            queue_ahead(&p);
+            ahead += 1;
+        }
+    }
+    ahead
 }
 
 /// Set by [`warm`]: pipelines are made only for their blobs, compute ones
@@ -2318,6 +2502,7 @@ fn run_with_frame_budget(
     f(left);
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    crate::hitch::cost(crate::hitch::Cost::PipelineWait, whole.as_micros() as u64);
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2643,7 +2828,7 @@ fn in_play_workers_for(steady: usize) -> usize {
 }
 
 /// The player's Shader compile speed (F10 > Memory, `shader_compile_speed`
-/// in the menu's file, handed over as `LARP_COMPILE_SPEED` by `larp run`):
+/// in the menu's file, handed over as `LARP_COMPILE_SPEED` by `off-record run`):
 /// how many workers make pipelines, after Kelvaroq's preparation modes
 /// (GPL-3.0-or-later, `Precompile.Workers`: quiet p - 2, fast every thread,
 /// at most 24, memory permitting). `LARP_PRELOAD_THREADS` goes first.
@@ -2736,7 +2921,7 @@ fn worker_count() -> (usize, usize, usize) {
         }
         _ => (workers, while_held, in_play),
     };
-    // (The speed is not used when LARP_PRELOAD_THREADS or `larp warm` sets the count.)
+    // (The speed is not used when LARP_PRELOAD_THREADS or `off-record warm` sets the count.)
     tracing::info!(
         workers,
         while_held,
@@ -3362,7 +3547,7 @@ fn preload_done(made: u64) {
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
     larp_core::logging::flush();
-    std::process::exit(0);
+    larp_core::leaving::exit(0);
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -3486,6 +3671,42 @@ mod tests {
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    fn fades_ahead_makes_the_variants_of_the_target_sets_fades_drew_to() {
+        let drawing_to = |formats: &[i32]| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = formats.len() as u32;
+            for (i, &f) in formats.iter().enumerate() {
+                g.targets.RTFormats[i] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f);
+            }
+            Arc::new(Pending::new(Vec::new(), Some(Arc::new(g))))
+        };
+        let faded = drawing_to(&[29, 28, 28, 28, 34, 28]);
+        let gbuffer = drawing_to(&[29, 28, 28, 28, 34, 28]);
+        let fewer = drawing_to(&[29, 28, 28, 28, 34]);
+        let other = drawing_to(&[10]);
+        let fade_sets: HashSet<String> = [faded.graphics.as_deref().unwrap().target_set()].into();
+        let mut made = Vec::new();
+        let ahead = fades_ahead(vec![Arc::clone(&gbuffer), fewer, other], &fade_sets, |p| made.push(Arc::clone(p)));
+        assert_eq!(ahead, 1);
+        assert!(made.len() == 1 && Arc::ptr_eq(&made[0], &gbuffer));
+        assert_eq!(fades_ahead(vec![gbuffer], &HashSet::new(), |_| panic!("no fade drawn before")), 0);
+    }
+
+    #[test]
+    fn variants_made_ahead_are_let_go_and_their_first_fade_waits_for_the_blob() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        assert!(Pending::quad_of(&base).kept_variant());
+        let ahead = Pending::quad_ahead(&base);
+        assert!(!ahead.kept_variant(), "made for its blob, released unless a draw asks");
+        assert_eq!(ahead.key(), Pending::quad_of(&base).key(), "the draw's lookup finds the one made ahead");
+        assert!(!base.kept_variant());
+        assert!(quad_blob_wait(true, true, false));
+        assert!(!quad_blob_wait(true, false, false), "never made: compiled, drawn whole meanwhile");
+        assert!(!quad_blob_wait(false, true, false), "base pipelines keep their own waits");
+        assert!(!quad_blob_wait(true, true, true), "LARP_QUAD_VARIANT_WAIT waits for every variant anyway");
     }
 
     #[test]
@@ -3676,6 +3897,43 @@ mod tests {
             lists: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// A pixel shader's container as the title has it around its name: a zero before it and
+    /// after it.
+    fn named_pixel(name: &str) -> Arc<Pending> {
+        let shader = Arc::new(Shader {
+            stage: "pixel",
+            hash: "0123456789abcdef".to_owned(),
+            container: [b"DXBC PSV0\0TEXCOORD\0".as_slice(), name.as_bytes(), b"\0\x03\0\0\0"].concat(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+        });
+        Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// Every form of the title's decoration passes is drawn once: none may be dropped, by
+    /// default (`skips_wait_in_play`) or under a wait budget.
+    #[test]
+    fn every_form_of_the_decoration_passes_is_waited_for() {
+        for form in ["", "0000_", "0101_", "1111_"] {
+            for name in [format!("PS_BakeDecorations_{form}b1e4d949_Wrapped"), format!("PS_DecorationBlend_{form}ff00f5de_Wrapped")] {
+                let p = named_pixel(&name);
+                assert!(p.lasting(), "{name}");
+                assert!(!skips_wait_in_play(p.lasting(), true, false, true), "{name}");
+                assert_eq!(
+                    budgeted_wait(p.lasting(), false, NO_DROPPED_FRAME, 9, Some(Duration::from_millis(8)), false),
+                    BudgetedWait::DefaultPath,
+                    "{name}"
+                );
+            }
+        }
+        for name in ["PS_DeferredPedTextured_AlphaClipNC_Decal_Tint_0a1b2c3d_Wrapped", "MyPS_BakeDecorations_x"] {
+            assert!(!named_pixel(name).lasting(), "{name}");
+        }
+        assert!(pending("pixel", "a467d848ace5810d").lasting(), "a lookup table's");
+        assert!(!pending("pixel", "0123456789abcdef").lasting());
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -4063,6 +4321,24 @@ mod tests {
         assert!(!flushed(0, Duration::from_millis(500), s(120)));
         assert!(flushed(0, s(1), s(120)));
         assert!(flushed(0, s(0), s(0)));
+    }
+
+    /// Where a wait went ([`wait_parts`]): the time before a maker began is
+    /// the queue, none where the maker began first, the whole wait while
+    /// nobody has; the rest of the making is what its three timed parts leave.
+    #[test]
+    fn a_waits_parts_come_from_the_makers_times() {
+        let times = MakeTimes::default();
+        assert_eq!(wait_parts(&times, 1_000, 500), [500, 0, 0, 0, 0], "no maker yet: all queue");
+        times.began.store(1_300, Ordering::Relaxed);
+        times.whole.store(900, Ordering::Relaxed);
+        times.read.store(600, Ordering::Relaxed);
+        times.load.store(200, Ordering::Relaxed);
+        assert_eq!(wait_parts(&times, 1_000, 1_200), [300, 600, 200, 0, 100]);
+        assert_eq!(wait_parts(&times, 2_000, 150), [0, 600, 200, 0, 100], "the maker began before the wait");
+        times.began.store(9_000, Ordering::Relaxed);
+        assert_eq!(wait_parts(&times, 1_000, 400)[0], 400, "never more than the wait");
+        assert!(since_start_us() > 0);
     }
 
     #[test]

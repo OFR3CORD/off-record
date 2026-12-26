@@ -178,6 +178,12 @@ pub(crate) struct Object {
     late: AtomicU8,
     /// Waits left out since the late count reached [`LATE`].
     skipped: AtomicU32,
+    /// The memory of its sends made with a lock open and not waited for
+    /// (`LARP_OPEN_LOCK_LATE`, [`open_send`]), and whether one of them still
+    /// waits for its lock's close (set before the lock is looked at, read by
+    /// a close after it counted itself: one of the two sees the other).
+    send: Mutex<OpenSend>,
+    send_waiting: AtomicBool,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -227,6 +233,8 @@ impl Object {
             opener: AtomicU32::new(0),
             late: AtomicU8::new(0),
             skipped: AtomicU32::new(0),
+            send: Mutex::new(OpenSend::default()),
+            send_waiting: AtomicBool::new(false),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -997,6 +1005,7 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
 pub(crate) fn close_sent(object: &Object) {
     object.closes_sent.fetch_add(1, SeqCst);
     closes_settle();
+    open_send_closed(object);
     let sent_open = object.sent_open.swap(0, Relaxed);
     if sent_open != 0 {
         let after = epoch_us().saturating_sub(object.sent_open_at.load(Relaxed));
@@ -1089,7 +1098,7 @@ pub(crate) fn directory_declared() {
 /// the upload is an event of its bytes (the check's generation moves with
 /// it).
 pub(crate) fn lock_event(object: &Object, opens: u64) -> Settled {
-    let how = settle(object, opens);
+    let how = if late_on() { not_waited(object, opens) } else { settle(object, opens) };
     crate::hazard::settled(how);
     object.events.fetch_add(1, Relaxed);
     how
@@ -1170,6 +1179,10 @@ pub(crate) enum Settled {
     Skipped,
     /// The wait is off (`LARP_OPEN_LOCK_WAIT_US=0`).
     Off,
+    /// Not waited for (`LARP_OPEN_LOCK_LATE`): the bytes go up as they are
+    /// in memory of the object's own, which the lock's close writes over
+    /// while the submission is on the card ([`open_send`]).
+    Late,
 }
 
 impl Settled {
@@ -1290,6 +1303,229 @@ pub(crate) fn settle_until(object: &Object, opens: u64, deadline: Instant) -> Se
         object.skipped.store(0, Relaxed);
         Settled::Closed(waited)
     }
+}
+
+// ----- Reads under an open lock, not waited for: what the console's card reads -----
+//
+// Read in the title (12-24): `tex_lock` 0x145121690 hands out the buffer's
+// memory (or the resource's mapping) and returns; it waits for nothing and
+// asks no fence, and `tex_unlock` orders nothing either. A ring's member is
+// chosen by the game's tick (`gbuf_ring_lock_write` 0x145121550,
+// `gbuf_ring_current_index` 0x144E6CF90: the live count on the update's
+// threads, the snapshot on the render's; a ring with its own counter gives a
+// reader whose count is behind the member before). The per-entity ring's
+// lock (147BE0328) is opened by one node of the frame's graph (0x1421F8310)
+// and closed by another at its end (0x143D95E60); its records are written
+// between them through the lock's pointer (0x144F9A2E0), and lists that read
+// the member are executed between them too. So the console has one memory
+// and no order between a close and the card's read: its card reads the
+// bytes that are there when it runs the list, at the title's
+// `ExecuteCommandLists` at the earliest (an idle card), a frame later at
+// the latest. What a list reads must have been written by its execution;
+// the close is only the end of the window.
+//
+// So the wait above ([`settle`]) is for something the console does not wait
+// for, and past it the bytes went up as they were at the submission, which
+// is the earliest the console's card could read them: right where the
+// title wrote them before it executed the list, older than the console's
+// where it wrote them in the frame or so before its card got there.
+//
+// With `LARP_OPEN_LOCK_LATE=1` (off until compared) the submission does not
+// wait. The bytes as they are go into upload memory the object keeps for
+// this ([`OpenSend`]), copied to the object's copy ahead of the
+// submission's lists as any upload is. When the lock closes, the close
+// writes its bytes over that memory if the card has not finished the
+// submission ([`open_send_closed`]): the copy on the card then carries what
+// the close left if it runs after the close, and the bytes of the
+// submission if it ran before, which is what a card reading one memory at
+// those two moments reads. Nothing waits, on any thread or on the card, so
+// nothing can stall or deadlock; a lock that never closes costs nothing
+// more. A later lock's bytes still reach only later submissions: the
+// close's own upload goes as before, and the memory is not written again
+// for another lock while a submission that reads it is on the card (the
+// send then goes as before, counted).
+//
+// Not covered: bytes the title writes after the card has run the
+// submission's copy and before it runs the list (the console's card would
+// have them). The line counts the closes that came too late for the copy.
+
+/// Whether a submission sends an object read under an open lock without
+/// waiting, in memory the close writes over (`LARP_OPEN_LOCK_LATE`: `1`,
+/// `on` or `true`; off otherwise).
+pub(crate) fn late_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPEN_LOCK_LATE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        });
+        if on {
+            tracing::info!(
+                "buffer objects read under an open write lock: sent as they are with no wait, in memory the lock's \
+                 close writes over while the submission is on the card (LARP_OPEN_LOCK_LATE)"
+            );
+        }
+        on
+    })
+}
+
+/// [`settle`] without the wait (`LARP_OPEN_LOCK_LATE`).
+pub(crate) fn not_waited(object: &Object, opens: u64) -> Settled {
+    if use_open(object, opens) { Settled::Late } else { Settled::NotOpen }
+}
+
+/// The memory of an object's sends made with a lock open ([`open_send`]).
+#[derive(Default)]
+pub(crate) struct OpenSend {
+    /// Where the bytes lie (upload memory's mapping, the object's length);
+    /// 0: none made yet.
+    at: usize,
+    /// What keeps that memory (the upload buffer).
+    keep: Option<Box<dyn std::any::Any + Send>>,
+    /// The newest submission whose copy reads it (0: none).
+    submission: u64,
+    /// The locks seen opened at the use it was last filled for ([`opens`]).
+    opens: u64,
+    /// Whether that lock's close has still to come.
+    waiting: bool,
+}
+
+/// What came of [`open_send`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenSent {
+    /// The bytes as they are lie in the object's send memory, and the copy
+    /// from it was queued.
+    Sent,
+    /// The lock closed meanwhile: its close queued the bytes it left.
+    Closed,
+    /// The memory holds another lock's bytes for a submission still on the
+    /// card: the caller sends the bytes as before.
+    Busy,
+    /// No memory could be made: the caller sends the bytes as before.
+    NoMemory,
+}
+
+/// The submissions finished so far (`crate::host::finished`; the tests set
+/// their own).
+fn card_finished() -> u64 {
+    #[cfg(test)]
+    if let Some(n) = open_send_tests::FINISHED.with(|f| f.get()) {
+        return n;
+    }
+    crate::host::finished()
+}
+
+/// The object's `len` bytes of title memory, now, to `to`; zeros where a
+/// page cannot be read.
+fn title_bytes(object: &Object, to: usize) {
+    // SAFETY: `to` is the mapping of the object's send memory, `len` bytes
+    // at least, kept by the object and written under its lock.
+    let into = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, object.len) };
+    #[cfg(not(test))]
+    let read = crate::host::read_title(object.start as *const u8, into);
+    // SAFETY: the tests' objects lie over memory of their own.
+    #[cfg(test)]
+    let read = {
+        unsafe { std::ptr::copy_nonoverlapping(object.start as *const u8, into.as_mut_ptr(), object.len) };
+        true
+    };
+    if !read {
+        into.fill(0);
+    }
+}
+
+/// Submission `submission` sends `object` for a list that used it under an
+/// open write lock, the use noting `opens`, without waiting
+/// ([`Settled::Late`]): its bytes as they are now go into the object's send
+/// memory (`make` makes it the first time: its mapping and what keeps it),
+/// and `queue` queues the copy from it (given the mapping and the keeper)
+/// ahead of the submission's lists. The close of that lock writes over the
+/// memory ([`open_send_closed`]).
+pub(crate) fn open_send(
+    object: &Object,
+    opens: u64,
+    submission: u64,
+    make: impl FnOnce() -> Option<(usize, Box<dyn std::any::Any + Send>)>,
+    queue: impl FnOnce(usize, &(dyn std::any::Any + Send)),
+) -> OpenSent {
+    let mut send = object.send.lock().unwrap_or_else(|e| e.into_inner());
+    // Before the lock is looked at: a close that counted itself before this
+    // is seen below, one after it sees the flag and waits for this section.
+    object.send_waiting.store(true, SeqCst);
+    let sent = if !use_open(object, opens) {
+        OpenSent::Closed
+    } else if send.at != 0 && send.opens != opens && send.submission > card_finished() {
+        OpenSent::Busy
+    } else {
+        if send.at == 0
+            && let Some((at, keep)) = make()
+        {
+            send.at = at;
+            send.keep = Some(keep);
+        }
+        match (send.at, send.keep.as_deref()) {
+            (0, _) | (_, None) => OpenSent::NoMemory,
+            (at, Some(keep)) => {
+                let filling = Instant::now();
+                title_bytes(object, at);
+                crate::hazard::open_send_copied(object.len as u64, filling.elapsed());
+                queue(at, keep);
+                send.submission = submission.max(1);
+                send.opens = opens;
+                send.waiting = true;
+                OpenSent::Sent
+            }
+        }
+    };
+    object.send_waiting.store(send.waiting, SeqCst);
+    drop(send);
+    crate::hazard::open_send(sent);
+    sent
+}
+
+/// A close of a lock on `object` counted itself ([`close_sent`]): a send
+/// made under that lock and not waited for ([`open_send`]) takes the bytes
+/// the close left, if the card has not finished its submission (counted
+/// either way).
+fn open_send_closed(object: &Object) {
+    if !object.send_waiting.load(SeqCst) {
+        return;
+    }
+    let mut send = object.send.lock().unwrap_or_else(|e| e.into_inner());
+    // (Of nested locks the last close does it.)
+    if !send.waiting || use_open(object, send.opens) {
+        return;
+    }
+    send.waiting = false;
+    object.send_waiting.store(false, SeqCst);
+    // Not with another lock open on the object now: its half-written bytes
+    // are not the submission's (the close's own upload carries them to the
+    // submissions after, as before).
+    let how = if object.lock_open() {
+        Late::OtherLock
+    } else if card_finished() < send.submission {
+        let filling = Instant::now();
+        title_bytes(object, send.at);
+        crate::hazard::open_send_copied(object.len as u64, filling.elapsed());
+        Late::InTime
+    } else {
+        Late::Finished
+    };
+    drop(send);
+    crate::hazard::open_send_closed(how);
+}
+
+/// What the close of a lock did for a send made under it and not waited for
+/// ([`open_send_closed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// It wrote its bytes over the send's: the card had not finished the
+    /// submission.
+    InTime,
+    /// The card had finished the submission: nothing written.
+    Finished,
+    /// Another write lock was open on the object: nothing written.
+    OtherLock,
 }
 
 /// An object's bytes went up at the submission of a list that used it
@@ -1989,6 +2225,405 @@ mod settle_tests {
         assert!(!close(&unseen));
         closed(&object, Closed::Sent, false);
         assert!(use_open(&object, opens));
+    }
+}
+
+/// A model of one object, the title that writes it and a card that runs
+/// what it was sent some time later, against the console's card, which
+/// reads the title's memory when it runs a list: the writer closes early,
+/// late and never, with the send not waited for (`LARP_OPEN_LOCK_LATE`) and,
+/// as the control, with the wait.
+#[cfg(test)]
+mod open_send_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        /// The submissions the model's card has finished ([`card_finished`]).
+        pub(super) static FINISHED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    const SLOT: usize = 8;
+    const SLOTS: usize = 4;
+
+    /// Where an upload's bytes are read from when the card runs its copy.
+    enum From {
+        /// Upload memory written once (a close's upload, a send as before).
+        Bytes(Vec<u8>),
+        /// The object's send memory ([`open_send`]), as it is then.
+        SendMemory(usize),
+    }
+
+    /// What the card has still to run, in order.
+    enum Step {
+        Copy(From),
+        /// A list's read of a slot: what it was at the title's execution.
+        Draw(usize, u64),
+        End(u64),
+    }
+
+    /// What a list's read came to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Read {
+        /// What the model's card read from the object's copy.
+        card: u64,
+        /// What the console's card reads: the title's memory when it runs
+        /// the list.
+        console: u64,
+        /// The slot at the title's execution of the list.
+        at_execution: u64,
+    }
+
+    struct Model {
+        /// The object's title memory (boxed: its address is the object's).
+        title: Box<[u8; SLOT * SLOTS]>,
+        object: Arc<Object>,
+        /// The object's copy on the card.
+        copy: Vec<u8>,
+        /// Uploads queued and not yet taken by a submission, in order.
+        uploads: Vec<From>,
+        card: VecDeque<Step>,
+        reads: Vec<Read>,
+        started: u64,
+        /// The switch; without it the wait, of `budget`.
+        late: bool,
+        budget: Duration,
+    }
+
+    impl Model {
+        fn new(late: bool) -> Model {
+            let title = Box::new([0u8; SLOT * SLOTS]);
+            let object = Object::new(title.as_ptr() as usize, SLOT * SLOTS, 0, 0, Heap::WcHeap, false, false);
+            FINISHED.with(|f| f.set(Some(0)));
+            Model {
+                title,
+                object,
+                copy: vec![0; SLOT * SLOTS],
+                uploads: Vec::new(),
+                card: VecDeque::new(),
+                reads: Vec::new(),
+                started: 0,
+                late,
+                budget: Duration::from_millis(3),
+            }
+        }
+
+        fn slot(bytes: &[u8], slot: usize) -> u64 {
+            u64::from_le_bytes(bytes[slot * SLOT..][..SLOT].try_into().unwrap())
+        }
+
+        /// The title opens a write lock on another thread (a job).
+        fn open(&self) {
+            let object = self.object.clone();
+            std::thread::spawn(move || lock_opened(&object)).join().expect("opener");
+        }
+
+        /// The title writes a slot through the lock's pointer.
+        fn write(&mut self, slot: usize, value: u64) {
+            self.title[slot * SLOT..][..SLOT].copy_from_slice(&value.to_le_bytes());
+        }
+
+        /// The title closes the lock, as `crate::wcheap::unlocking` does:
+        /// the whole object queued, then the close counted.
+        fn close(&mut self) {
+            let seen = lock_closing(&self.object);
+            self.uploads.push(From::Bytes(self.title.to_vec()));
+            closed(&self.object, Closed::Sent, seen);
+        }
+
+        /// A list reads `slot` and the title executes it: the use noted
+        /// where a lock's bytes are pending, the submission settled as
+        /// `crate::host` does, its uploads and its read sent to the card.
+        fn execute(&mut self, slot: usize) -> Settled {
+            let noted = self.object.bytes_pending().then(|| opens(&self.object));
+            self.started += 1;
+            let number = self.started;
+            let how = match noted {
+                None => Settled::NotOpen,
+                Some(opens) if self.late => not_waited(&self.object, opens),
+                Some(opens) => settle_until(&self.object, opens, Instant::now() + self.budget),
+            };
+            if how.sent_open() {
+                let mut queued = None;
+                let len = self.object.len;
+                let sent = open_send(
+                    &self.object,
+                    noted.unwrap(),
+                    number,
+                    || {
+                        let mut memory = vec![0u8; len];
+                        let at = memory.as_mut_ptr() as usize;
+                        let keep: Box<dyn std::any::Any + Send> = Box::new(memory);
+                        Some((at, keep))
+                    },
+                    |at, _| queued = Some(at),
+                );
+                match sent {
+                    OpenSent::Sent => self.uploads.push(From::SendMemory(queued.expect("queued"))),
+                    OpenSent::Closed => assert!(queued.is_none()),
+                    OpenSent::Busy | OpenSent::NoMemory => self.uploads.push(From::Bytes(self.title.to_vec())),
+                }
+            }
+            self.card.extend(self.uploads.drain(..).map(Step::Copy));
+            self.card.push_back(Step::Draw(slot, Self::slot(&self.title[..], slot)));
+            self.card.push_back(Step::End(number));
+            how
+        }
+
+        /// The card runs all it was sent.
+        fn card_runs(&mut self) {
+            while let Some(step) = self.card.pop_front() {
+                match step {
+                    Step::Copy(From::Bytes(bytes)) => self.copy.copy_from_slice(&bytes),
+                    // SAFETY: the object's send memory, kept by the object.
+                    Step::Copy(From::SendMemory(at)) => self
+                        .copy
+                        .copy_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, SLOT * SLOTS) }),
+                    Step::Draw(slot, at_execution) => self.reads.push(Read {
+                        card: Self::slot(&self.copy, slot),
+                        console: Self::slot(&self.title[..], slot),
+                        at_execution,
+                    }),
+                    Step::End(number) => FINISHED.with(|f| f.set(Some(number))),
+                }
+            }
+        }
+
+        fn send_memory(&self, slot: usize) -> u64 {
+            let send = self.object.send.lock().unwrap();
+            assert_ne!(send.at, 0, "no send memory");
+            // SAFETY: as above.
+            Self::slot(unsafe { std::slice::from_raw_parts(send.at as *const u8, SLOT * SLOTS) }, slot)
+        }
+    }
+
+    /// The writer closes before the title executes the list: the close's
+    /// bytes, with and without the switch, and nothing is sent open.
+    #[test]
+    fn the_writer_closes_early() {
+        for late in [true, false] {
+            let mut m = Model::new(late);
+            m.open();
+            m.write(0, 11);
+            m.write(1, 12);
+            m.close();
+            assert_eq!(m.execute(1), Settled::NotOpen);
+            m.card_runs();
+            assert_eq!(m.reads, [Read { card: 12, console: 12, at_execution: 12 }], "late {late}");
+        }
+    }
+
+    /// The writer writes on after the title executed the list and closes
+    /// before the card runs it. The console's card reads what the close
+    /// left; so does ours, and the submission did not wait.
+    #[test]
+    fn the_writer_closes_late() {
+        let mut m = Model::new(true);
+        m.open();
+        m.write(0, 11);
+        assert_eq!(m.execute(0), Settled::Late);
+        assert_eq!(m.execute(1), Settled::Late);
+        m.write(1, 12);
+        m.close();
+        m.card_runs();
+        assert_eq!(
+            m.reads,
+            [Read { card: 11, console: 11, at_execution: 11 }, Read { card: 12, console: 12, at_execution: 0 }]
+        );
+    }
+
+    /// The same with the wait: the submission stands for its budget, the
+    /// lock is open still, and the bytes go up as they are. The close that
+    /// comes while the submission is on the card writes over them all the
+    /// same, so its list reads what the console's card reads. (Until
+    /// 12-25 the bytes of a wait that ran out went up once, as they were
+    /// at the submission: this read 0, the ring's round before.)
+    #[test]
+    fn a_wait_that_ran_out_still_gets_the_late_close() {
+        let mut m = Model::new(false);
+        m.open();
+        m.write(0, 11);
+        let Settled::TimedOut(waited) = m.execute(1) else {
+            panic!("the wait did not run out");
+        };
+        assert!(waited >= m.budget, "{waited:?}");
+        m.write(1, 12);
+        m.close();
+        m.card_runs();
+        let read = m.reads[0];
+        assert_eq!(read.console, 12);
+        assert_eq!(read.card, read.console, "the close after the wait did not reach the submission");
+    }
+
+    /// The writer never closes: every submission goes at once with the
+    /// bytes as they are, which hold all the title wrote before it executed
+    /// the list; the same lock's sends use the memory again with the
+    /// earlier one still on the card. With the wait each one stands.
+    #[test]
+    fn the_writer_never_closes() {
+        let mut m = Model::new(true);
+        m.open();
+        for frame in 0..5u64 {
+            m.write(0, 100 + frame);
+            assert_eq!(m.execute(0), Settled::Late);
+            // Half of the frames: the card is a submission behind.
+            if frame % 2 == 1 {
+                m.card_runs();
+            }
+        }
+        m.card_runs();
+        assert_eq!(m.reads.len(), 5);
+        for read in &m.reads {
+            // Never older than at the title's execution, never newer than
+            // the title's memory.
+            assert!(read.card >= read.at_execution && read.card <= read.console, "{read:?}");
+        }
+        assert_eq!(m.reads[4].card, 104);
+        assert!(m.object.lock_open());
+
+        let mut control = Model::new(false);
+        control.open();
+        control.write(0, 100);
+        assert!(matches!(control.execute(0), Settled::TimedOut(_)));
+    }
+
+    /// The close comes after the card finished the submission: its bytes are
+    /// not written over memory the card has done with, and they reach the
+    /// next submission as every close's do.
+    #[test]
+    fn a_close_after_the_card_finished_goes_to_the_next_submission() {
+        let mut m = Model::new(true);
+        m.open();
+        m.write(0, 11);
+        assert_eq!(m.execute(0), Settled::Late);
+        m.card_runs();
+        m.write(0, 21);
+        m.close();
+        assert_eq!(m.send_memory(0), 11, "written over after the card had finished");
+        assert!(!m.object.send_waiting.load(SeqCst));
+        assert_eq!(m.execute(0), Settled::NotOpen);
+        m.card_runs();
+        assert_eq!(m.reads[0], Read { card: 11, console: 11, at_execution: 11 });
+        assert_eq!(m.reads[1], Read { card: 21, console: 21, at_execution: 21 });
+    }
+
+    /// A later lock's bytes do not reach a submission still on the card that
+    /// read under the lock before: the send memory is not written for the
+    /// later lock, whose bytes go up behind as before.
+    #[test]
+    fn a_later_lock_does_not_reach_a_submission_on_the_card() {
+        let mut m = Model::new(true);
+        m.open();
+        m.write(0, 1);
+        assert_eq!(m.execute(0), Settled::Late);
+        m.close();
+        // The next frame's lock and bytes, the first submission not run.
+        m.open();
+        m.write(0, 2);
+        assert_eq!(m.execute(0), Settled::Late);
+        assert_eq!(m.send_memory(0), 1, "the later lock's bytes in the first submission's memory");
+        m.card_runs();
+        assert_eq!(m.reads[0].card, 1);
+        assert_eq!(m.reads[1].card, 2);
+        // Once the card has finished it, the memory is the later lock's.
+        m.write(0, 3);
+        assert_eq!(m.execute(0), Settled::Late);
+        assert_eq!(m.send_memory(0), 3);
+        m.close();
+        m.card_runs();
+        assert_eq!(m.reads[2].card, 3);
+    }
+
+    /// Two locks open on the object, the send under both: the first close
+    /// does nothing, and the last one writes over the send; a close with
+    /// another lock opened since does not (its bytes are half the next
+    /// lock's).
+    #[test]
+    fn a_close_with_another_lock_open_does_not_write_over_the_send() {
+        let mut m = Model::new(true);
+        m.open();
+        m.open();
+        m.write(0, 1);
+        assert_eq!(m.execute(0), Settled::Late);
+        m.write(0, 2);
+        m.close();
+        assert_eq!(m.send_memory(0), 1, "the first of two closes wrote over the send");
+        assert!(m.object.send_waiting.load(SeqCst));
+        m.close();
+        assert_eq!(m.send_memory(0), 2);
+
+        let mut m = Model::new(true);
+        m.open();
+        m.write(0, 1);
+        assert_eq!(m.execute(0), Settled::Late);
+        // The next lock opens before the first closes, and writes.
+        m.open();
+        m.write(0, 9);
+        m.close();
+        assert_eq!(m.send_memory(0), 1, "the next lock's bytes in the send");
+        assert!(!m.object.send_waiting.load(SeqCst));
+        m.card_runs();
+        assert_eq!(m.reads[0].card, 1);
+    }
+
+    /// The lock closes between the submission's look at it and its send:
+    /// nothing is queued (the close queued its bytes).
+    #[test]
+    fn a_lock_closed_while_the_send_is_made_sends_nothing() {
+        let mut m = Model::new(true);
+        m.open();
+        m.write(0, 7);
+        let noted = opens(&m.object);
+        assert_eq!(not_waited(&m.object, noted), Settled::Late);
+        m.close();
+        let sent = open_send(&m.object, noted, 1, || unreachable!("memory made"), |_, _| unreachable!("queued"));
+        assert_eq!(sent, OpenSent::Closed);
+        assert!(!m.object.send_waiting.load(SeqCst));
+    }
+
+    /// A close on another thread while the submission fills the send: the
+    /// close's bytes are in the memory once both are done, whichever came
+    /// first.
+    #[test]
+    fn a_close_beside_the_send_leaves_its_bytes() {
+        for _ in 0..200 {
+            let mut m = Model::new(true);
+            m.open();
+            m.write(0, 5);
+            let noted = opens(&m.object);
+            let object = m.object.clone();
+            // The title's last write is done before its unlock is called.
+            m.write(1, 9);
+            let closer = std::thread::spawn(move || {
+                FINISHED.with(|f| f.set(Some(0)));
+                let seen = lock_closing(&object);
+                closed(&object, Closed::Sent, seen);
+            });
+            let mut queued = None;
+            let len = m.object.len;
+            let sent = open_send(
+                &m.object,
+                noted,
+                1,
+                || {
+                    let mut memory = vec![0u8; len];
+                    let at = memory.as_mut_ptr() as usize;
+                    let keep: Box<dyn std::any::Any + Send> = Box::new(memory);
+                    Some((at, keep))
+                },
+                |at, _| queued = Some(at),
+            );
+            closer.join().expect("closer");
+            match sent {
+                OpenSent::Sent => {
+                    assert_eq!(m.send_memory(1), 9);
+                    assert!(!m.object.send_waiting.load(SeqCst), "a send left waiting for a close that came");
+                }
+                OpenSent::Closed => assert!(queued.is_none()),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }
 
