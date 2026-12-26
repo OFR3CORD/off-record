@@ -308,7 +308,8 @@ namespace LarpLauncher
         /// Puts the enabled mods in place for a start (Play, or the pre-compile with warm) and tells the start (Start.cs):
         /// MODS_SHADER_REPLACE (mods-active\shader-replace), MODS_MNK_BINDINGS (a key profile), MODS_PLUGINS (the
         /// plug-in DLLs, ';'-joined, in load order; not for the pre-compile, which runs no game code) and MODS_INPUT_MOD
-        /// (the plug-in that owns keyboard and mouse; for the pre-compile too, so its switches match the run's).
+        /// (the plug-in that owns keyboard and mouse; for the pre-compile too, so its switches match the run's), or MODS_NONE
+        /// (Play without mods: the layer loads none of the .asi and .dll files in its mods folders either; not for the pre-compile).
         /// Returns the line for launcher.log.
         string ApplyModsForLaunch(ProcessStartInfo psi, bool noMods, bool warm)
         {
@@ -316,6 +317,8 @@ namespace LarpLauncher
             psi.EnvironmentVariables.Remove("MODS_MNK_BINDINGS");
             psi.EnvironmentVariables.Remove("MODS_PLUGINS");
             psi.EnvironmentVariables.Remove("MODS_INPUT_MOD");
+            psi.EnvironmentVariables.Remove("MODS_NONE");
+            if (noMods && !warm) psi.EnvironmentVariables["MODS_NONE"] = "1";
             LoadMods();
             var on = mods.Where(m => m.Enabled && m.Usable && m.AtPlay).ToList();
             string line;
@@ -823,7 +826,8 @@ namespace LarpLauncher
                                 // plan:play is a Play's (plug-ins too; it notes logs\mods-at-play.txt), else the pre-compile's
                                 string line = ApplyModsForLaunch(psi, arg == "no-mods", arg != "play");
                                 r = line + " | MODS_SHADER_REPLACE=" + (psi.EnvironmentVariables["MODS_SHADER_REPLACE"] ?? "") + " | MODS_MNK_BINDINGS=" + (psi.EnvironmentVariables["MODS_MNK_BINDINGS"] ?? "")
-                                    + " | MODS_PLUGINS=" + (psi.EnvironmentVariables["MODS_PLUGINS"] ?? "") + " | MODS_INPUT_MOD=" + (psi.EnvironmentVariables["MODS_INPUT_MOD"] ?? "");
+                                    + " | MODS_PLUGINS=" + (psi.EnvironmentVariables["MODS_PLUGINS"] ?? "") + " | MODS_INPUT_MOD=" + (psi.EnvironmentVariables["MODS_INPUT_MOD"] ?? "")
+                                    + " | MODS_NONE=" + (psi.EnvironmentVariables["MODS_NONE"] ?? "");
                                 break;
                             }
                         case "list":

@@ -76,7 +76,7 @@ namespace LarpLauncher
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var left = new StackPanel { Margin = new Thickness(0, 0, 20, 0) };
             left.Children.Add(new TextBlock { Text = "Run the benchmark", FontSize = Fs("TypeTitle"), FontWeight = FontWeights.SemiBold });
-            left.Children.Add(Text("About five minutes; the first time can take 15-30 minutes while the game makes its shaders. The game starts, flies a fixed route over the city by itself and closes; leave the mouse, keyboard and controller alone meanwhile. Your settings and saves are put back exactly as they were.", Fs("TypeCaption"), Brush("Muted")));
+            left.Children.Add(Text("About five minutes; the first time takes 20-30 minutes on a fast PC, longer on a slower one, while the game makes its shaders. The game starts, flies a fixed route over the city by itself and closes; leave the mouse, keyboard and controller alone meanwhile. Your settings and saves are put back exactly as they were.", Fs("TypeCaption"), Brush("Muted")));
             ((TextBlock)left.Children[1]).Margin = new Thickness(0, 6, 0, 0);
             benchSetupLine = new TextBlock { FontSize = Fs("TypeCaption"), Foreground = Brush("Dim"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
             left.Children.Add(benchSetupLine);
@@ -373,8 +373,8 @@ namespace LarpLauncher
             if (!unattended)
             {
                 var ok = MessageBox.Show(this, firstStart
-                    ? "The game has not run in this install yet, so the first benchmark runs in three steps, all by itself:\n\n1. The game starts once and makes its shaders (15-30 minutes the first time), then flies the route and closes; that run is not kept.\n2. The launcher pre-compiles those shaders (minutes, once; the progress shows on Home).\n3. The game starts again and flies a fixed route over the city (about five minutes), then closes.\n\nLeave the mouse, keyboard and controller alone until the end. Your settings and saves are put back as they were."
-                    : "The game starts and flies a fixed route over the city by itself, for about five minutes, then closes; the first time can take 15-30 minutes while the game makes its shaders.\n\nLeave the mouse, keyboard and controller alone until it has closed. Your settings and saves are put back as they were.",
+                    ? "The game has not run in this install yet, so the first benchmark runs in three steps, all by itself:\n\n1. The game starts once and makes its shaders (20-30 minutes the first time on a fast PC, longer on a slower one), then flies the route and closes; that run is not kept.\n2. The launcher pre-compiles those shaders (minutes, once; the progress shows on Home).\n3. The game starts again and flies a fixed route over the city (about five minutes), then closes.\n\nLeave the mouse, keyboard and controller alone until the end. Your settings and saves are put back as they were."
+                    : "The game starts and flies a fixed route over the city by itself, for about five minutes, then closes; the first time takes 20-30 minutes on a fast PC, longer on a slower one, while the game makes its shaders.\n\nLeave the mouse, keyboard and controller alone until it has closed. Your settings and saves are put back as they were.",
                     "Run the benchmark", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.OK);
                 if (ok != MessageBoxResult.OK) return;
             }

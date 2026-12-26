@@ -160,6 +160,9 @@ namespace LarpLauncher
             return code < 0 || code > 0xFFFF ? "0x" + ((uint)code).ToString("X8", CultureInfo.InvariantCulture) : code.ToString(CultureInfo.InvariantCulture);
         }
 
+        /// The layer's exit code when the game was closed properly and a mod did not end within 30 seconds, so the layer ended it.
+        const int ModsHeldTheEnd = 70;
+
         /// After the launch ended: did the game itself run (its log was written in this launch), and did it crash?
         /// Returns the note for Zip logs, or null when the run ended normally.
         string CrashNote(int code)
@@ -176,7 +179,7 @@ namespace LarpLauncher
                 crashLog = File.Exists(cl) && File.GetLastWriteTime(cl) >= launchStarted;
             }
             catch { }
-            if (code == 0 && !crashLog && !hangNoticed) return null;
+            if ((code == 0 || code == ModsHeldTheEnd) && !crashLog && !hangNoticed) return null;
             string when = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
             if (hangNoticed) return "The game stopped responding (no new log lines for 2 minutes) and ended at " + when + " with code " + ExitCodeText(code) + ".";
             if (crashLog) return "The game crashed at " + when + " (the layer wrote a crash report; exit code " + ExitCodeText(code) + ").";

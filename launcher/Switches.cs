@@ -12,6 +12,7 @@
 //   panel_gpu_temp = on|off (off)            -> LARP_PANEL_GPU_TEMP=1
 //   impulse_triggers = on|off (on)           -> off: LARP_IMPULSE_TRIGGERS=0
 //   compile_speed = normal|fast|max (normal) -> LARP_COMPILE_SPEED=fast|max (normal: unset, so the layer's F10 choice holds)
+//   kept_textures = default|256|512|1024 (default) -> LARP_KEPT_MIPS_MB (default: unset, the layer's own 128 MB)
 // LARP_RR and the first five screen effects change larp's shader translations (they are in its pipeline cache's
 // identity), so the pre-compile gets them too, and the first start after a change translates those shaders again.
 // The others are runtime-only in larp and go to Play only.
@@ -51,6 +52,8 @@ namespace LarpLauncher
         public const string RrKey = "rr", RrPresetKey = "rr_preset", SupersamplingKey = "supersampling", GpuTempKey = "panel_gpu_temp", ImpulseKey = "impulse_triggers";
         public const string CompileSpeedKey = "compile_speed";
         public static readonly string[] Speeds = { "normal", "fast", "max" };
+        public const string KeptTexturesKey = "kept_textures";
+        public static readonly string[] KeptSizes = { "default", "256", "512", "1024" };
         public static readonly string[] RrPresets = { "auto", "d", "e" };
         public static readonly string[] Factors = { "off", "1.25", "1.5", "2" };
 
@@ -59,13 +62,13 @@ namespace LarpLauncher
         {
             "LARP_RR", "LARP_RR_PRESET", "LARP_NO_DOF", "LARP_NO_VIGNETTE", "LARP_NO_SCREEN_OVERLAY", "LARP_NO_SCREEN_GRADIENT",
             "LARP_NO_HEAT_HAZE", "LARP_NO_AIM_VIGNETTE", "LARP_NO_LENS_FLARE", "LARP_SUPERSAMPLING", "LARP_PANEL_GPU_TEMP", "LARP_IMPULSE_TRIGGERS",
-            "LARP_COMPILE_SPEED",
+            "LARP_COMPILE_SPEED", "LARP_KEPT_MIPS_MB",
         };
 
         /// The launcher.ini keys of these switches.
         public static IEnumerable<string> Keys
         {
-            get { return new[] { RrKey, RrPresetKey }.Concat(Effects.Select(f => f.Key)).Concat(new[] { SupersamplingKey, GpuTempKey, ImpulseKey, CompileSpeedKey }); }
+            get { return new[] { RrKey, RrPresetKey }.Concat(Effects.Select(f => f.Key)).Concat(new[] { SupersamplingKey, GpuTempKey, ImpulseKey, CompileSpeedKey, KeptTexturesKey }); }
         }
 
         public static bool Default(string key)
@@ -100,6 +103,14 @@ namespace LarpLauncher
             return v == "fast" || v == "max" ? v : "normal";
         }
 
+        /// How many MB of textures the layer keeps after the game let go of them (256, 512, 1024): anything else is default.
+        public static string KeptTextures(string value)
+        {
+            string v = (value ?? "").Trim().ToLowerInvariant();
+            if (v.EndsWith("mb", StringComparison.Ordinal)) v = v.Substring(0, v.Length - 2).Trim();
+            return v == "256" || v == "512" || v == "1024" ? v : "default";
+        }
+
         public static string RrPreset(string value)
         {
             string v = (value ?? "").Trim().ToLowerInvariant();
@@ -112,6 +123,7 @@ namespace LarpLauncher
             if (key == SupersamplingKey) return Factor(value);
             if (key == RrPresetKey) return RrPreset(value);
             if (key == CompileSpeedKey) return CompileSpeed(value);
+            if (key == KeptTexturesKey) return KeptTextures(value);
             return On(value, Default(key)) ? "on" : "off";
         }
 
@@ -191,6 +203,8 @@ namespace LarpLauncher
             // Play only: `warm` (the pre-compile) already uses every thread.
             string speed = CompileSpeed(Get(prefs, CompileSpeedKey));
             if (speed != "normal") { p.Env["LARP_COMPILE_SPEED"] = speed; p.Said.Add("shader compile speed: " + speed + " (launcher.ini compile_speed)"); }
+            string kept = KeptTextures(Get(prefs, KeptTexturesKey));
+            if (kept != "default") { p.Env["LARP_KEPT_MIPS_MB"] = kept; p.Said.Add("used textures kept: up to " + kept + " MB (launcher.ini kept_textures)"); }
             return warning;
         }
 
@@ -261,7 +275,7 @@ namespace LarpLauncher
             var sw = SwitchBox(LarpSwitches.RrKey, now, "Ray Reconstruction on from the next Play (with the DLSS upscaler). Its first start translates shaders again: a long load, once.", "Ray Reconstruction off from the next Play.");
             if (!nvidia) { sw.IsChecked = false; sw.IsEnabled = false; lockable.Remove(sw); }
             AddRow(card, "Ray Reconstruction",
-                nvidia ? "NVIDIA's DLSS Ray Reconstruction denoises the ray-traced light in place of the title's own denoisers. With the DLSS upscaler only (Upscaler above). Costs about 4 to 6 fps on an RTX 4080 SUPER at 1440p. The first start after turning it on (or off) translates the game's shaders again once: a long load."
+                nvidia ? "NVIDIA's DLSS Ray Reconstruction cleans up the ray-traced reflections in place of the title's own filters. With the DLSS upscaler only (Upscaler above). Costs about 4 to 6 fps on an RTX 4080 SUPER at 1440p. The first start after turning it on (or off) translates the game's shaders again once: a long load."
                        : "NVIDIA cards only: no NVIDIA graphics card was found in this PC.",
                 null, sw, null, "launcher.ini · rr → LARP_RR=1");
             var model = SwitchCombo(LarpSwitches.RrPresetKey, now, LarpSwitches.RrPresets,
@@ -341,6 +355,20 @@ namespace LarpLauncher
             AddRow(card, "Shader compile speed",
                 "How many processor threads compile the game's shaders. Fast and Max keep more of them compiling while you play, so new places and effects are ready sooner, and use more while loading where the PC's memory allows. Max may cost fps while new things compile in the world. Normal leaves it to the F10 menu (Memory > Shader compiling); Fast or Max here wins over it.",
                 null, speed, null, "launcher.ini · compile_speed → LARP_COMPILE_SPEED (normal: unset)");
+            page.Children.Add(card);
+        }
+
+        /// Performance page: how many used textures the layer keeps on the card.
+        void AddKeptTexturesCard(StackPanel page)
+        {
+            var now = SwitchPrefs();
+            page.Children.Add(GroupTitle("Texture memory"));
+            var card = Card();
+            var kept = SwitchCombo(LarpSwitches.KeptTexturesKey, now, LarpSwitches.KeptSizes,
+                v => v == "default" ? "Default (128 MB)" : v + " MB", "Used textures kept is set for the next Play.");
+            AddRow(card, "Used textures kept",
+                "How much graphics memory may hold textures the game has just let go of, in case it wants them back a moment later. More may mean fewer hitches when you turn quickly or go back and forth; it is not proven yet. When graphics memory runs short, these textures are given up first by themselves.",
+                null, kept, null, "launcher.ini · kept_textures → LARP_KEPT_MIPS_MB (default: unset)");
             page.Children.Add(card);
         }
 

@@ -414,8 +414,8 @@ namespace LarpLauncher
                         if (File.Exists(fp)) { File.Delete(fp); pics++; }
                     }
                 }
-                bool madeByVice = Directory.GetFiles(cfg, "shortcuts.vdf.before-offrecord-*").Length == 0; // Add found no file here
-                if (n > 0 && list.Count == 0 && madeByVice) File.Delete(path); // the file the launcher made: gone again
+                bool madeByUs = Directory.GetFiles(cfg, "shortcuts.vdf.before-offrecord-*").Length == 0; // Add found no file here
+                if (n > 0 && list.Count == 0 && madeByUs) File.Delete(path); // the file the launcher made: gone again
                 else if (n > 0)
                 {
                     BackupOnce(path);

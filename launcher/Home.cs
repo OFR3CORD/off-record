@@ -504,7 +504,7 @@ namespace LarpLauncher
         {
             var ci = CultureInfo.InvariantCulture;
             bool due = PrecompileNeeded(); // Builds.cs: an exe not pre-compiled yet
-            if (blobs == 0 && !due) SetStat(statShaders, "Cold", "First start: building shaders for your PC. This can take 15-30 minutes, once.", "warn");
+            if (blobs == 0 && !due) SetStat(statShaders, "Cold", "First start: building shaders for your PC. 20-30 minutes on a fast PC, longer on a slower one; once.", "warn");
             else if (due) SetStat(statShaders, "Cold", "Pre-compile needed: build " + Short(Md5Full(LarpExePath)) + (PrecompiledOtherBuild() ? " is new." : " is not pre-compiled on this PC yet."), "warn");
             else if (listed > 0 && blobs < listed * 0.95) SetStat(statShaders, "Partly", string.Format(ci, "{0:N0} of {1:N0} listed pipelines compiled: Pre-compile helps.", blobs, listed), "warn");
             else SetStat(statShaders, "Warm", string.Format(ci, "{0:N0} pipelines compiled", blobs), "ok");
@@ -553,7 +553,7 @@ namespace LarpLauncher
                 "Open settings", "\uE713", delegate { SelectPage("display"); }));
             string playLine = !folder ? "Ready once the game folder is chosen."
                 : PrecompileNeeded() ? "Pre-compile shaders first: it runs on its own, then Play is quick."
-                : "The first start builds shaders for your PC: it can take 15-30 minutes, once. Later starts are quick.";
+                : "The first start builds shaders for your PC: 20-30 minutes on a fast PC, longer on a slower one; once. Later starts are quick.";
             var play = GuideStep(3, false, "Play", playLine, "Play", "\uE768", delegate { Play(); });
             if (!folder) play.IsEnabled = false;
             guideSteps.Children.Add(play);

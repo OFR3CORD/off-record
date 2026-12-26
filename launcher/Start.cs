@@ -62,7 +62,7 @@ namespace LarpLauncher
 
         /// Up to the start: game-dir.txt, options.ini, the environment, and the command line. bin: the package's
         /// bin\ folder (off-record.exe, dlss\, streamline\, D3D12\); its parent is the launcher's folder. env: the environment the launcher hands on (its own, PATH fresh, with
-        /// MODS_SHADER_REPLACE / MODS_MNK_BINDINGS / MODS_PLUGINS / MODS_INPUT_MOD from the Mods page).
+        /// MODS_SHADER_REPLACE / MODS_MNK_BINDINGS / MODS_PLUGINS / MODS_INPUT_MOD / MODS_NONE from the Mods page).
         public static StartPlan Plan(string bin, bool seriesS, bool intro, bool warm, IDictionary<string, string> env)
         {
             var p = new StartPlan { BinDir = bin, Here = Path.GetDirectoryName(bin), Warm = warm, SeriesS = seriesS, Intro = intro };
@@ -148,6 +148,9 @@ namespace LarpLauncher
                 var there = plugins.Split(';').Where(f => f.Length > 0 && File.Exists(f)).ToList();
                 if (there.Count > 0) e["LARP_TITLE_PLUGINS"] = string.Join(";", there);
             }
+            // Play without mods: the layer loads none of the .asi and .dll files in its mods folders either.
+            string without;
+            if (!warm && e.TryGetValue("MODS_NONE", out without) && without == "1") e["LARP_NO_MODS"] = "1";
             // A plug-in that owns keyboard and mouse takes priority for this start, whatever options.ini says:
             // no bindings.ini or key profile, the layer's own keyboard-and-mouse hooks off (LARP_CONTROLS=native), the stock
             // Xbox prompts (it draws its own). options.ini is not changed. The pre-compile gets the same switches (its

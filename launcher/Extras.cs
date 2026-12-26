@@ -2,7 +2,7 @@
 // Presets (Ultra Performance to Ultra) set the upscaler's mode, the texture detail and the title's untested graphics
 // settings together, and one is suggested for the PC; ray tracing and frame generation are left as they are (a preset
 // never turns frame generation on). Two ray-tracing presets (PS5 Pro, Ultra + RT) turn the RT shadows on instead and
-// leave the upscaler, its mode, frame generation, the frame cap and textures alone; they turn Ray Reconstruction off
+// leave the upscaler, its mode, frame generation, the frame cap, textures and Ray Reconstruction alone
 // and offer to set NVIDIA's shader heap. The dialog lists the changes before anything is written.
 // The keys are larp's own, as its source has them: crates\larp-hle\src\modules\gameinput.rs (F9, F10, the menu's
 // keys, the keyboard's stand-in pad, F7/F8 in the diagnostics build), larp-gpu\src\host.rs (Alt+Enter).
@@ -26,7 +26,7 @@ namespace LarpLauncher
             public string Name, Mode, Texture, Level, Distance, About;
             /// Keys set to their own values ("key=value"), after the level and the distances. Null fields are not touched.
             public string[] Set;
-            /// A ray-tracing preset: leaves the upscaler alone, turns Ray Reconstruction off, checks NVIDIA's shader heap.
+            /// A ray-tracing preset: leaves the upscaler and Ray Reconstruction alone, checks NVIDIA's shader heap.
             public bool Rt;
             /// What ray tracing costs, in plain words (RT presets).
             public string Cost;
@@ -53,8 +53,8 @@ namespace LarpLauncher
             // Ray tracing: both ran the whole benchmark route with no crash, frame generation off (rt-shadow-1220).
             // PS5 Pro is the console's Pro deltas over the player's own settings (datamine, low confidence) plus
             // rt_dynamic_shadows, which the test had on. Ultra + RT writes Ultra's keys one by one:
-            // graphics_quality_preset has no reader in the layer. Ray Reconstruction stays off: with it the RT
-            // shadows skip their denoiser.
+            // graphics_quality_preset has no reader in the layer. Ray Reconstruction stays as the player
+            // has it: its shadows keep the title's filter since 0.2.0.
             new Preset { Name = "PS5 Pro", Rt = true,
                 Set = new[] { "rt_directional_shadows=high", "rt_local_shadows=high", "rt_dynamic_shadows=on", "rt_lod_light_shadows=on", "bvh_quality=ultra",
                     "global_illumination_quality=high", "shadow_alpha_shadow_quality=high", "directional_shadow_quality=low", "local_shadow_quality=low" },
@@ -163,7 +163,7 @@ namespace LarpLauncher
                 grid.Children.Add(cell);
             }
             body.Children.Add(grid);
-            var rtNote = Text("RT presets need NVIDIA's shader heap at 2048 MB: every ray-tracing crash in testing (0x887A0005) ran on the driver's default 512 MB. Play asks Windows once for permission to set it. They also turn Ray Reconstruction off: with it on, the ray-traced shadows skip their denoiser.", Fs("TypeCaption"), Brush("Muted"));
+            var rtNote = Text("RT presets need NVIDIA's shader heap at 2048 MB: every ray-tracing crash in testing (0x887A0005) ran on the driver's default 512 MB. Play asks Windows once for permission to set it.", Fs("TypeCaption"), Brush("Muted"));
             body.Children.Add(rtNote);
             // Setting the heap was declined (or switched off) in launcher.ini: offer it here.
             heapOffer = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
@@ -291,11 +291,10 @@ namespace LarpLauncher
                     untested.RemoveAll(u => string.Equals(u.Key.Spec.Key, key, StringComparison.OrdinalIgnoreCase));   // its own value wins over the level
                     want(key, kv.Substring(eq + 1), changes);
                 }
-            // RT presets: Ray Reconstruction off (with it the RT shadows skip their denoiser); the heap as it stands.
-            bool rrOff = p.Rt && LarpSwitches.On(SwitchPrefs()[LarpSwitches.RrKey], LarpSwitches.Default(LarpSwitches.RrKey));
+            // RT presets leave Ray Reconstruction as it is (since 0.2.0 the shadows keep the title's filter with it); the heap as it stands.
             bool offerHeap = false;
             string heapNote = p.Rt ? RtHeapNote(out offerHeap) : null;
-            if (changes.Count + untested.Count == 0 && !rrOff)
+            if (changes.Count + untested.Count == 0)
             {
                 SetStatus("The " + p.Name + " preset is what is set already.", "ok");
                 if (offerHeap) { if (opts.PresetResult != null) { try { File.AppendAllText(opts.PresetResult, "heap: " + heapNote + Environment.NewLine); } catch { } } else OfferHeap(); }
@@ -305,24 +304,18 @@ namespace LarpLauncher
             string fgNow = byKey.TryGetValue("frame_generation", out fg) ? PrettyValue(fg, fg.Current) : null;
             string level = p.Level == "default" ? "the console's own values (default)" : p.Level;
             var msg = "The " + p.Name + " preset changes:\n\n" + string.Join("\n", changes.Select(c => "  " + c.Key.Spec.Label + ":  " + PrettyValue(c.Key, c.Key.Current) + "  →  " + PrettyValue(c.Key, c.Value))) +
-                (rrOff ? (changes.Count > 0 ? "\n" : "") + "  Ray Reconstruction:  On  →  Off" : "") +
-                (untested.Count > 0 ? (changes.Count > 0 || rrOff ? "\n" : "") + "  " + untested.Count + " of the game's untested graphics settings  →  " + level +
+                (untested.Count > 0 ? (changes.Count > 0 ? "\n" : "") + "  " + untested.Count + " of the game's untested graphics settings  →  " + level +
                     (p.Distance != "default" ? ", detail distances " + p.Distance : p.Level == "default" ? "" : ", detail distances default") : "") +
                 (p.Rt ? "\n\nThe ray-traced shadows are among the game's untested settings: if the picture or the game misbehaves, \"Untested to default\" (Advanced) puts them all back."
                       : untested.Count > 0 ? "\n\nUntested means their effect on PC is not known yet: if the picture or the game misbehaves, the Balanced preset or \"Untested to default\" (Advanced) puts them back." : "") +
-                (p.Rt ? "\n\n" + p.Cost + (rrOff ? " Ray Reconstruction goes off: with it on, the ray-traced shadows skip their denoiser." : "") +
+                (p.Rt ? "\n\n" + p.Cost +
                         (heapNote != null ? "\n\n" + heapNote : "") +
                         "\n\nThe upscaler, its mode, the frame cap and textures stay as they are" + (fgNow != null ? "; frame generation stays " + fgNow : "") + "."
                       : fgNow != null ? "\n\nRay tracing stays as it is; frame generation stays " + fgNow + "." : "") + "\n\nSave these now?";
             if (opts.PresetResult != null) { try { File.AppendAllText(opts.PresetResult, msg + Environment.NewLine); } catch { } } // tests: the dialog's text, answered yes
             else if (MessageBox.Show(this, msg, "Preset: " + p.Name, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes) != MessageBoxResult.Yes) return;
-            int n = changes.Count + untested.Count + (rrOff ? 1 : 0);
+            int n = changes.Count + untested.Count;
             foreach (var c in changes.Concat(untested)) c.Key.Current = c.Value;
-            if (rrOff)
-            {
-                SaveSwitch(LarpSwitches.RrKey, "off");
-                if (rrSwitch != null) { bool was = suppress; suppress = true; rrSwitch.IsChecked = false; suppress = was; FillRr(); }
-            }
             ApplyValues();
             UpdateDirty();
             if (Save())

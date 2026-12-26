@@ -214,7 +214,8 @@ namespace LarpLauncher
         // =====================================================================================
 
         /// The overlay Play fades in over the window (cinema only): the art, a turning ring, the steps.
-        void ShowLaunchSequence(string[] steps, int done)
+        /// warn: the step that did not go well, shown without a tick (-1: none).
+        void ShowLaunchSequence(string[] steps, int done, int warn = -1)
         {
             var rootGrid = Content as Grid;
             if (rootGrid == null) return;
@@ -248,9 +249,9 @@ namespace LarpLauncher
             for (int i = 0; i < steps.Length; i++)
             {
                 var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 5) };
-                bool ok = i < done, now = i == done;
-                row.Children.Add(Glyph(ok ? "\uE73E" : now ? "\uE768" : "\uE915", Fs("IconSmall"), ok ? Brush("Good") : now ? Brush("Accent") : Brush("Dim")));
-                row.Children.Add(new TextBlock { Text = steps[i], FontSize = Fs("TypeBody"), Foreground = ok || now ? Brush("Text") : Brush("Dim"), Margin = new Thickness(12, 0, 0, 0) });
+                bool bad = i == warn, ok = i < done && !bad, now = i == done;
+                row.Children.Add(Glyph(bad ? "\uE7BA" : ok ? "\uE73E" : now ? "\uE768" : "\uE915", Fs("IconSmall"), bad ? Brush("Warn") : ok ? Brush("Good") : now ? Brush("Accent") : Brush("Dim")));
+                row.Children.Add(new TextBlock { Text = steps[i], FontSize = Fs("TypeBody"), Foreground = ok || now || bad ? Brush("Text") : Brush("Dim"), Margin = new Thickness(12, 0, 0, 0) });
                 launchSteps.Children.Add(row);
             }
             launchOverlay.Visibility = Visibility.Visible;

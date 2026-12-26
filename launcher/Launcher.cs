@@ -180,6 +180,7 @@ namespace LarpLauncher
                     case "--zip-logs-and-exit": o.ZipLogsResult = a[++i]; break;
                     case "--preset-and-exit": o.PresetResult = a[++i]; o.PresetName = a[++i]; break;
                     case "--restore-saves-and-exit": o.RestoreResult = a[++i]; o.RestoreIndex = int.Parse(a[++i]); break;
+                    case "--full-after": MainWindow.FullAfter = int.Parse(a[++i]); break;    // Saves.cs, tests: the disk full in the middle
                     case "--checks-and-exit": o.ChecksResult = a[++i]; break;
                     case "--summary-and-exit": o.SummaryResult = a[++i]; break;
                     case "--exit-code": o.FakeExit = int.Parse(a[++i]); break;
@@ -880,6 +881,7 @@ namespace LarpLauncher
             pageViews["upscale"] = upscale;
             var perf = KeysPage(new[] { "Memory" }, new[] { PerfKeys.Concat(new[] { "menu:card_budget" }).ToArray() });
             AddCompileSpeedCard(perf);   // Switches.cs: the layer's shader compile speed
+            AddKeptTexturesCard(perf);   // Switches.cs: the layer's ceiling for used textures
             perf.Children.Add(GroupTitle("Shader and pipeline cache"));
             var cacheCard = Card();
             var cc = new Grid { Margin = new Thickness(20, 16, 20, 16) };
@@ -1375,10 +1377,15 @@ namespace LarpLauncher
             lock (launchOutput) launchOutput.Add("launcher: " + AppName + " " + AppVersion + "; " + modsNote);
             ChecksAtPlay();
             launching = true;
-            if (look == "cinema" && benchRun == null) ShowLaunchSequence(LaunchSteps, 3);   // Looks.cs
+            if (look == "cinema" && benchRun == null)   // Looks.cs
+            {
+                var steps = (string[])LaunchSteps.Clone();
+                if (!GoodCopy(savesNote)) steps[1] = savesNote;     // the tick only for a copy that stands
+                ShowLaunchSequence(steps, 3, GoodCopy(savesNote) ? -1 : 1);
+            }
             StartRunWatch();
             FillSaveBackups();
-            SetStatus("Starting the game as an Xbox Series " + (s ? "S" : "X") + "…", "info");
+            SetStatus("Starting the game as an Xbox Series " + (s ? "S" : "X") + "…" + (GoodCopy(savesNote) ? "" : " " + savesNote), GoodCopy(savesNote) ? "info" : "warn");
             RefreshRunning();
             if (minimizeSwitch.IsChecked == true && !opts.PlayAndExit && !opts.DirectPlay)
             {
@@ -1504,6 +1511,7 @@ namespace LarpLauncher
             }
             if (crash != null) SetStatus(crash + " Zip logs (below Play) packs that run's log for a bug report.", "bad");
             else if (code == 0) SetStatus("The game closed.", "ok");
+            else if (code == ModsHeldTheEnd) SetStatus("The game closed. A mod did not end by itself and was stopped after 30 seconds.", "warn");
             else if (err != null) SetStatus("The launch failed: " + err, "bad");
             else SetStatus("The game ended with code " + ExitCodeText(code) + ". The log has the details (Log, below Play).", "warn");
             LoadSessionAsync(code, hung);
@@ -1746,7 +1754,7 @@ namespace LarpLauncher
                     {
                         cacheLine.Text = "The cache is empty";
                         cacheDetail.Text = "The first start translates the shaders and compiles the pipelines: its loading takes minutes.";
-                        precompileText.Text = "First start: building shaders for your PC. This can take 15-30 minutes, once.";
+                        precompileText.Text = "First start: building shaders for your PC. 20-30 minutes on a fast PC, longer on a slower one; once.";
                         precompileButton.Content = PrecompileLabel();
                         return;
                     }

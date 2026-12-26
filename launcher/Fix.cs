@@ -29,7 +29,7 @@ namespace LarpLauncher
             var clear = new Button { Content = IconLabel("\uE74D", "Clear cache…", 7) };
             clear.Click += delegate { ClearShaderCache(); };
             lockable.Add(clear);
-            AddRow(card, "Clear the shader cache", "For a picture that is wrong after an update, or a game that fails while it loads. The next start builds the shaders again (it can take 15-30 minutes, once).", null, clear, null, null);
+            AddRow(card, "Clear the shader cache", "For a picture that is wrong after an update, or a game that fails while it loads. The next start builds the shaders again (20-30 minutes on a fast PC, longer on a slower one; once).", null, clear, null, null);
 
             var check = new Button { Content = IconLabel("\uE9D5", "Check files", 7) };
             check.Click += delegate { CheckInstall(); };
@@ -67,7 +67,7 @@ namespace LarpLauncher
             long size = 0;
             int files = 0;
             try { size = DirSize(CacheDir, out files); } catch { }
-            var r = MessageBox.Show(this, "Delete the shader cache (" + Size(size) + ", " + files + " files in cache\\)?\n\nThe next start builds the shaders again: it can take 15-30 minutes, once. Your settings, saves and mods stay.",
+            var r = MessageBox.Show(this, "Delete the shader cache (" + Size(size) + ", " + files + " files in cache\\)?\n\nThe next start builds the shaders again: 20-30 minutes on a fast PC, longer on a slower one; once. Your settings, saves and mods stay.",
                 "Clear the shader cache", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
             if (r != MessageBoxResult.Yes) return;
             int failed = 0;
