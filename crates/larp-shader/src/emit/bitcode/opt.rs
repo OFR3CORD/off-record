@@ -108,7 +108,7 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 use crate::emit::shader::{
-    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+    CONSTANTS_REACH, LIST_LEAD, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, list_table,
 };
 
 /// Dead-code elimination.
@@ -1514,6 +1514,47 @@ impl Module {
         }
     }
 
+    /// Whether `v` is a dword of a table's list: read through the lists' own view
+    /// ([`Self::host_table_slot`]), or from the root constant buffer over the table's list
+    /// (`SLOT_LIST_BASE`), behind what stands before it.
+    fn list_word(&self, v: V) -> bool {
+        if self.host_table_slot(v) == Some(SLOT_TABLES) {
+            return true;
+        }
+        let call = |val: V, want: &str| -> Option<&[V]> {
+            let V::Inst(a) = val else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else { return None };
+            self.funcs[*f as usize].name.starts_with(want).then_some(&args[..])
+        };
+        // The binding's (first slot, space, class): class 2 a constant buffer.
+        let list = |load: V| -> Option<bool> {
+            let load = call(load, "dx.op.cbufferLoadLegacy.")?;
+            let annotated = call(*load.get(1)?, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else { return None };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return None };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => u32::try_from(x).ok(),
+                _ => None,
+            };
+            let slot = u8::try_from(field(0)?).ok()?;
+            // (The dwords before the list say no heap slot. A row behind them, whatever number of
+            // the host's is added to it.)
+            let row = *load.get(2)?;
+            let row = match self.int_k(row) {
+                Some((_, row)) => row,
+                None => {
+                    let V::Inst(i) = row else { return None };
+                    let Op::Bin(Bin::Add, x, y) = self.insts[i as usize].op else { return None };
+                    self.int_k(x).or_else(|| self.int_k(y))?.1
+                }
+            };
+            Some(field(2)? == ROOT_CBV_SPACE && field(3)? == 2 && list_table(slot).is_some() && row >= u64::from(LIST_LEAD / 4))
+        };
+        let V::Inst(i) = v else { return false };
+        matches!(self.insts[i as usize].op, Op::Extract(load, _) if list(load) == Some(true))
+    }
+
     /// Upper bound on an unsigned 32-bit integer value (`u32::MAX` if unknown).
     fn max_u32_bound(&self, v: V, depth: u32) -> u32 {
         if let Some((_, k)) = self.int_k(v) {
@@ -1580,9 +1621,7 @@ impl Module {
                     let Op::Bin(Bin::LShr, entry, top) = self.insts[fi as usize].op else {
                         return false;
                     };
-                    if self.int_k(top) != Some((32, 31))
-                        || self.host_table_slot(entry) != Some(SLOT_TABLES)
-                    {
+                    if self.int_k(top) != Some((32, 31)) || !self.list_word(entry) {
                         return false;
                     }
                     let V::Inst(ai) = arm else { return false };

@@ -846,6 +846,57 @@ mod tests {
         }
     }
 
+    /// The flags say "raw buffers" where the module declares one, and not for the host's
+    /// structure, a root SRV too, nor for a raw view of the heap: a trace program whose tables'
+    /// lists are root constant buffers has no other root view, and the validator refused it
+    /// ("Flags must match usage").
+    #[test]
+    fn a_structure_is_no_raw_buffer_to_the_flags() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Beside {
+            Nothing,
+            RawSrv,
+            RawUav,
+        }
+        for beside in [Beside::Nothing, Beside::RawSrv, Beside::RawUav] {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let b = s.entry;
+            let (i32t, i1, void, res_ret) = (s.t.i32, s.t.i1, s.t.void, s.t.res_ret);
+            let (zero, one, four, undef) = (s.m.i32(0), s.m.i32(1), s.m.i32(4), s.m.undef(i32t));
+            let handle = s.rtas_handle(SLOT_RTAS);
+            let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+            let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
+            let (near, far) = (s.m.f32(0), s.m.f32(100.0f32.to_bits()));
+            emit_trace_ray_inline(&mut s, b, rq, handle, flags, one, [near; 3], near, direction, far);
+            let more = s.op(b, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            let mut value = s.m.select(b, more, one, zero);
+            if beside == Beside::RawSrv {
+                let (h, all) = (s.root_srv_handle(0), s.m.i8(15));
+                // (`res_ret` holds floats: the bits, as every translation loads them)
+                let read = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, zero, undef, all, four]);
+                let read = s.m.extract(b, read, 0);
+                let read = s.m.cast(b, Cast::Bitcast, read, i32t);
+                value = s.m.bin(b, Bin::Add, value, read);
+            }
+            // (into a raw view of the heap, or of the root)
+            let out = if beside == Beside::RawUav {
+                s.root_uav_handle(0)
+            } else {
+                s.heap_handle(b, zero, false, false, (11 | 0x1000, 0))
+            };
+            let x = s.m.i8(1);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, zero, undef, value, undef, undef, undef, x, four]);
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.declares_raw_buffers(), beside != Beside::Nothing, "{beside:?}");
+            let mut container = s.finish();
+            if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                val.validate(&mut container).unwrap_or_else(|e| panic!("{beside:?}: {e}"));
+            }
+        }
+    }
+
     /// The committed hit's triangle and instance getters are read only in a block that a
     /// committed triangle hit branches to; the status and t before that branch, in lanes
     /// that run.

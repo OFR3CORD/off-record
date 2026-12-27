@@ -2701,6 +2701,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     crate::cardmem::add(crate::cardmem::COMPACT_MOVED, moved as u64);
     crate::cardmem::add(crate::cardmem::COMPACT_MOVED_BYTES, bytes);
+    crate::mark::moved(moved as u64);
 }
 
 #[cfg(test)]

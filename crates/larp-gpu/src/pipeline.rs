@@ -162,6 +162,8 @@ impl Shader {
                 // A program with a replacement: its views read as the replacement's code reads
                 // them, through the lists (`shader_replace::has`).
                 let lists = crate::shader_replace::has(&self.hash, self.stage);
+                // (what an earlier translation on this thread left there is not this program's)
+                drop(larp_shader::emit::lanes_left());
                 let mut done = translate(&self.container, false, lists);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -239,6 +241,23 @@ impl Shader {
                         error = %e,
                         "shader: does not translate, its pipelines' draws are dropped"
                     ),
+                }
+                let left = larp_shader::emit::lanes_left();
+                if let Some(first) = left.first() {
+                    // Said once a program, when it is translated (not when it comes from the shader
+                    // cache): a lane that others read, or a sample's derivatives take, may not be as on
+                    // the console there.
+                    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let programs = 1 + LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(
+                        hash = %self.hash,
+                        at = %format_args!("{:#x}", first.offset),
+                        what = first.what,
+                        places = left.len(),
+                        programs,
+                        "lanes left: this program has places where another lane is not as on the console (at, what: the \
+                         first; programs: so many since the start)"
+                    );
                 }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
@@ -1259,6 +1278,7 @@ pub fn warm(jobs: Option<usize>, progress: impl FnMut(u64, u64)) -> Warmed {
 }
 
 pub use make::Warmed;
+pub use manifest::changes_no_pipeline;
 
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).

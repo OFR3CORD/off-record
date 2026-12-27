@@ -50,6 +50,8 @@ use windows::core::Interface;
 /// - `f0c91b4d2578f5bf`: a 2 x 2 quad of pixels is lanes `4k` to `4k + 3`;
 /// - `2561af9577c47289`: the group's two waves are threads 0 to 31 and 32 to 63 (their meetings),
 ///   and a quad is four threads in a row;
+/// - `117143a278e9a631`: the first wave has the left tile of the group's two;
+/// - `a64f464c720ebaed`: a block's eight rays are read from the lanes of their numbers;
 /// - `bad01f53f53248e5`: a quarter of the tile lies within one wave.
 ///
 /// (Not named: groups of 32 threads and less, which are one wave whatever the order of its
@@ -59,10 +61,12 @@ use windows::core::Interface;
 /// With each, whether it is used where the card could not be asked ([`Rows::Unknown`]): the three
 /// that players have had since before the question was put are, so that nothing changes for them
 /// without a finding; every later one is not: it has to be shown that it may run.
-pub(crate) const NATIVES_ON_ROWS: [(&str, bool); 4] = [
+pub(crate) const NATIVES_ON_ROWS: [(&str, bool); 6] = [
     ("03546d9c50d82518", true),
     ("f0c91b4d2578f5bf", true),
     ("2561af9577c47289", true),
+    ("117143a278e9a631", false),
+    ("a64f464c720ebaed", false),
     ("bad01f53f53248e5", false),
 ];
 

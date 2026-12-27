@@ -502,6 +502,91 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// "Mark a picture fault" (`larp_gpu::mark`): Pause, or F11 where no title plug-in owns the
+/// keyboard ([`mark_held`]). The title is not given the key. Without keys held, which is every
+/// poll of a player with a controller, this looks at an empty list.
+fn mark_key(mut keys: Vec<KeyState>, was: &std::sync::atomic::AtomicBool) -> Vec<KeyState> {
+    let native = matches!(mouse::controls_mode(), mouse::ControlsMode::Native);
+    let held = keys.iter().any(|k| mark_held(k.virtual_key, native));
+    if was.swap(held, Ordering::Relaxed) != held && held {
+        #[cfg(test)]
+        return tests_marks::pressed(keys);
+        #[cfg(not(test))]
+        match super::display::beside_saves("picture-marks") {
+            Some(folder) => larp_gpu::mark::press(folder),
+            None => tracing::warn!("picture mark: not kept, no data folder"),
+        }
+    }
+    if held {
+        keys.retain(|k| !mark_held(k.virtual_key, native));
+    }
+    keys
+}
+
+/// The mark's key as a player with a controller presses it: no bindings.ini (`keyboard_mouse = off`).
+#[cfg(test)]
+mod tests_marks {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    static PRESSES: AtomicU32 = AtomicU32::new(0);
+
+    pub fn pressed(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+        PRESSES.fetch_add(1, Ordering::Relaxed);
+        keys.retain(|k| !mark_held(k.virtual_key, false));
+        keys
+    }
+
+    /// A pad at rest, and the keys held at each poll.
+    struct Pad(std::vec::IntoIter<Vec<u8>>);
+
+    impl Source for Pad {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            (slot == 0).then(PadState::default)
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            let held = self.0.next().unwrap_or_default();
+            held.into_iter().map(|vk| KeyState { virtual_key: vk, ..Default::default() }).collect()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    #[test]
+    fn pause_marks_once_a_press_with_keyboard_and_mouse_off() {
+        assert!(!mnk::enabled(), "no bindings.ini here, as with keyboard_mouse = off");
+        const PAUSE: u8 = 0x13;
+        // (none, held for two polls, let go, pressed again, let go)
+        let polls = vec![vec![], vec![PAUSE], vec![PAUSE], vec![], vec![PAUSE], vec![]];
+        let hub = Hub::new(Box::new(Pad(polls.into_iter())));
+        let counts: Vec<u32> = (0..6)
+            .map(|_| {
+                hub.poll();
+                PRESSES.load(Ordering::Relaxed)
+            })
+            .collect();
+        assert_eq!(counts, [0, 1, 1, 1, 2, 2]);
+    }
+}
+
+/// Whether `key` marks a picture fault. F11 is the own key of a plug-in that has the keyboard
+/// (`native`), so it is left to it; Pause always marks.
+fn mark_held(key: u8, native: bool) -> bool {
+    const PAUSE: u8 = 0x13;
+    const F11: u8 = 0x7A;
+    key == PAUSE || key == F11 && !native
+}
+
+#[cfg(test)]
+#[test]
+fn the_marks_keys_leave_f11_to_a_plug_in() {
+    assert!(mark_held(0x13, false) && mark_held(0x13, true) && mark_held(0x7A, false));
+    assert!(!mark_held(0x7A, true), "F11 is the plug-in's own");
+    // F7, F9, F10 and F12 are others'.
+    assert!([0x76, 0x78, 0x79, 0x7B].iter().all(|&k| !mark_held(k, false)));
+}
+
 /// The trainer's keys (`crate::trainer`, F10 > Trainer): a bound key's press
 /// runs its option and the title is not given the bound keys held. Nothing
 /// while the settings menu is open, or with `LARP_CONTROLS=native`.
@@ -939,6 +1024,8 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// Whether the picture mark's key was held at the last poll ([`mark_key`]).
+    marking: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -982,6 +1069,7 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            marking: Default::default(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -1067,6 +1155,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = mark_key(keys, &self.marking);
         let keys = trainer_keys(keys);
         keep_flight_axes(&pads);
         // Neutralise mapped mouse buttons as well as host keys/pads while

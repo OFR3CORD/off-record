@@ -184,6 +184,8 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// List the names of the settings the program keeps in its own files, one a line (for launchers).
+    SettingsKeys,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -352,6 +354,10 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Warm { jobs } => warm::run(jobs),
+        Command::SettingsKeys => {
+            println!("{}", larp_hle::settings::choice_keys().join("\n"));
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

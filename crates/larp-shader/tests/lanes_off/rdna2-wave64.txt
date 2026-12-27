@@ -1,0 +1,31 @@
+device gfx1036 | AMD Radeon(TM) Graphics | driver 3640.0 (PAL,LC)
+ds_swizzle xor 1: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+ds_swizzle xor 16: waves of [64]; lanes on: as named; source off: {'source 0': 90}
+ds_swizzle quad 3,2,1,0: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+ds_bpermute: waves of [64]; lanes on: as named; source off: {'source 0': 107}
+dpp quad: waves of [64]; lanes on: as named; source off: {'no write (old value)': 74}
+dpp quad, bound_ctrl: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+dpp quad, fi: waves of [64]; lanes on: as named; source off: {"the source's register": 74}
+dpp quad, bound_ctrl, fi: waves of [64]; lanes on: as named; source off: {"the source's register": 74}
+dpp quad, add: waves of [64]; lanes on: as named; source off: {'no write (old value)': 74}
+dpp quad, add, bound_ctrl: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+dpp row_shl:3: waves of [64]; lanes on: as named; source off: {'no write (old value)': 71}; no lane named: {'no write (old value)': 52}
+dpp row_shl:3, bound_ctrl: waves of [64]; lanes on: as named; source off: {'source 0': 71}; no lane named: {'source 0': 52}
+dpp row_shl:3, fi: waves of [64]; lanes on: as named; source off: {"the source's register": 71}; no lane named: {'no write (old value)': 52}
+dpp row_shr:3: waves of [64]; lanes on: as named; source off: {'no write (old value)': 63}; no lane named: {'no write (old value)': 60}
+dpp row_shr:3, add, bound_ctrl: waves of [64]; lanes on: as named; source off: {'source 0': 63}; no lane named: {'source 0': 60}
+dpp row_ror:3: waves of [64]; lanes on: as named; source off: {'no write (old value)': 83}
+dpp row_mirror: waves of [64]; lanes on: as named; source off: {'no write (old value)': 84}
+dpp row_half_mirror: waves of [64]; lanes on: as named; source off: {'no write (old value)': 86}
+dpp row_share:3: waves of [64]; lanes on: as named; source off: {'no write (old value)': 123}
+dpp row_xmask:5: waves of [64]; lanes on: as named; source off: {'no write (old value)': 86}
+dpp8: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+dpp8, fi: waves of [64]; lanes on: as named; source off: {"the source's register": 74}
+dpp8, add: waves of [64]; lanes on: as named; source off: {'source 0': 74}
+v_permlane16: waves of [64]; lanes on: as named; source off: {'no write (old value)': 63}
+v_permlane16, op_sel 1,0: waves of [64]; lanes on: as named; source off: {"the source's register": 63}
+v_permlane16, op_sel 0,1: waves of [64]; lanes on: as named; source off: {'source 0': 63}
+v_permlane16, op_sel 1,1: waves of [64]; lanes on: as named; source off: {"the source's register": 63}
+v_permlanex16: waves of [64]; lanes on: as named; source off: {'no write (old value)': 129}
+v_permlanex16, op_sel 0,1: waves of [64]; lanes on: as named; source off: {'source 0': 129}
+every pattern held

@@ -286,6 +286,13 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// A pixel program's translation without the inputs it never reads
+/// (`larp_shader::emit::translate_without_unread`): an entry of its own.
+pub(crate) fn host_shader_without_unread(container: &[u8], quad_masked: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_without_unread(c, quad_masked).map_err(|e| e.to_string());
+    translation(container, if quad_masked { "shader-read-quad-mask.dxil" } else { "shader-read.dxil" }, translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,

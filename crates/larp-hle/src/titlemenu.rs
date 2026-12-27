@@ -1,7 +1,6 @@
-//! A row of the layer's in the title's own settings menu (`LARP_TITLE_MENU`,
-//! off by default; the supported build only, Windows only). A prototype: one
-//! switch, `first_person`, under a heading of ours on the title's Display
-//! page. F10 stays as it is.
+//! The title's own graphics page, and rows of the layer's, in the title's own
+//! settings menu (`LARP_TITLE_MENU`, off by default; the supported build only,
+//! Windows only). F10 stays as it is.
 //!
 //! How the title makes a settings page (read in the code of the supported build):
 //! - Its settings block is a described structure. Every member carries a
@@ -25,29 +24,23 @@
 //!   objects, `0x1415047c0` / `0x140c3f3e0`, and not one of them was a row
 //!   label, a help text or a tab's name).
 //!
-//! What this does, at run time and with nothing of the title's in our
-//! files: at the entry of the sort-and-count it has the title's factory
-//! make one more switch row, bound like a switch row already on the page,
-//! and then gives that row a function table of ours (the title's, with the
-//! three functions that read, show and write the value replaced), our label
-//! and help hashes, and a place in a group of ours. Our hashes get their
-//! texts from `larp_core::i18n` where the title's text objects look theirs
-//! up. The value is the settings file's, changed the way F10 changes it.
-//!
-//! `LARP_TITLE_MENU=page` also registers a page of ours with the title's
-//! page list and puts the row there (written, not yet seen in a run).
-//!
 //! `LARP_TITLE_MENU=graphics` registers a page the title describes but does
 //! not list: 77 members of its graphics, advanced graphics and video parts
 //! name a page `0x7a62ca2d` (69 of them with a label), which is none of the
 //! eight pages the console build registers. With it in the list the title
 //! makes those rows itself, from its own notes, and a change there goes the
-//! way every change of its menu goes. Where its text table has no text for
-//! such a row's label or help, ours of the same field is given
-//! ([`TITLE_ROWS`]). Written, not yet seen in a run. Words can be joined
-//! with commas (`rows,graphics`).
+//! way every change of its menu goes: into the menu's copy of the block, and
+//! from there to the game when the screen is left. Where its text table has
+//! no text for such a row's label or help, ours of the same field is given
+//! ([`TITLE_ROWS`]).
 //!
-//! `log` (with any of the above) is for reading a test run: every row of
+//! `ours` (asks for `graphics` too) adds F10's own rows to that page, and
+//! `ours-all` to the title's UI, Camera and Controller pages as well: objects
+//! of our own memory with function tables of our own ([`rows`]).
+//!
+//! Words can be joined with commas (`ours,log`).
+//!
+//! `log` (with any of them) is for reading a test run: every row of
 //! the first pages made is said (its hashes, its class, its state), and
 //! the hash of every text asked of a text object, once each, up to 800.
 //! Hashes and numbers only; no text of the title's is logged.
@@ -78,6 +71,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use larp_loader::callhook::{self, Regs};
+
+mod rows;
+use rows::{own_label, own_text};
 
 /// The first 16 hex digits of the supported build's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -125,7 +121,7 @@ const TEXT_RESOLVE: Place = Place {
     // push rsi; sub rsp, 20h; test byte [rcx+2Fh], 2.
     starts: &[0x56, 0x48, 0x83, 0xec, 0x20, 0xf6, 0x41, 0x2f, 0x02],
 };
-/// The menu registers its pages (`rcx` the menu). Hooked for `page`.
+/// The menu registers its pages (`rcx` the menu). Hooked.
 const REGISTER_PAGES: Place = Place {
     name: "the menu's page list",
     rva: 0x23a_5590,
@@ -140,9 +136,30 @@ const ROW_WROTE: Place = Place {
     // push rsi; push rdi; sub rsp, 48h.
     starts: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x48],
 };
-/// `item_factory(reference) -> item`.
-const ITEM_FACTORY: Place =
-    Place { name: "the item factory", rva: 0x23a_1050, starts: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48] };
+/// `restore(bound)`: a row's member put back to its default (`rcx` what the row
+/// is bound to, +0x40 of it), from "Restore default" and "Restore all" alone.
+/// Hooked: a row of ours puts OUR setting back.
+const RESTORE: Place = Place {
+    name: "the row's restore",
+    rva: 0x232_0120,
+    // push rsi; push rdi; sub rsp, 58h.
+    starts: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x58],
+};
+/// The settings screen closes (`rcx` the menu object). Hooked.
+const CLOSE: Place = Place {
+    name: "the settings screen's end",
+    rva: 0x23a_59a0,
+    // push rsi; push rdi; sub rsp, 28h.
+    starts: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
+};
+/// The menu's copy put back to what it was when the screen was entered, and given to the game:
+/// "No" at "Save settings?" (`rcx` the menu object). Hooked: F10's rows go back too.
+const REVERT: Place = Place {
+    name: "the settings not saved",
+    rva: 0x23a_7180,
+    // push rsi; sub rsp, 20h; lea rsi, [rcx+10h].
+    starts: &[0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x71, 0x10],
+};
 /// `group_of(menu, &[hash, order]) -> group`.
 const GROUP_OF: Place =
     Place { name: "the group finder", rva: 0x239_e120, starts: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48] };
@@ -152,9 +169,6 @@ const GROW: Place =
 /// `show_flag(field, value, to, name)`: a byte of a row and its name given to what draws it.
 const SHOW_FLAG: Place =
     Place { name: "the flag's show", rva: 0x239_eee0, starts: &[0x48, 0x83, 0xec, 0x38, 0x4c, 0x89, 0xc0, 0x4c] };
-/// `item_show(item, to)`: what every row shows (whether it can be changed).
-const ITEM_SHOW: Place =
-    Place { name: "the row's show", rva: 0x23a_3870, starts: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28] };
 /// `add_page(menu, &page, name, kind, style)`: the name is the hash of the
 /// page's word (`display`, `audio`, ...), the style that of `default` for
 /// six of the title's eight pages.
@@ -164,22 +178,11 @@ const ADD_PAGE: Place =
 /// The switch row's function table (ten functions) and its second
 /// interface's (two), with what the supported build has in the places we read or replace.
 const SWITCH_TABLE: usize = 0x61c_ae80;
-const SWITCH_FUNCTIONS: usize = 10;
 const SWITCH_DROP: (usize, usize) = (0, 0x239_f170);
 const SWITCH_READ: (usize, usize) = (7, 0x23a_39c0);
 const SWITCH_SHOWN: (usize, usize) = (8, 0x23a_36d0);
 const SWITCH_SHOW: (usize, usize) = (9, 0x23a_3b40);
 const SWITCH_CHANGE_TABLE: usize = 0x61c_aed0;
-/// The list row's class (a number shown as one of so many, with a word
-/// where the title has one): its table, the same functions' places, and
-/// its change interface's.
-const LIST_TABLE: usize = 0x61c_aee0;
-const LIST_READ: (usize, usize) = (7, 0x23a_3550);
-const LIST_SHOWN: (usize, usize) = (8, 0x23a_36d0);
-const LIST_SHOW: (usize, usize) = (9, 0x23a_3770);
-const LIST_CHANGE_TABLE: usize = 0x61c_af30;
-const LIST_CHANGE_DROP: (usize, usize) = (0, 0x23a_32a0);
-const LIST_CHANGE_WRITE: (usize, usize) = (1, 0x23a_3370);
 /// `show_number(field, value, to, name)`: a row's number given to what
 /// draws it, under a name's hash.
 const SHOW_NUMBER: Place = Place {
@@ -192,8 +195,6 @@ const SHOW_NUMBER: Place = Place {
 const LIST_LEAST: u64 = 0x6c;
 const LIST_PLACE: u64 = 0x78;
 const LIST_LAST: u64 = 0x7c;
-/// The word list's hash of a row.
-const ITEM_WORDS: u64 = 0x58;
 const SWITCH_CHANGE_DROP: (usize, usize) = (0, 0x23a_32a0);
 const SWITCH_CHANGE_WRITE: (usize, usize) = (1, 0x23a_3910);
 
@@ -202,6 +203,12 @@ const MENU_GROUP_COUNT: u64 = 0x21c;
 const MENU_GROUPS: u64 = 0x220;
 const MENU_PAGE: u64 = 0x22c;
 const GROUP_BYTES: u64 = 0x20;
+/// The menu's copy of the settings block, before the list of its page's rows
+/// (the menu object has the copy at +0x10 and the list at +0x1008).
+const MENU_COPY: u64 = 0x1008 - 0x10;
+/// The pointer to the title's pool of rows: the row's size at +8 of the pool,
+/// its room at +0xc, how many are in use at +0x10.
+const ROW_POOL: usize = 0x752_77b8;
 /// In a group: room, rows, the rows' pointers.
 const GROUP_ROOM: u64 = 0;
 const GROUP_ROWS: u64 = 4;
@@ -223,13 +230,10 @@ const GROUP_ORDER: u64 = 0x14;
 /// What the row is bound to: three pointers.
 const ITEM_BOUND: u64 = 0x40;
 const ITEM_CHANGE: u64 = 0x60;
-/// A switch: its value, its off and on values, "is on", "can be on".
+/// The value of a switch, number or list row.
 const SWITCH_VALUE: u64 = 0x68;
-const SWITCH_OFF: u64 = 0x69;
-const SWITCH_ON: u64 = 0x6a;
-const SWITCH_IS_ON: u64 = 0x6c;
-const SWITCH_CAN_BE_ON: u64 = 0x6d;
-/// The names the switch's bytes are shown under.
+/// The names a row's value, its place among the values and the last place are shown under
+/// (a switch's value, "is on" and "can be on").
 const NAME_VALUE: u32 = 0xf4e5_3011;
 const NAME_IS_ON: u32 = 0x3dbc_f2f4;
 const NAME_CAN_BE_ON: u32 = 0x3790_f4f2;
@@ -241,10 +245,10 @@ const TEXT_FLAGS: u64 = 0x2f;
 const TEXT_OWN: u8 = 1;
 const TEXT_FOUND: u8 = 4;
 
-/// The title's Display page, and what its registration gives besides the
-/// name: the kind its changes are counted under and its style.
+/// The title's Display page: none of ours (the tests' control).
+#[cfg(test)]
 const DISPLAY_PAGE: u32 = 0x8cb1_18f1;
-const DISPLAY_KIND: u32 = 0xc399_a717;
+/// The style a page is registered with.
 const PAGE_STYLE: u32 = joaat("default");
 
 /// The page the title's graphics members name and its list leaves out, and
@@ -321,17 +325,6 @@ const TITLE_ROWS: &[(u32, u32, &str)] = &[
 /// page's three headings.
 const NAMED: &[(u32, &str)] = &[
     (0x19c1_ad65, "Anisotropic filtering"),
-    (0x0b25_dfcf, "FSR quality (the title's)"),
-    (0x1e97_cf85, "FSR sharpening (the title's)"),
-    (0x6896_de76, "List of field 0x494 (no name known)"),
-    (0x3e8c_994e, "List of field 0x4B0 (no name known)"),
-    (0x4d02_1b51, "List of field 0x578 (no name known)"),
-    (0x75c7_0485, "List of field 0x598 (no name known)"),
-    (0x9c47_ea42, "List of field 0x5BC (no name known)"),
-    (0x0a00_2f12, "List of field 0x5C0 (no name known)"),
-    (0x8a44_6cc3, "List of field 0x5E4 (no name known)"),
-    (0x24cb_1f6c, "List of field 0x5FC (no name known)"),
-    (0x3df5_6743, "List of field 0x600 (no name known)"),
     // The word of the quality lists' fourth step, which the console's table lacks (asked by
     // this hash right after BVH quality's label in a test run, where the row read "4 / 4").
     (0x50a5_e9c8, "Ultra"),
@@ -346,7 +339,22 @@ const NAMED: &[(u32, &str)] = &[
 /// number row without a range, of a field no reader was found for; the
 /// frame-rate cap is the setting). They are made by the title and then
 /// marked not shown; F10 keeps what it has of them.
-const HIDDEN: [u32; 4] = [0xff7f_05de, 0x51b0_58b3, 0x4399_8925, 0x1861_e5a6];
+///
+/// Rows nobody has a name for are not shown either ([`tidy_rows`]): nine
+/// lists (fields 0x494, 0x4B0, 0x578, 0x598, 0x5BC, 0x5C0, 0x5E4, 0x5FC and
+/// 0x600 of the block), which the title's table has no text for and its
+/// settings file leaves out. One of them was the page's first row, and four rows without any label were blank.
+///
+/// And rows that do nothing on this host, whichever upscaler runs, beside
+/// rows of ours that do: the title's FSR quality and FSR sharpening (its FSR
+/// object's size is a fixed part by the console's kind, over which ours is
+/// written, and its sharpness is the 0 of its constructor: `larp_game::hooks`
+/// `UpscalerMode`, `larp_gpu::sharpen`), its own sharpening's switch and
+/// strength (that pass runs only below upscaler mode 2, never with the two
+/// used here).
+const HIDDEN: [u32; 8] = [
+    0xff7f_05de, 0x51b0_58b3, 0x4399_8925, 0x1861_e5a6, 0x0b25_dfcf, 0x1e97_cf85, joaat("larp_title_row_sharpen_enabled"), 0x9fc8_6f40,
+];
 
 /// The number row's class (unsigned), for the rows of [`HIDDEN`] of it.
 const NUMBER_TABLE: usize = 0x61c_ad60;
@@ -355,8 +363,8 @@ const NUMBER_READ: (usize, usize) = (7, 0x23a_4410);
 const NUMBER_SHOW: (usize, usize) = (9, 0x23a_4590);
 const NUMBER_CHANGE_TABLE: usize = 0x61c_adb0;
 const NUMBER_CHANGE_WRITE: (usize, usize) = (1, 0x23a_4360);
-/// How many functions a row class's table has, with its change interface's two and the last.
-const ROW_FUNCTIONS: usize = 13;
+/// How many functions a row class's table has.
+const ROW_FUNCTIONS: usize = 10;
 
 /// Number rows of that page the title makes without a range (its notes
 /// give the range as signed numbers, the row reads the unsigned ones, so
@@ -378,7 +386,7 @@ const UNLABELLED: [(u32, &str, &str); 8] = [
     (0x0af3_377d, "lens_flares_screen_res_div_exponent", "Lens flare resolution shift"),
     (0xa8d2_e681, "people_texture_limit", "People texture limit"),
     (0xb449_51e0, "people_props_texture_limit", "People props texture limit"),
-    (0x9f90_65ee, "sharpen_enabled", "Sharpening (the title's)"),
+    (0x9f90_65ee, "sharpen_enabled", "Sharpening (the game's)"),
     (0x6cba_1e7f, "imposter_quality", "Imposter quality"),
     (0xe63a_6729, "water_reflection_res_x", "Water reflection width"),
     (0xe071_5b97, "water_reflection_res_y", "Water reflection height"),
@@ -416,376 +424,100 @@ fn changes() -> [(u32, &'static str, Press); 2] {
 
 /// `end`: the walk changes nothing and goes straight to the page's end.
 static END_MODE: AtomicBool = AtomicBool::new(false);
+/// One visit of the settings by a test run's hands: the rows changed on the graphics page, in the
+/// page's order, and the answer to the title's question at the end (yes or no).
+struct Visit {
+    changes: &'static [(&'static str, Press)],
+    yes: bool,
+}
+/// `no-yes`: a row of ours and one of the title's changed and not saved (both must be back when the
+/// page is entered again), then changed the same way and saved.
+const NO_YES: &[Visit] = &[Visit { changes: BOTH, yes: false }, Visit { changes: BOTH, yes: true }];
+/// `back`: after a start with what `no-yes` saved: the row of ours alone changed back (does the
+/// title ask then?), then the title's.
+const BACK: &[Visit] =
+    &[Visit { changes: &[("exposure", Press::Left)], yes: true }, Visit { changes: &[("directional_shadow_quality", Press::Left)], yes: true }];
+/// Exposure (ours, live, seen in the picture) and sun shadow quality (the title's, a list).
+const BOTH: &[(&str, Press)] = &[("exposure", Press::Right), ("directional_shadow_quality", Press::Right)];
+/// The visits asked for: 0 none, 1 [`NO_YES`], 2 [`BACK`].
+static VISITS: AtomicU8 = AtomicU8::new(0);
+fn visits() -> &'static [Visit] {
+    match VISITS.load(Ordering::Relaxed) {
+        1 => NO_YES,
+        2 => BACK,
+        _ => &[],
+    }
+}
+/// A visit's first change is not begun after this second: to its end (two changes, out, the
+/// question, its answer) are 6 s at the most.
+const LAST_VISIT_S: f32 = 82.5;
 
-/// F10's own rows in the title's menu (`ours`), in the order of the list
-/// (2026-12-24). On the graphics page a heading of ours above the title's
-/// (the greater order first) with what is changed most at its top, and one
-/// below them for what the next start takes; on the title's UI, Camera and
-/// Controller pages a heading of ours below the title's. Each: the
-/// heading's name, its text, its order, the settings' keys in the order
-/// shown, and the page. A key F10 has no row of in this build is passed over.
-const OWN: [(&str, &str, u32, &[&str], u32); 5] = [
-    (
-        "larp_heading_frames",
-        "Frames and upscaling",
-        1000,
-        &[
-            "frame_generation",
-            "upscaler",
-            "upscaler_mode",
-            "frame_rate",
-            "reflex",
-            "sun_shadow_rays",
-            "fuller_reflections",
-            "graphics_preset",
-            "texture_detail",
-            "exposure",
-            "frame_generator",
-            "fg_backend",
-            "upscaler_sharpening",
-            "mfg_unlocker",
-        ],
-        GRAPHICS_PAGE,
-    ),
-    (
-        "larp_heading_window",
-        "Window and memory (next start)",
-        0,
-        &["display_mode", "resolution", "stretch", "supersampling", "stream_budget", "card_budget", "nvapi_cvv", "shader_compile_speed"],
-        GRAPHICS_PAGE,
-    ),
-    (
-        "larp_heading_ui",
-        "Larp",
-        0,
-        &[
-            "hud_placement",
-            "hud_scale",
-            "advisor",
-            "panel_shown",
-            "perf_overlay",
-            "panel_corner",
-            "panel_scale",
-            "panel_opacity",
-            "panel_color",
-            "panel_gpu_temp",
-            "panel_small_detail",
-        ],
-        UI_PAGE,
-    ),
-    ("larp_heading_camera", "Larp", 0, &["first_person", "vehicle_auto_center"], CAMERA_PAGE),
-    (
-        "larp_heading_controller",
-        "Larp",
-        0,
-        &[
-            "controls",
-            "prompts",
-            "sensitivity",
-            "invert_y",
-            "wheel_invert",
-            "lt_strength",
-            "rt_strength",
-            "strength_step",
-            "ds_triggers",
-            "ds_trigger_strength",
-            "ds_lightbar",
-            "ds_haptics",
-            "haptics_gain",
-            "vibration_strength",
-            "trigger_vibration_strength",
-            "vibration_game",
-            "vibration_braking",
-            "vibration_traction",
-            "vibration_shifts",
-            "vibration_damage",
-            "vibration_crashes",
-            "vibration_landings",
-        ],
-        CONTROLLER_PAGE,
-    ),
+/// One step of `redraw`: a row by its setting, the button, whether it begins a change (the next
+/// ones take it back), how long the marker rests on the row first, and what the picture shows.
+struct Step {
+    key: &'static str,
+    press: Press,
+    begins: bool,
+    rest_ms: u64,
+    what: &'static str,
+}
+const fn step(key: &'static str, press: Press, begins: bool, rest_ms: u64, what: &'static str) -> Step {
+    Step { key, press, begins, rest_ms, what }
+}
+/// `redraw`: why a changed row was not drawn again in a test run. (In another one sun shadow
+/// quality is, before and after a press on a locked row, with rows of ours above it.) There the row
+/// was pressed 150 ms after the marker came to it, and went one step and back: one drawing missed
+/// and none at all look the same. So here two steps the same way, the first as soon as then; and
+/// the row that now stands where that one stood, after a rest.
+const REDRAW: &[Step] = &[
+    step("mirror_quality", Press::Left, true, 0, "1: mirror quality, one step, pressed on arriving"),
+    step("mirror_quality", Press::Left, false, 0, "2: mirror quality, a second step the same way"),
+    step("mirror_quality", Press::Right, false, 0, "3: mirror quality, one step back"),
+    step("mirror_quality", Press::Right, false, 0, "4: mirror quality, back at its first value"),
+    step("reflection_quality", Press::Left, true, 700, "5: the row in that place, one step after a rest"),
+    step("reflection_quality", Press::Right, false, 0, "6: the row in that place, back"),
 ];
+/// `step`: a row of ours near the top and one further down, a step and back.
+const OWN_STEPS: &[Step] = &[
+    step("upscaler_sharpening", Press::Right, true, 300, "sharpening, one step"),
+    step("upscaler_sharpening", Press::Left, false, 0, "sharpening, back"),
+    step("exposure", Press::Right, true, 300, "exposure, one step from its default"),
+    step("exposure", Press::Left, false, 0, "exposure, back"),
+];
+/// The steps asked for: 0 none, 1 [`REDRAW`], 2 [`OWN_STEPS`].
+static STEPS: AtomicU8 = AtomicU8::new(0);
+fn steps() -> &'static [Step] {
+    match STEPS.load(Ordering::Relaxed) {
+        1 => REDRAW,
+        2 => OWN_STEPS,
+        _ => &[],
+    }
+}
+/// The menu's file has a test run's words under this key, read only while the bench runs
+/// (`LARP_BENCH`): so a test can press in the title's menu while the page is there by F10's own row,
+/// which `LARP_TITLE_MENU` would hold.
+const WALK_KEY: &str = "title_menu_walk";
+
+/// Whether these words of `LARP_TITLE_MENU` put the graphics page into the title's menu.
+pub(crate) fn asks_for_the_page(words: &str) -> bool {
+    want_of(Some(words)).graphics
+}
+/// A change is not begun after this second: it and its way back take 5 s, and the title once stood
+/// still for 8.4 s between them (seen in a test run).
+const LAST_REDRAW_S: f32 = 76.0;
+/// The title stands still when no picture came for so long: a press would be lost and nothing can be
+/// judged, so the walk waits.
+const STILL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The label's hash of a row by its setting: one of ours, else the title's row of the same field.
+fn row_label(key: &str) -> u32 {
+    let ours = own_label(key);
+    if rows::own_of(ours).is_some() { ours } else { TITLE_ROWS.iter().find(|r| r.2 == key).map_or(u32::MAX, |r| r.0) }
+}
+
 /// The title's Camera and Controller pages.
 const CAMERA_PAGE: u32 = 0xb2a8_1841;
 const CONTROLLER_PAGE: u32 = 0x8555_6c49;
-
-/// The values of a row of ours: a row without a word list has its value
-/// itself asked of the text table as the hash of the value's word (in a
-/// test run 0x2, 0x100 and 0x200 were asked for the number rows; the lists'
-/// words are hashes of names no rule gives from the list's hash). So a row
-/// of ours counts its choices from a number of its own: this, the row's
-/// place among [`OWN`]'s keys in the third byte, the choice in the fourth.
-/// The title shows the place among the values (value less the least) and
-/// asks for the value's word, which is then one row's one choice.
-const OWN_VALUES: u32 = 0x4c52_0000;
-
-/// The key at this place among [`OWN`]'s keys.
-fn own_key_at(place: usize) -> Option<&'static str> {
-    OWN.iter().flat_map(|o| o.3.iter().copied()).nth(place)
-}
-
-/// The least value of the row of `key` ([`OWN_VALUES`]).
-fn own_least(key: &str) -> Option<i32> {
-    let place = OWN.iter().flat_map(|o| o.3.iter()).position(|k| *k == key)?;
-    Some((OWN_VALUES | (place as u32) << 8) as i32)
-}
-
-/// The row's key and the choice a value of ours stands for; `None` for any other number.
-fn own_choice(value: u32) -> Option<(&'static str, usize)> {
-    if value & 0xffff_0000 != OWN_VALUES {
-        return None;
-    }
-    Some((own_key_at((value >> 8 & 0xff) as usize)?, (value & 0xff) as usize))
-}
-
-/// What a hash of ours stands for among [`OWN`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Own {
-    Heading(&'static str),
-    Label(&'static str),
-    About(&'static str),
-}
-
-fn own_label(key: &str) -> u32 {
-    joaat(&format!("larp_row_{key}_label"))
-}
-
-fn own_about(key: &str) -> u32 {
-    joaat(&format!("larp_row_{key}_about"))
-}
-
-/// The hashes of [`OWN`], made once.
-fn own_of(hash: u32) -> Option<Own> {
-    static HASHES: std::sync::OnceLock<HashMap<u32, Own>> = std::sync::OnceLock::new();
-    HASHES
-        .get_or_init(|| {
-            let mut all = HashMap::new();
-            for (heading, text, _, keys, _) in OWN {
-                all.insert(joaat(heading), Own::Heading(text));
-                for key in keys {
-                    all.insert(own_label(key), Own::Label(key));
-                    all.insert(own_about(key), Own::About(key));
-                }
-            }
-            all
-        })
-        .get(&hash)
-        .copied()
-}
-
-/// The text of a hash of [`OWN`]: a heading's, or a row's name or help as
-/// F10 has them. Kept for the run once made (the title holds the pointer).
-fn own_text(hash: u32) -> Option<&'static str> {
-    static KEPT: Mutex<Option<HashMap<u32, &'static str>>> = Mutex::new(None);
-    let (own, choice) = (own_of(hash), own_choice(hash));
-    if let Some(Own::Heading(text)) = own {
-        return Some(text);
-    }
-    if own.is_none() && choice.is_none() {
-        return None;
-    }
-    if let Some(&kept) = KEPT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get(&hash) {
-        return Some(kept);
-    }
-    let text = match (own, choice) {
-        (Some(Own::Label(key)), _) => crate::settings::row_view(key)?.label,
-        (Some(Own::About(key)), _) => crate::settings::row_view(key)?.about,
-        // A choice's name as F10 shows it.
-        (_, Some((key, at))) => crate::settings::row_view(key)?.choices.into_iter().nth(at)?,
-        _ => return None,
-    };
-    let text: &'static str = Box::leak(text.into_boxed_str());
-    KEPT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(hash, text);
-    Some(text)
-}
-
-/// The key of a row of ours, by its label.
-unsafe fn own_key(item: u64) -> Option<&'static str> {
-    // SAFETY: a row's label.
-    match own_of(unsafe { u32_at(item + ITEM_LABEL) }) {
-        Some(Own::Label(key)) => Some(key),
-        _ => None,
-    }
-}
-
-/// A row of ours filled from F10's row of its key: the chosen one's value
-/// ([`OWN_VALUES`]) as the row's value, between the first choice's and the
-/// last one's. Gives the row's least value, the choice's place and the last place.
-unsafe fn own_fill(item: u64) -> Option<(i32, i32, i32)> {
-    // SAFETY: a list row's own fields.
-    unsafe {
-        let key = own_key(item)?;
-        let (view, least) = (crate::settings::row_view(key)?, own_least(key)?);
-        let (at, last) = (view.at.min(255) as i32, view.choices.len().saturating_sub(1).min(255) as i32);
-        ((item + SWITCH_VALUE) as *mut i32).write_unaligned(least + at);
-        ((item + LIST_LEAST) as *mut i32).write_unaligned(least);
-        ((item + ITEM_MAX) as *mut i32).write_unaligned(least + last);
-        ((item + LIST_LAST) as *mut i32).write_unaligned(last);
-        // Shown, and fixed where the environment or the command line holds it.
-        ((item + ITEM_STATE) as *mut u8).write(u8::from(view.fixed));
-        Some((least, at, last))
-    }
-}
-
-/// A row of ours "reads its value": the title's own first (what every list
-/// row sets up), then F10's value in the place of the member's.
-unsafe extern "system" fn own_read(item: u64) {
-    // SAFETY: forwarded; a row of the title's list class, which this one is.
-    unsafe { own_read_as(item, LIST_READ.1) }
-}
-
-/// The same for a row of ours of the number class.
-unsafe extern "system" fn own_read_number(item: u64) {
-    // SAFETY: forwarded; a row of the title's number class.
-    unsafe { own_read_as(item, NUMBER_READ.1) }
-}
-
-unsafe fn own_read_as(item: u64, class_read: usize) {
-    let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the title's read function of the row's class.
-    unsafe {
-        let read: unsafe extern "system" fn(u64) = std::mem::transmute(base + class_read);
-        read(item);
-        let _ = std::panic::catch_unwind(|| own_fill(item));
-    }
-}
-
-/// A row of ours "is it shown": always.
-unsafe extern "system" fn own_shown(item: u64) -> u8 {
-    // SAFETY: as above.
-    let _ = std::panic::catch_unwind(|| unsafe { own_fill(item) });
-    1
-}
-
-/// A row of ours "show": what every row shows, then F10's value under the
-/// list's three names (the title's own would show the member's).
-unsafe extern "system" fn own_show(item: u64, to: u64) {
-    let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the title's functions with a row and what it is shown to.
-    unsafe {
-        let item_show: unsafe extern "system" fn(u64, u64) = std::mem::transmute(base + ITEM_SHOW.rva);
-        let show_number: unsafe extern "system" fn(u64, i32, u64, u32) = std::mem::transmute(base + SHOW_NUMBER.rva);
-        item_show(item, to);
-        let (least, at, last) = std::panic::catch_unwind(|| own_fill(item)).ok().flatten().unwrap_or((0, 0, 0));
-        show_number(item + SWITCH_VALUE, least + at, to, NAME_VALUE);
-        show_number(item + LIST_PLACE, at, to, NAME_IS_ON);
-        show_number(item + LIST_LAST, last, to, NAME_CAN_BE_ON);
-    }
-}
-
-/// A row of ours "the control changed the value" (`change` is the row's
-/// second interface, the value 8 bytes on): F10's row takes the choice at
-/// that place, by the code F10 runs. The title calls this for a change of
-/// any member too: a value that is F10's already changes nothing.
-unsafe extern "system" fn own_changed(change: u64) {
-    let item = change.wrapping_sub(ITEM_CHANGE);
-    let done = std::panic::catch_unwind(|| {
-        // SAFETY: the row this interface belongs to.
-        let (key, value) = unsafe { (own_key(item)?, ((item + SWITCH_VALUE) as *const i32).read_unaligned()) };
-        let (view, to) = (crate::settings::row_view(key)?, value.checked_sub(own_least(key)?)?);
-        if to < 0 || to as usize >= view.choices.len() || to as usize == view.at {
-            return None;
-        }
-        let done = crate::settings::row_set(key, to as usize);
-        // SAFETY: as above; a refused change shows F10's value again.
-        unsafe { own_fill(item) };
-        Some((key, to, done))
-    });
-    if let Ok(Some((key, to, done))) = done {
-        // (Counted with the title's own rows' writes: a test run's walk waits for it. The
-        // settings are not told as for a title row: this change is theirs already.)
-        WROTE.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(key, to, done, "title menu: a row of ours was changed in the title's menu");
-    }
-}
-
-/// F10's rows put on the graphics page just made ([`OWN`]): each a list
-/// row made by the title's own factory from what one of the page's list
-/// rows is bound to, then given our texts, our functions and its place.
-unsafe fn add_own_rows(base: usize, menu: u64, page: u32) {
-    if !OWN.iter().any(|o| o.4 == page) || (page != GRAPHICS_PAGE && !OWN_ALL_MODE.load(Ordering::Relaxed)) {
-        return;
-    }
-    // SAFETY: the menu the title is making a page of; every function called was compared at install.
-    unsafe {
-        // A number row first (every page of the title's has one, and for its kind the value
-        // was seen asked as the word's hash), else a list row; both show the same three numbers.
-        let (mut number, mut list) = (None, None);
-        each_row(menu, |item| {
-            if u64_at(item) == (base + NUMBER_TABLE) as u64 {
-                number = number.or(Some(item));
-            } else if u64_at(item) == (base + LIST_TABLE) as u64 {
-                list = list.or(Some(item));
-            }
-            number.is_none()
-        });
-        let Some((model, class, table, change)) = number
-            .map(|m| (m, NUMBER_TABLE, &OWN_NUMBER_TABLE, &OWN_NUMBER_CHANGE_TABLE))
-            .or(list.map(|m| (m, LIST_TABLE, &OWN_TABLE, &OWN_CHANGE_TABLE)))
-        else {
-            tracing::warn!(page = format_args!("{page:#x}"), "title menu: no row to model ours on; the page is as the title made it");
-            return;
-        };
-        let bound: [u64; 3] = std::array::from_fn(|i| u64_at(model + ITEM_BOUND + i as u64 * 8));
-        let factory: unsafe extern "system" fn(*const [u64; 3]) -> u64 = std::mem::transmute(base + ITEM_FACTORY.rva);
-        let group_of: unsafe extern "system" fn(u64, *const [u32; 2]) -> u64 = std::mem::transmute(base + GROUP_OF.rva);
-        let grow: unsafe extern "system" fn(u64, u32) = std::mem::transmute(base + GROW.rva);
-        let (mut made, mut passed) = (0, 0);
-        for (heading, _, order, keys, _) in OWN.iter().filter(|o| o.4 == page).copied() {
-            let mut group = 0;
-            for (place, key) in keys.iter().enumerate() {
-                if crate::settings::row_view(key).is_none() {
-                    passed += 1;
-                    continue;
-                }
-                let item = factory(&bound);
-                if !ptr_ok(item) {
-                    continue;
-                }
-                if u64_at(item) != (base + class) as u64 {
-                    drop_row(item);
-                    continue;
-                }
-                // (The heading is made with its first row, so that none stands empty.)
-                if group == 0 {
-                    group = group_of(menu, &[joaat(heading), order]);
-                }
-                let mut items = if ptr_ok(group) { u64_at(group + GROUP_ITEMS) } else { 0 };
-                if ptr_ok(group) {
-                    let (room, rows) = (u32_at(group + GROUP_ROOM), u32_at(group + GROUP_ROWS));
-                    if rows >= room {
-                        grow(group, room + (room / 2).max(4));
-                        items = u64_at(group + GROUP_ITEMS);
-                    }
-                }
-                if !ptr_ok(group) || !ptr_ok(items) || u32_at(group + GROUP_ROWS) >= u32_at(group + GROUP_ROOM) {
-                    drop_row(item);
-                    continue;
-                }
-                // The greater order first: the list's own order.
-                ((item + ITEM_ORDER) as *mut u32).write_unaligned((keys.len() - place) as u32);
-                ((item + ITEM_LABEL) as *mut u32).write_unaligned(own_label(key));
-                ((item + ITEM_ABOUT) as *mut u32).write_unaligned(own_about(key));
-                ((item + ITEM_WORDS) as *mut u32).write_unaligned(0);
-                // Drawn as a list (one of so many), whatever the row it was modelled on is drawn as.
-                ((item + ITEM_CONTROL) as *mut u32).write_unaligned(LIST_CONTROL);
-                for note in ITEM_NOTES {
-                    ((item + note) as *mut u32).write_unaligned(0);
-                }
-                (item as *mut u64).write_unaligned(table.as_ptr() as u64);
-                ((item + ITEM_CHANGE) as *mut u64).write_unaligned(change.as_ptr() as u64);
-                own_fill(item);
-                let rows = u32_at(group + GROUP_ROWS);
-                ((items + u64::from(rows) * 8) as *mut u64).write_unaligned(item);
-                ((group + GROUP_ROWS) as *mut u32).write_unaligned(rows + 1);
-                made += 1;
-            }
-        }
-        if first(Said::Own) {
-            tracing::info!(page = format_args!("{page:#x}"), made, passed, number_class = class == NUMBER_TABLE, "title menu: F10's own rows are on the title's page");
-        }
-    }
-}
 
 /// The hash the title's names go by (Jenkins one-at-a-time over lower case).
 const fn joaat(text: &str) -> u32 {
@@ -800,26 +532,6 @@ const fn joaat(text: &str) -> u32 {
     hash = hash.wrapping_add(hash << 3);
     hash ^= hash >> 11;
     hash.wrapping_add(hash << 15)
-}
-
-/// Our names in the title's tables.
-const OUR_GROUP: u32 = joaat("larp_menu_group");
-const OUR_PAGE: u32 = joaat("larp_menu_page");
-const OUR_LABEL: u32 = joaat("larp_setting_first_person_label");
-const OUR_ABOUT: u32 = joaat("larp_setting_first_person_about");
-/// Our group after the title's own on a page (theirs are 0 to 4).
-const OUR_GROUP_ORDER: u32 = 1000;
-/// The setting the row changes.
-const KEY: &str = "first_person";
-
-/// The text of one of our hashes; `None` for any other.
-fn our_text(hash: u32) -> Option<&'static str> {
-    match hash {
-        OUR_GROUP | OUR_PAGE => Some("Larp"),
-        OUR_LABEL => Some(larp_core::i18n::lookup("setting.first_person.label").unwrap_or("First-person view")),
-        OUR_ABOUT => Some(larp_core::i18n::lookup("setting.first_person.about").unwrap_or("")),
-        _ => own_text(hash),
-    }
 }
 
 /// Our text for a label or help hash of one of the title's own rows
@@ -843,10 +555,6 @@ fn row_text(hash: u32) -> Option<&'static str> {
 /// What `LARP_TITLE_MENU` asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Want {
-    /// The row (on the title's Display page unless `page`).
-    row: bool,
-    /// A page of ours, with the row there.
-    page: bool,
     /// The title's own graphics page in its page list.
     graphics: bool,
     /// The rows of the pages made and the hashes of the texts asked, said.
@@ -857,7 +565,11 @@ struct Want {
     walk: bool,
     /// The walk changes no row and goes straight to the page's end.
     end: bool,
-    /// F10's own rows on the graphics page ([`OWN`]); with `graphics`.
+    /// The walk goes through visits of the settings instead ([`Visit`]): 1 [`NO_YES`], 2 [`BACK`].
+    visits: u8,
+    /// The walk goes through steps instead: 1 [`REDRAW`], 2 [`OWN_STEPS`].
+    steps: u8,
+    /// F10's own rows on the graphics page ([`rows`]); with `graphics`.
     ours: bool,
     /// And those on the title's UI, Camera and Controller pages.
     ours_all: bool,
@@ -867,13 +579,16 @@ fn want_of(value: Option<&str>) -> Want {
     let mut want = Want::default();
     for word in value.unwrap_or_default().split(',').map(str::trim) {
         match word {
-            "1" | "rows" | "on" => want.row = true,
-            "page" => (want.row, want.page) = (true, true),
             "graphics" => want.graphics = true,
             "log" => want.log = true,
             "late" => want.late = true,
             "walk" => want.walk = true,
             "end" => (want.walk, want.end) = (true, true),
+            "no-yes" => (want.graphics, want.ours, want.walk, want.visits) = (true, true, true, 1),
+            "redraw" => (want.graphics, want.ours, want.walk, want.steps) = (true, true, true, 1),
+            // (Asks for no page and no row of ours: whoever turned the page on did.)
+            "step" => (want.walk, want.steps) = (true, 2),
+            "back" => (want.graphics, want.ours, want.walk, want.visits) = (true, true, true, 2),
             "ours" => (want.graphics, want.ours) = (true, true),
             "ours-all" => (want.graphics, want.ours, want.ours_all) = (true, true, true),
             _ => {}
@@ -883,10 +598,8 @@ fn want_of(value: Option<&str>) -> Want {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static PAGE_MODE: AtomicBool = AtomicBool::new(false);
 static GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
 static LOG_MODE: AtomicBool = AtomicBool::new(false);
-static ROW_MODE: AtomicBool = AtomicBool::new(false);
 static LATE_MODE: AtomicBool = AtomicBool::new(false);
 static WALK_MODE: AtomicBool = AtomicBool::new(false);
 static LIST_IT: AtomicBool = AtomicBool::new(false);
@@ -899,45 +612,22 @@ static LAST_MENU: AtomicU64 = AtomicU64::new(0);
 static LAST_PAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WROTE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static AFTER_PAGES: AtomicUsize = AtomicUsize::new(0);
-/// Our switch row's tables: the title's, with our functions in three places.
-static OUR_TABLE: [AtomicUsize; SWITCH_FUNCTIONS] = [const { AtomicUsize::new(0) }; SWITCH_FUNCTIONS];
-static OUR_CHANGE_TABLE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-/// The same for the list rows of ours ([`OWN`]).
-static OWN_TABLE: [AtomicUsize; SWITCH_FUNCTIONS] = [const { AtomicUsize::new(0) }; SWITCH_FUNCTIONS];
-static OWN_CHANGE_TABLE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-/// And for rows of ours of the number class.
-static OWN_NUMBER_TABLE: [AtomicUsize; SWITCH_FUNCTIONS] = [const { AtomicUsize::new(0) }; SWITCH_FUNCTIONS];
-static OWN_NUMBER_CHANGE_TABLE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-/// Whether rows of ours may be made at all: not while the title's factory makes them (see `install`).
-const OWN_ROWS_READY: bool = false;
 static OWN_MODE: AtomicBool = AtomicBool::new(false);
 /// Rows of ours on the title's other pages too (`ours-all`).
 static OWN_ALL_MODE: AtomicBool = AtomicBool::new(false);
-/// The switch's and the number row's tables with "is it shown" answering no ([`not_shown`]):
-/// what a row of [`HIDDEN`] gets, since the title asks that function again whenever it
-/// draws the page (in a test run a row only marked not shown was drawn all the same).
-static HIDDEN_TABLES: [[AtomicUsize; ROW_FUNCTIONS]; 2] = [const { [const { AtomicUsize::new(0) }; ROW_FUNCTIONS] }; 2];
-/// A switch row seen on another page (page mode): the menu and what the row is bound to.
-static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
 /// Things said once.
 #[derive(Clone, Copy)]
 enum Said {
-    NoSwitch = 2,
-    OtherRow = 4,
-    Text = 8,
-    Changed = 16,
-    Page = 32,
-    NoGroup = 64,
-    Hidden = 128,
-    Own = 256,
+    Text = 1,
+    Page = 2,
+    Hidden = 4,
 }
 
 static SAID: AtomicU8 = AtomicU8::new(0);
 static PAGES_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ROW_TEXTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SCREENS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static ROWS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OWN_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn first(what: Said) -> bool {
     SAID.fetch_or(what as u8, Ordering::Relaxed) & what as u8 == 0
@@ -1014,7 +704,7 @@ unsafe fn u64_at(at: u64) -> u64 {
 /// Our texts as the title reads them (NUL at the end), made once for each
 /// hash and language and kept: the title may hold the pointer.
 fn c_text(hash: u32) -> Option<*const u8> {
-    Some(c_text_of(hash, our_text(hash)?))
+    Some(c_text_of(hash, own_text(hash)?))
 }
 
 fn c_text_of(hash: u32, text: &'static str) -> *const u8 {
@@ -1107,6 +797,7 @@ unsafe fn say_rows(base: usize, menu: u64, page: u32) {
                     state = ((item + ITEM_STATE) as *const u8).read(),
                     value = format_args!("{:016x} {:016x}", u64_at(item + 0x68), u64_at(item + 0x70)),
                     member = format_args!("{:#010x}", member_of(item)),
+                    field = format_args!("{:#x}", u64_at(item + ITEM_BOUND + 0x10).wrapping_sub(menu.wrapping_sub(MENU_COPY))),
                     "title menu: a row of the page"
                 );
             }
@@ -1135,7 +826,7 @@ unsafe extern "C" fn text_of_asked(regs: *mut Regs) {
     let (hash, flags, mut has) = unsafe {
         (u32_at(text + TEXT_HASH), ((text + TEXT_FLAGS) as *const u8).read(), u64_at(text + TEXT_TEXT) != 0)
     };
-    if flags & TEXT_OWN != 0 || our_text(hash).is_some() {
+    if flags & TEXT_OWN != 0 || own_text(hash).is_some() {
         return;
     }
     let base = BASE.load(Ordering::Acquire);
@@ -1204,7 +895,7 @@ unsafe extern "C" fn by_hash_answered(rax: u64, slot: *mut u64) {
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };
-    let ours = if rax == 0 { our_text(hash).or_else(|| row_text(hash)) } else { None };
+    let ours = if rax == 0 { own_text(hash).or_else(|| row_text(hash)) } else { None };
     if LOG_MODE.load(Ordering::Relaxed) {
         say_by_hash(hash, rax != 0, ours.is_some());
     }
@@ -1225,89 +916,6 @@ fn say_by_hash(hash: u32, found: bool, ours: bool) {
     let said = said.get_or_insert_with(Default::default);
     if said.len() < 1500 && said.insert(hash) {
         tracing::info!(hash = format_args!("{hash:#010x}"), found, ours, "title menu: a text is asked by hash");
-    }
-}
-
-/// The value the row shows: the settings file's.
-fn value() -> bool {
-    crate::settings::switch_on(KEY).unwrap_or(false)
-}
-
-/// Our row's "read the value": the title's own first (the ranges and what
-/// the row is bound to), then our value in its place.
-unsafe extern "system" fn switch_read(item: u64) {
-    let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the title's function for a row of its switch class, which ours is.
-    unsafe {
-        let read: unsafe extern "system" fn(u64) = std::mem::transmute(base + SWITCH_READ.1);
-        read(item);
-        let on = value();
-        ((item + SWITCH_OFF) as *mut u8).write(0);
-        ((item + SWITCH_ON) as *mut u8).write(1);
-        ((item + SWITCH_VALUE) as *mut u8).write(u8::from(on));
-        ((item + SWITCH_IS_ON) as *mut u8).write(u8::from(on));
-        ((item + SWITCH_CAN_BE_ON) as *mut u8).write(1);
-    }
-}
-
-/// Our row's "is it shown": always, and changeable.
-unsafe extern "system" fn switch_shown(item: u64) -> u8 {
-    // SAFETY: a row's state byte.
-    unsafe { ((item + ITEM_STATE) as *mut u8).write(0) };
-    1
-}
-
-/// Our row's "show": what every row shows, then our value under the
-/// switch's three names (the title's own would show the member's).
-unsafe extern "system" fn switch_show(item: u64, to: u64) {
-    let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the title's functions with a row and what it is shown to.
-    unsafe {
-        let item_show: unsafe extern "system" fn(u64, u64) = std::mem::transmute(base + ITEM_SHOW.rva);
-        let show_flag: unsafe extern "system" fn(u64, u8, u64, u32) = std::mem::transmute(base + SHOW_FLAG.rva);
-        item_show(item, to);
-        let on = u8::from(value());
-        show_flag(item + SWITCH_VALUE, on, to, NAME_VALUE);
-        show_flag(item + SWITCH_IS_ON, on, to, NAME_IS_ON);
-        show_flag(item + SWITCH_CAN_BE_ON, 1, to, NAME_CAN_BE_ON);
-    }
-}
-
-/// Our row's "the control changed the value" (`change` is the row's second
-/// interface, the value 8 bytes on): the setting changes as from F10. The
-/// title's own would write the member the row was modelled on.
-unsafe extern "system" fn switch_changed(change: u64) {
-    // SAFETY: the row's value byte.
-    let on = unsafe { ((change + 8) as *const u8).read() } != 0;
-    let done = std::panic::catch_unwind(|| crate::settings::set_switch(KEY, on)).unwrap_or(false);
-    if first(Said::Changed) || !done {
-        tracing::info!(key = KEY, on, done, "title menu: the row was changed in the title's menu");
-    }
-}
-
-/// The first switch row in the menu's groups.
-unsafe fn a_switch(base: usize, menu: u64) -> Option<u64> {
-    // SAFETY: the menu's live groups, each pointer checked as read.
-    unsafe {
-        let groups = u64_at(menu + MENU_GROUPS);
-        let count = u32_at(menu + MENU_GROUP_COUNT) as u64;
-        if !ptr_ok(groups) || count > 64 {
-            return None;
-        }
-        for g in 0..count {
-            let group = groups + g * GROUP_BYTES;
-            let (rows, items) = (u32_at(group + GROUP_ROWS) as u64, u64_at(group + GROUP_ITEMS));
-            if !ptr_ok(items) || rows > 512 {
-                continue;
-            }
-            for r in 0..rows {
-                let item = u64_at(items + r * 8);
-                if ptr_ok(item) && u64_at(item) == (base + SWITCH_TABLE) as u64 {
-                    return Some(item);
-                }
-            }
-        }
-        None
     }
 }
 
@@ -1351,6 +959,42 @@ unsafe extern "system" fn not_shown(item: u64) -> u8 {
     0
 }
 
+/// The table a row whose table is `class` gets to be hidden: the same functions but for the
+/// one the title asks whether it shows, since it asks again whenever it draws the page (in a test
+/// run a row only marked not shown was drawn all the same). One for each class, kept.
+unsafe fn hidden_table(class: u64) -> Option<u64> {
+    static KEPT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = kept.get_or_insert_with(HashMap::new);
+    if let Some(&ours) = kept.get(&class) {
+        return Some(ours);
+    }
+    if kept.values().any(|&ours| ours == class) {
+        return Some(class);
+    }
+    if !readable(class, ROW_FUNCTIONS * 8) {
+        return None;
+    }
+    // SAFETY: readable just now; a row's table has that many functions.
+    let mut table: [u64; ROW_FUNCTIONS] = std::array::from_fn(|i| unsafe { u64_at(class + i as u64 * 8) });
+    table[SWITCH_SHOWN.0] = not_shown as *const () as u64;
+    let ours = Box::leak(Box::new(table)).as_ptr() as u64;
+    kept.insert(class, ours);
+    Some(ours)
+}
+
+/// The name of an unlabelled row's field ([`UNLABELLED`]'s key), by its place in the menu's
+/// copy of the block (what the row's third bound word points at), else by its member's hash.
+unsafe fn unlabelled_key(menu: u64, item: u64) -> Option<&'static str> {
+    // SAFETY: a live row of the menu.
+    let (field, member) = unsafe { (u64_at(item + ITEM_BOUND + 0x10).wrapping_sub(menu.wrapping_sub(MENU_COPY)), member_of(item)) };
+    let by_place = larp_game::settings::SETTINGS
+        .iter()
+        .find(|s| matches!(s.target, larp_game::settings::Target::Field { at, .. } if at as u64 == field))
+        .and_then(|s| UNLABELLED.iter().find(|u| u.1 == s.key));
+    by_place.or_else(|| UNLABELLED.iter().find(|u| u.0 == member)).map(|u| u.1)
+}
+
 /// What [`tidy_rows`] did to the graphics page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tidied {
@@ -1359,6 +1003,8 @@ struct Tidied {
     named: u32,
     headings: u32,
     bar: u32,
+    /// Rows nobody has a name for, not shown.
+    nameless: u32,
 }
 
 /// The title's graphics page, just made and not yet sorted: the rows of
@@ -1370,19 +1016,23 @@ unsafe fn tidy_rows(menu: u64) -> Tidied {
     // SAFETY: live rows and groups of the page just walked, on the thread that made them.
     unsafe {
         each_row(menu, |item| {
+            if u32_at(item + ITEM_LABEL) == 0
+                && let Some(key) = unlabelled_key(menu, item)
+            {
+                ((item + ITEM_LABEL) as *mut u32).write_unaligned(unlabelled_label(key));
+                did.named += 1;
+            }
             let label = u32_at(item + ITEM_LABEL);
-            if HIDDEN.contains(&label) {
-                let base = BASE.load(Ordering::Acquire) as u64;
+            // No row without a name reaches the page.
+            let nameless = row_text(label).is_none_or(str::is_empty);
+            if nameless || HIDDEN.contains(&label) {
                 // The row keeps its class's functions but for the one the title asks whether it shows.
-                let class = [SWITCH_TABLE, NUMBER_TABLE].iter().position(|&c| u64_at(item) == base + c as u64);
-                let hidden = HIDDEN_TABLES.iter().position(|h| u64_at(item) == h.as_ptr() as u64);
-                if let Some(class) = class.filter(|_| base != 0) {
-                    (item as *mut u64).write_unaligned(HIDDEN_TABLES[class].as_ptr() as u64);
+                if let Some(table) = hidden_table(u64_at(item)) {
+                    (item as *mut u64).write_unaligned(table);
                 }
-                if class.is_some() || hidden.is_some() || base == 0 {
-                    ((item + ITEM_STATE) as *mut u8).write(2);
-                    did.hidden += 1;
-                }
+                ((item + ITEM_STATE) as *mut u8).write(2);
+                if HIDDEN.contains(&label) { did.hidden += 1 } else { did.nameless += 1 }
+                return true;
             }
             if let Some(&(_, max)) = RANGES.iter().find(|r| r.0 == label) {
                 // Only a row that has no range, and whose value fits ours.
@@ -1394,13 +1044,6 @@ unsafe fn tidy_rows(menu: u64) -> Tidied {
             if label == BAR_LIST && u32_at(item + ITEM_CONTROL) != LIST_CONTROL {
                 ((item + ITEM_CONTROL) as *mut u32).write_unaligned(LIST_CONTROL);
                 did.bar += 1;
-            }
-            if label == 0 {
-                let member = member_of(item);
-                if let Some(&(_, key, _)) = UNLABELLED.iter().find(|u| u.0 == member) {
-                    ((item + ITEM_LABEL) as *mut u32).write_unaligned(unlabelled_label(key));
-                    did.named += 1;
-                }
             }
             true
         });
@@ -1440,63 +1083,29 @@ unsafe fn place_of(menu: u64, label: u32) -> (Option<u32>, u32, Option<u8>) {
     (place, shown, value)
 }
 
-/// The rows that show in the menu's other groups than `ours`: how many
-/// rows lie before ours on the page (our group is its last).
-unsafe fn shown_rows(menu: u64, ours: u64) -> u32 {
-    // SAFETY: the menu's live groups, each pointer checked as read.
-    unsafe {
-        let groups = u64_at(menu + MENU_GROUPS);
-        let count = u32_at(menu + MENU_GROUP_COUNT) as u64;
-        if !ptr_ok(groups) || count > 64 {
-            return 0;
-        }
-        let mut shown = 0;
-        for g in 0..count {
-            let group = groups + g * GROUP_BYTES;
-            let (rows, items) = (u32_at(group + GROUP_ROWS) as u64, u64_at(group + GROUP_ITEMS));
-            if group == ours || !ptr_ok(items) || rows > 512 {
-                continue;
-            }
-            for r in 0..rows {
-                let item = u64_at(items + r * 8);
-                if ptr_ok(item) && ((item + ITEM_STATE) as *const u8).read() != 2 {
-                    shown += 1;
-                }
-            }
-        }
-        shown
-    }
-}
-
-/// Gives a row back to the title's pool.
-unsafe fn drop_row(item: u64) {
-    // SAFETY: a row the factory has just made, in no group; its first
-    // function frees it when asked to (`edx` 1).
-    unsafe {
-        let drop: unsafe extern "system" fn(u64, u32) -> u64 = std::mem::transmute(u64_at(u64_at(item)));
-        drop(item, 1);
-    }
-}
-
-/// Our row into the page the menu has just walked, if it is the one.
-unsafe fn add_row(menu: u64) {
+/// The page the menu has just walked, not yet sorted: said, the graphics page tidied, and
+/// F10's own rows put on it.
+unsafe fn page_made(menu: u64) {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(menu) {
         return;
     }
-    let page_mode = PAGE_MODE.load(Ordering::Relaxed);
     // SAFETY: the menu the title is making a page of; pointers checked as
     // read; every function called was compared at install.
     unsafe {
         let page = u32_at(menu + MENU_PAGE);
         LAST_PAGE.store(page, Ordering::Relaxed);
-        let switch = a_switch(base, menu);
         // The first pages made are said, so that a log shows where the player was.
         if PAGES_SAID.fetch_add(1, Ordering::Relaxed) < 24 {
+            let mut rows = 0;
+            each_row(menu, |_| {
+                rows += 1;
+                true
+            });
             tracing::info!(
                 page = format_args!("{page:#x}"),
                 groups = u32_at(menu + MENU_GROUP_COUNT),
-                has_switch = switch.is_some(),
+                rows,
                 "title menu: the title has made a settings page"
             );
         }
@@ -1509,94 +1118,13 @@ unsafe fn add_row(menu: u64) {
             if first(Said::Hidden) {
                 tracing::info!(?did, "title menu: the graphics page is tidied (rows that cannot work here not shown, ranges, names, headings' order)");
             }
-
         }
-        if OWN_MODE.load(Ordering::Relaxed) {
-            add_own_rows(base, menu, page);
-        }
-        if !ROW_MODE.load(Ordering::Relaxed) {
-            return;
-        }
-        if page_mode && page != OUR_PAGE {
-            if let Some(switch) = switch {
-                SEEN[0].store(menu, Ordering::Relaxed);
-                for i in 0..3 {
-                    SEEN[i + 1].store(u64_at(switch + ITEM_BOUND + i as u64 * 8), Ordering::Relaxed);
-                }
-            }
-            return;
-        }
-        if page != if page_mode { OUR_PAGE } else { DISPLAY_PAGE } {
-            return;
-        }
-        let bound: [u64; 3] = match switch {
-            Some(switch) => std::array::from_fn(|i| u64_at(switch + ITEM_BOUND + i as u64 * 8)),
-            None if page_mode && SEEN[0].load(Ordering::Relaxed) == menu => {
-                std::array::from_fn(|i| SEEN[i + 1].load(Ordering::Relaxed))
-            }
-            None => {
-                if first(Said::NoSwitch) {
-                    tracing::warn!(
-                        page = format_args!("{page:#x}"),
-                        "title menu: no switch row to model ours on; the title's page is as it was"
-                    );
-                }
-                return;
-            }
-        };
-        let factory: unsafe extern "system" fn(*const [u64; 3]) -> u64 = std::mem::transmute(base + ITEM_FACTORY.rva);
-        let item = factory(&bound);
-        if !ptr_ok(item) {
-            return;
-        }
-        if u64_at(item) != (base + SWITCH_TABLE) as u64 {
-            if first(Said::OtherRow) {
-                tracing::warn!("title menu: the title made another kind of row; given back, the page is as it was");
-            }
-            drop_row(item);
-            return;
-        }
-        let group_of: unsafe extern "system" fn(u64, *const [u32; 2]) -> u64 = std::mem::transmute(base + GROUP_OF.rva);
-        let group = group_of(menu, &[OUR_GROUP, OUR_GROUP_ORDER]);
-        let mut items = if ptr_ok(group) { u64_at(group + GROUP_ITEMS) } else { 0 };
-        if ptr_ok(group) {
-            let (room, rows) = (u32_at(group + GROUP_ROOM), u32_at(group + GROUP_ROWS));
-            if rows >= room {
-                let grow: unsafe extern "system" fn(u64, u32) = std::mem::transmute(base + GROW.rva);
-                grow(group, room + (room / 2).max(1));
-                items = u64_at(group + GROUP_ITEMS);
-            }
-        }
-        if !ptr_ok(group) || !ptr_ok(items) || u32_at(group + GROUP_ROWS) >= u32_at(group + GROUP_ROOM) {
-            if first(Said::NoGroup) {
-                tracing::warn!("title menu: no group for our row; given back, the page is as it was");
-            }
-            drop_row(item);
-            return;
-        }
-        // The row is ours from here: our texts, none of the notes of the
-        // member it was modelled on, our functions.
-        ((item + ITEM_ORDER) as *mut u32).write_unaligned(0);
-        ((item + ITEM_LABEL) as *mut u32).write_unaligned(OUR_LABEL);
-        ((item + ITEM_ABOUT) as *mut u32).write_unaligned(OUR_ABOUT);
-        for note in ITEM_NOTES {
-            ((item + note) as *mut u32).write_unaligned(0);
-        }
-        (item as *mut u64).write_unaligned(OUR_TABLE.as_ptr() as u64);
-        ((item + ITEM_CHANGE) as *mut u64).write_unaligned(OUR_CHANGE_TABLE.as_ptr() as u64);
-        switch_read(item);
-        switch_shown(item);
-        let rows = u32_at(group + GROUP_ROWS);
-        ((items + u64::from(rows) * 8) as *mut u64).write_unaligned(item);
-        ((group + GROUP_ROWS) as *mut u32).write_unaligned(rows + 1);
-        if ROWS_SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
-                page = format_args!("{page:#x}"),
-                key = KEY,
-                on = value(),
-                shown_before = shown_rows(menu, group),
-                "title menu: our row is on the title's page, the last of its last group"
-            );
+        if OWN_MODE.load(Ordering::Relaxed)
+            && rows::has_rows(page, OWN_ALL_MODE.load(Ordering::Relaxed))
+            && let Some(made) = rows::add(menu, page)
+            && OWN_SAID.fetch_add(1, Ordering::Relaxed) < 12
+        {
+            tracing::info!(page = format_args!("{page:#x}"), ?made, "title menu: F10's own rows are on the title's page");
         }
     }
 }
@@ -1607,7 +1135,7 @@ unsafe extern "C" fn page_walked(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let menu = unsafe { (*regs).rcx };
     // SAFETY: the menu, on the thread that makes its page.
-    let _ = std::panic::catch_unwind(|| unsafe { add_row(menu) });
+    let _ = std::panic::catch_unwind(|| unsafe { page_made(menu) });
 }
 
 thread_local! {
@@ -1618,16 +1146,130 @@ thread_local! {
 /// The settings screen is entered (the menu registers its pages): said,
 /// so that a log shows when the player was there.
 unsafe extern "C" fn screen_entered(_regs: *mut Regs) {
+    // (A row's write of an earlier visit that no apply took is forgotten.)
+    crate::settings::title_screen_entered();
+    rows::entered();
     if SCREENS_SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!("title menu: the title's settings screen is entered");
     }
 }
 
+/// The title's menu has written the field at `at` of its copy of the block: the settings
+/// follow that field when the title gives the copy to the game (`settings::applying`).
+fn field_written(at: u64) {
+    let copy = LAST_MENU.load(Ordering::Relaxed).wrapping_sub(MENU_COPY);
+    if let Ok(field) = usize::try_from(at.wrapping_sub(copy))
+        && field < larp_game::settings::BLOCK_SIZE
+    {
+        // SAFETY: the menu's copy, whose field was just written (the address lies in it).
+        unsafe { crate::settings::title_row_wrote(field, copy as *const u8) };
+    }
+}
+
+/// Where "Restore all" calls [`RESTORE`] from (the instruction after the call); the other
+/// caller is "Restore default" of one row.
+const RESTORE_ALL_FROM: usize = 0x23a_7001;
+static AFTER_RESTORE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// The returns taken from the restore of a row of the title's, and the field's address.
+    static RESTORES: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// "Restore default" or "Restore all" is about to put a row's member back (`rcx` what the row
+/// is bound to): a row of ours puts our setting back; a row of the title's has its field
+/// noted once the title has written it ([`restored`]).
+unsafe extern "C" fn restoring(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers and stack return slot; the title's three words of a row.
+    unsafe {
+        let regs = &mut *regs;
+        let all = regs.ret == (BASE.load(Ordering::Acquire) + RESTORE_ALL_FROM) as u64;
+        if ptr_ok(regs.rcx) && !rows::restoring(regs.rcx, all) {
+            let field = u64_at(regs.rcx + 0x10);
+            RESTORES.with(|r| r.borrow_mut().push((regs.ret, field)));
+            regs.ret = AFTER_RESTORE.load(Ordering::Relaxed) as u64;
+        }
+    }
+}
+
+static CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn screen_closed(_regs: *mut Regs) {
+    if CLOSED.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!("title menu: the title's settings screen closes");
+    }
+}
+
+unsafe extern "C" fn not_saved(_regs: *mut Regs) {
+    tracing::info!("title menu: the settings are not saved (No)");
+    let _ = std::panic::catch_unwind(rows::refused);
+}
+
+/// `walk`: the rows by label, each with the way to it on the screen when it was drawn last.
+static DRAWN: Mutex<Vec<(u32, Vec<u32>)>> = Mutex::new(Vec::new());
+
+/// `walk`: how many of a row's shown places after a row's write are still to be said.
+static SHOWS_TO_SAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `walk`: after a row's write, which row the title shows again, and whether its place on the
+/// screen is told a new value (in a test run a row of the title's changed and its number stood
+/// still). `rcx` the row's field, `edx` the value, `r9` the name.
+unsafe extern "C" fn number_shown(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers; a row's own field.
+    unsafe {
+        let r = &*regs;
+        if r.r9 as u32 != NAME_IS_ON || !ptr_ok(r.rcx) || !ptr_ok(r.r8) {
+            return;
+        }
+        let item = r.rcx - LIST_PLACE;
+        let label = u32_at(item + ITEM_LABEL);
+        // The way to the row on the screen (`r8`: its numbers and how many), as it was drawn last
+        // and as it is shown now: what listens for a new value listens there.
+        let (at, count) = (u64_at(r.r8), u64_at(r.r8 + 8));
+        let way: Vec<u32> = if ptr_ok(at) && count <= 48 { (0..count).map(|i| u32_at(at + i * 4)).collect() } else { Vec::new() };
+        let Ok(mut drawn) = DRAWN.try_lock() else { return };
+        let before = drawn.iter().position(|d| d.0 == label);
+        if SHOWS_TO_SAY.load(Ordering::Relaxed) == 0 {
+            match before {
+                Some(i) => drawn[i].1 = way,
+                None => drawn.push((label, way)),
+            }
+            return;
+        }
+        SHOWS_TO_SAY.fetch_sub(1, Ordering::Relaxed);
+        tracing::info!(
+            label = format_args!("{label:#010x}"),
+            as_drawn = before.is_some_and(|i| drawn[i].1 == way),
+            ?way,
+            on_screen = u32_at(r.rcx),
+            now = r.rdx as u32,
+            "title menu: a row is shown after a write"
+        );
+    }
+}
+
+/// A row of the title's is back at its default.
+unsafe extern "C" fn restored(_rax: u64, slot: *mut u64) {
+    let Some((ret, field)) = RESTORES.with(|r| r.borrow_mut().pop()) else {
+        crate::hook_return_lost("the title menu's restore hook");
+    };
+    // SAFETY: the after stub's return-address slot on the stack.
+    unsafe { *slot = ret };
+    field_written(field);
+}
+
 /// A row of the title's has written its member in the menu's copy of the
 /// block (the player, or a run's press, changed a value in the title's menu).
-unsafe extern "C" fn row_wrote(_regs: *mut Regs) {
-    // The settings follow a value changed in the title's menu (`settings::applying`).
-    crate::settings::title_row_wrote();
+unsafe extern "C" fn row_wrote(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers; `rcx` is the address of the value written.
+    let at = unsafe { (*regs).rcx };
+    if WALK_MODE.load(Ordering::Relaxed) {
+        SHOWS_TO_SAY.store(4, Ordering::Relaxed);
+    }
+    if rows::is_ours(at) {
+        // (A row of ours tells the menu so too; its setting is F10's, and has the value already.)
+        return;
+    }
+    field_written(at);
     if WROTE.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!("title menu: a row of the title's wrote its member (a value was changed in the title's menu)");
     }
@@ -1693,23 +1335,12 @@ unsafe extern "C" fn pages_registered(_rax: u64, slot: *mut u64) {
         tracing::info!("title menu: the page list is left as it is at the first entry (late)");
         return;
     }
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the title's own registration with the menu it has just
-        // registered its pages with, as it calls it for its Display page.
-        unsafe {
-            let add: unsafe extern "system" fn(u64, *const u32, u32, u32, u32) =
-                std::mem::transmute(base + ADD_PAGE.rva);
-            if GRAPHICS_MODE.load(Ordering::Relaxed) && !BEFORE_UI.load(Ordering::Relaxed) {
-                add_graphics_page(menu);
-            }
-            if PAGE_MODE.load(Ordering::Relaxed) {
-                add(menu, &OUR_PAGE, OUR_PAGE, DISPLAY_KIND, PAGE_STYLE);
-            }
-        }
-    });
+    if GRAPHICS_MODE.load(Ordering::Relaxed) && !BEFORE_UI.load(Ordering::Relaxed) {
+        // SAFETY: the title's own registration with the menu it has just registered its pages with.
+        let _ = std::panic::catch_unwind(|| unsafe { add_graphics_page(menu) });
+    }
     if first(Said::Page) {
         tracing::info!(
-            ours = PAGE_MODE.load(Ordering::Relaxed),
             graphics = GRAPHICS_MODE.load(Ordering::Relaxed),
             after_display = BEFORE_UI.load(Ordering::Relaxed),
             "title menu: the title's page list has more pages"
@@ -1747,6 +1378,15 @@ struct Seen {
     target: Option<u32>,
     rows: u32,
     value: Option<u8>,
+    /// How often the settings screen was closed.
+    closed: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Now {
+    Next,
+    Rested,
+    Pressed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1760,11 +1400,23 @@ enum Phase {
     /// In the settings as the title lists them (`late`): pictured, left, entered again.
     AsIs,
     Reenter,
+    /// Pressed to enter again: on only once the title says its screen is entered.
+    Back { waits: u32 },
     /// Along the tabs to the graphics page.
     Tabs { moves: u32 },
     /// Down the graphics page's rows, the marker on row `at`; `step` 0 down,
     /// 1 to 7 the change of the one row and its change back.
     Rows { at: u32, step: u8 },
+    /// `redraw`, `step`: the marker is on row `at`, step `step` of them is next, or its rest is over,
+    /// or its button was pressed.
+    Redraw { at: u32, step: usize, now: Now },
+    /// A visit's rows are changed: out (B); then the title closes the screen, or asks whether to
+    /// save and gets the visit's answer, and closes it.
+    Leave,
+    Asked { waits: u32 },
+    Closing { waits: u32 },
+    /// Outside: what F10 shows is said; then the next visit, or the end.
+    Left,
     Last(&'static str),
     Done,
 }
@@ -1816,11 +1468,19 @@ struct Walk {
     by: Option<Press>,
     /// How many of [`CHANGES`] are behind (changed and changed back, or given up).
     done: usize,
+    /// The visits to make, the one being made, and how many of its rows are changed.
+    visits: &'static [Visit],
+    visit: usize,
+    changed: usize,
+    /// Closings of the settings screen when the walk went out of it.
+    closed: u32,
+    /// The walk goes through these steps.
+    steps: &'static [Step],
 }
 
 impl Walk {
     const fn new(late: bool) -> Self {
-        Self { phase: Phase::Start, late, screens: 0, last: None, wrote: 0, value: None, by: None, done: 0 }
+        Self { phase: Phase::Start, late, screens: 0, last: None, wrote: 0, value: None, by: None, done: 0, visits: &[], visit: 0, changed: 0, closed: 0, steps: &[] }
     }
 
     fn press(&mut self, press: Press, wait_ms: u64, picture: Option<&'static str>) -> Act {
@@ -1894,12 +1554,22 @@ impl Walk {
                 Act { list_it: true, ..self.press(Press::B, 600, Some("the title's settings as they are")) }
             }
             Phase::Reenter => {
-                self.phase = Phase::Tabs { moves: 0 };
-                self.press(Press::A, 1100, None)
+                self.screens = seen.screens;
+                self.phase = Phase::Back { waits: 0 };
+                self.press(Press::A, 600, None)
+            }
+            Phase::Back { waits } => {
+                if seen.screens > self.screens {
+                    self.phase = Phase::Tabs { moves: 0 };
+                    return Act { wait_ms: 700, ..Act::default() };
+                }
+                // Not in the settings (yet): no press goes anywhere else.
+                self.phase = if waits < 10 { Phase::Back { waits: waits + 1 } } else { Phase::Last("the settings were not entered again: no more presses") };
+                Act { wait_ms: 300, ..Act::default() }
             }
             Phase::Tabs { moves } => {
                 if seen.page == GRAPHICS_PAGE {
-                    self.phase = Phase::Rows { at: 0, step: 0 };
+                    self.phase = if !self.steps.is_empty() { Phase::Redraw { at: 0, step: 0, now: Now::Next } } else { Phase::Rows { at: 0, step: 0 } };
                     return Act { wait_ms: 900, ..Act::default() };
                 }
                 if moves >= 10 {
@@ -1916,6 +1586,34 @@ impl Walk {
                     return Act::default();
                 }
                 match step {
+                    0 if self.visit < self.visits.len() && seen.target == Some(at) => {
+                        if self.changed == 0 && age_s >= LAST_VISIT_S {
+                            self.phase = Phase::Last("no time left for this visit: nothing changed on it");
+                            return Act { say: true, ..Act::default() };
+                        }
+                        (self.wrote, self.value) = (seen.wrote, seen.value);
+                        self.phase = Phase::Rows { at, step: 8 };
+                        Act { say: true, ..self.press(self.visits[self.visit].changes[self.changed].1, 500, Some("the row to change, before")) }
+                    }
+                    8 if seen.wrote > self.wrote && seen.value != self.value => {
+                        self.changed += 1;
+                        self.phase = if self.changed == self.visits[self.visit].changes.len() { Phase::Leave } else { Phase::Rows { at, step: 0 } };
+                        Act { picture: Some("the row, changed"), wait_ms: 300, ..Act::default() }
+                    }
+                    8 if seen.wrote > self.wrote => {
+                        // Another row than the one meant wrote: the opposite press puts it back, and no more.
+                        let back = match self.last {
+                            Some(Press::Right) => Press::Left,
+                            _ => Press::Right,
+                        };
+                        self.phase = Phase::Last("another row than the one meant wrote a value: put back, no more presses");
+                        self.press(back, 900, Some("a row that was not meant changed"))
+                    }
+                    8 => {
+                        self.phase = Phase::Last("the row did not change: no more presses");
+                        Act { say: true, ..Act::default() }
+                    }
+                    // (A visit's rows are never passed by: the page's end without them ends the walk.)
                     0 if self.done < CHANGES.len() && seen.target == Some(at) && age_s >= LAST_CHANGE_S => {
                         self.done += 1;
                         Act { picture: Some("no time left to change the row and change it back: it is left alone"), ..Act::default() }
@@ -1994,6 +1692,84 @@ impl Walk {
                     }
                 }
             }
+            Phase::Redraw { at, step, now } => {
+                if seen.page != GRAPHICS_PAGE {
+                    self.phase = Phase::Last("another page was made under the walk: no more presses");
+                    return Act::default();
+                }
+                let Some(next) = self.steps.get(step) else {
+                    self.phase = Phase::Last("every step is done");
+                    return Act::default();
+                };
+                if now == Now::Pressed {
+                    self.phase = if seen.wrote > self.wrote && seen.value != self.value {
+                        Phase::Redraw { at, step: step + 1, now: Now::Next }
+                    } else {
+                        Phase::Last(if seen.wrote > self.wrote { "another row than the one meant wrote: no more presses" } else { "the row did not change: no more presses" })
+                    };
+                    // (The picture on its own, and time for it, before any other press.)
+                    return Act { picture: Some(next.what), say: true, wait_ms: 350, ..Act::default() };
+                }
+                match seen.target {
+                    // A change is begun only with time for its way back; a way back always.
+                    _ if next.begins && age_s >= LAST_REDRAW_S => {
+                        self.phase = Phase::Last("no time left for the next row");
+                        Act::default()
+                    }
+                    Some(target) if target == at && now == Now::Next && next.rest_ms > 0 => {
+                        self.phase = Phase::Redraw { at, step, now: Now::Rested };
+                        Act { wait_ms: next.rest_ms, ..Act::default() }
+                    }
+                    Some(target) if target == at => {
+                        (self.wrote, self.value) = (seen.wrote, seen.value);
+                        self.phase = Phase::Redraw { at, step, now: Now::Pressed };
+                        self.press(next.press, 600, None)
+                    }
+                    Some(target) => {
+                        let (press, at) = if target > at { (Press::Down, at + 1) } else { (Press::Up, at - 1) };
+                        self.phase = Phase::Redraw { at, step, now: Now::Next };
+                        Act { hold_ms: 70, ..self.press(press, 70, None) }
+                    }
+                    None => {
+                        self.phase = Phase::Last("the row is not on the page: no more presses");
+                        Act::default()
+                    }
+                }
+            }
+            Phase::Leave => {
+                self.closed = seen.closed;
+                self.phase = Phase::Asked { waits: 0 };
+                self.press(Press::B, 1300, None)
+            }
+            Phase::Asked { waits } => {
+                if seen.closed > self.closed {
+                    self.phase = Phase::Left;
+                    return Act { picture: Some("the title did not ask, the settings are closed"), wait_ms: 1800, ..Act::default() };
+                }
+                if waits < 3 {
+                    self.phase = Phase::Asked { waits: waits + 1 };
+                    return Act { wait_ms: 300, ..Act::default() };
+                }
+                // Still open: its question "Save settings?" (A yes, B no).
+                self.phase = Phase::Closing { waits: 0 };
+                let answer = if self.visits.get(self.visit).is_some_and(|v| v.yes) { Press::A } else { Press::B };
+                self.press(answer, 300, Some("the title's question"))
+            }
+            Phase::Closing { waits } => {
+                if seen.closed > self.closed {
+                    self.phase = Phase::Left;
+                    // (The pause menu takes a press only when it is back: in a test run, under 2 s.)
+                    return Act { wait_ms: 1800, ..Act::default() };
+                }
+                self.phase = if waits < 20 { Phase::Closing { waits: waits + 1 } } else { Phase::Last("the settings did not close: no more presses") };
+                Act { wait_ms: 200, ..Act::default() }
+            }
+            Phase::Left => {
+                self.visit += 1;
+                self.changed = 0;
+                self.phase = if self.visit < self.visits.len() { Phase::Reenter } else { Phase::Last("the last visit is over") };
+                Act { picture: Some("the settings left"), say: true, wait_ms: 200, ..Act::default() }
+            }
             Phase::Last(what) => {
                 self.phase = Phase::Done;
                 Act { picture: Some(what), ..Act::default() }
@@ -2048,6 +1824,8 @@ pub fn walk(age: std::time::Duration) -> Option<Press> {
         held: Option<Press>,
         until: Instant,
         next: Instant,
+        /// The title's pictures so far, and when the last one came.
+        shown: (u64, Instant),
     }
     static HANDS: Mutex<Option<Hands>> = Mutex::new(None);
     if !WALK_MODE.load(Ordering::Relaxed) {
@@ -2060,13 +1838,22 @@ pub fn walk(age: std::time::Duration) -> Option<Press> {
         if END_MODE.load(Ordering::Relaxed) {
             walk.done = CHANGES.len();
         }
-        Hands { walk, held: None, until: now, next: now }
+        walk.visits = visits();
+        walk.steps = steps();
+        if !walk.visits.is_empty() || !walk.steps.is_empty() {
+            walk.done = CHANGES.len();
+        }
+        Hands { walk, held: None, until: now, next: now, shown: (0, now) }
     });
+    let pictures = larp_gpu::queue::presented();
+    if hands.shown.0 != pictures {
+        hands.shown = (pictures, now);
+    }
     if hands.held.is_some() && now < hands.until {
         return hands.held;
     }
     hands.held = None;
-    if now < hands.next {
+    if now < hands.next || (now.duration_since(hands.shown.1) > STILL && age.as_secs_f32() < LAST_PRESS_S) {
         return None;
     }
     if hands.walk.phase == Phase::Start && !larp_gpu::route::world_since().is_some_and(|w| now >= w + Duration::from_secs(3)) {
@@ -2076,8 +1863,13 @@ pub fn walk(age: std::time::Duration) -> Option<Press> {
     let (target, rows, value) = match hands.walk.phase {
         // SAFETY: the menu whose page was made last, read between the walk's presses.
         // (A label no row has, once every change is behind: the rows are still counted.)
+        Phase::Redraw { step, .. } if page == GRAPHICS_PAGE => unsafe {
+            place_of(LAST_MENU.load(Ordering::Relaxed), hands.walk.steps.get(step).map_or(u32::MAX, |s| row_label(s.key)))
+        },
+        // SAFETY: as above.
         Phase::Rows { .. } if page == GRAPHICS_PAGE => unsafe {
-            place_of(LAST_MENU.load(Ordering::Relaxed), changes().get(hands.walk.done).map_or(u32::MAX, |c| c.0))
+            let next = hands.walk.visits.get(hands.walk.visit).and_then(|v| v.changes.get(hands.walk.changed)).map(|c| row_label(c.0));
+            place_of(LAST_MENU.load(Ordering::Relaxed), next.or(changes().get(hands.walk.done).map(|c| c.0)).unwrap_or(u32::MAX))
         },
         _ => (None, 0, None),
     };
@@ -2092,9 +1884,16 @@ pub fn walk(age: std::time::Duration) -> Option<Press> {
         target,
         rows,
         value,
+        closed: CLOSED.load(Ordering::Relaxed),
     };
     let age_s = age.as_secs_f32();
-    let key = changes()[hands.walk.done.min(CHANGES.len() - 1)].1;
+    let keys: Vec<&str> = if let Phase::Redraw { step, .. } = hands.walk.phase {
+        hands.walk.steps.get(step).map(|s| s.key).into_iter().collect()
+    } else if hands.walk.visits.is_empty() {
+        vec![changes()[hands.walk.done.min(CHANGES.len() - 1)].1]
+    } else {
+        BOTH.iter().map(|c| c.0).collect()
+    };
     let act = hands.walk.next(seen, age_s);
     if let Some(what) = act.picture {
         picture(what, age_s);
@@ -2105,7 +1904,7 @@ pub fn walk(age: std::time::Duration) -> Option<Press> {
     if act.list_it {
         LIST_IT.store(true, Ordering::Relaxed);
     }
-    if act.say {
+    for key in keys.iter().filter(|_| act.say) {
         tracing::info!(
             key,
             f10_shows = crate::settings::shown_in_f10(key).as_deref().unwrap_or("?"),
@@ -2137,7 +1936,7 @@ fn differs(image: &[u8], base: usize) -> Option<String> {
         return Some(format!("{} is neither the code expected at {:#x} nor another hook's jump", COUNT_ROWS.name, COUNT_ROWS.rva));
     }
     for place in
-        [TEXT_OF, TEXT_FIND, TEXT_RESOLVE, TEXT_BY_HASH, REGISTER_PAGES, ROW_WROTE, ITEM_FACTORY, GROUP_OF, GROW, SHOW_FLAG, SHOW_NUMBER, ITEM_SHOW, ADD_PAGE]
+        [TEXT_OF, TEXT_FIND, TEXT_RESOLVE, TEXT_BY_HASH, REGISTER_PAGES, ROW_WROTE, RESTORE, CLOSE, REVERT, GROUP_OF, GROW, SHOW_FLAG, SHOW_NUMBER, ADD_PAGE]
     {
         if bytes(place.rva, place.starts.len()) != Some(place.starts) {
             return Some(format!("{} is not the code expected at {:#x}", place.name, place.rva));
@@ -2160,7 +1959,7 @@ fn differs(image: &[u8], base: usize) -> Option<String> {
     }
     if !slot(NUMBER_TABLE, NUMBER_READ)
         || !slot(NUMBER_TABLE, NUMBER_SHOW)
-        || !slot(NUMBER_CHANGE_TABLE, LIST_CHANGE_DROP)
+        || !slot(NUMBER_CHANGE_TABLE, SWITCH_CHANGE_DROP)
         || !slot(NUMBER_CHANGE_TABLE, NUMBER_CHANGE_WRITE)
     {
         return Some("the number row's read, show or change function is not where expected".to_owned());
@@ -2168,15 +1967,9 @@ fn differs(image: &[u8], base: usize) -> Option<String> {
     if !slot(NUMBER_TABLE, SWITCH_DROP) || !slot(NUMBER_TABLE, SWITCH_SHOWN) {
         return Some("the number row's functions are not where expected".to_owned());
     }
-    for place in [SWITCH_DROP, LIST_READ, LIST_SHOWN, LIST_SHOW] {
-        if !slot(LIST_TABLE, place) {
-            return Some(format!("the list row's function {} is not at {:#x}", place.0, place.1));
-        }
-    }
-    for place in [LIST_CHANGE_DROP, LIST_CHANGE_WRITE] {
-        if !slot(LIST_CHANGE_TABLE, place) {
-            return Some(format!("the list row's change function {} is not at {:#x}", place.0, place.1));
-        }
+    // (A row's second and third table, whose first functions give it back too.)
+    if !slot(rows::TEXT_TABLE, rows::TEXT_DROP) || !slot(rows::NOTE_TABLE, rows::NOTE_DROP) {
+        return Some("a row's second or third table is not where expected".to_owned());
     }
     None
 }
@@ -2188,10 +1981,17 @@ fn differs(image: &[u8], base: usize) -> Option<String> {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let want = want_of(std::env::var("LARP_TITLE_MENU").ok().as_deref());
-    if !cfg!(windows) || !(want.row || want.graphics) || BASE.load(Ordering::Acquire) != 0 {
+    let mut words = std::env::var("LARP_TITLE_MENU").unwrap_or_default();
+    if std::env::var_os("LARP_BENCH").is_some()
+        && let Some(walk) = crate::settings::kept_in_the_menu_s_file(WALK_KEY)
+    {
+        words = format!("{words},{walk}");
+    }
+    let want = want_of(Some(&words));
+    if !cfg!(windows) || !want.graphics || BASE.load(Ordering::Acquire) != 0 {
         return;
     }
+    tracing::info!(words, "title menu: asked for");
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!("title menu: not placed (its places are known for the supported build); the title's menu is as it was");
         return;
@@ -2202,59 +2002,24 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("title menu: not placed ({why}); the title's menu is as it was");
         return;
     }
-    // SAFETY: inside the image, compared just above.
-    unsafe {
-        for (i, ours) in OUR_TABLE.iter().enumerate() {
-            ours.store(u64_at((base + SWITCH_TABLE + i * 8) as u64) as usize, Ordering::Relaxed);
-        }
-        OUR_CHANGE_TABLE[0].store(u64_at((base + SWITCH_CHANGE_TABLE) as u64) as usize, Ordering::Relaxed);
-    }
-    OUR_TABLE[SWITCH_READ.0].store(switch_read as *const () as usize, Ordering::Relaxed);
-    OUR_TABLE[SWITCH_SHOWN.0].store(switch_shown as *const () as usize, Ordering::Relaxed);
-    OUR_TABLE[SWITCH_SHOW.0].store(switch_show as *const () as usize, Ordering::Relaxed);
-    OUR_CHANGE_TABLE[SWITCH_CHANGE_WRITE.0].store(switch_changed as *const () as usize, Ordering::Relaxed);
-    // SAFETY: inside the image, compared just above.
-    unsafe {
-        for (i, ours) in OWN_TABLE.iter().enumerate() {
-            ours.store(u64_at((base + LIST_TABLE + i * 8) as u64) as usize, Ordering::Relaxed);
-        }
-        OWN_CHANGE_TABLE[0].store(u64_at((base + LIST_CHANGE_TABLE) as u64) as usize, Ordering::Relaxed);
-    }
-    OWN_TABLE[LIST_READ.0].store(own_read as *const () as usize, Ordering::Relaxed);
-    OWN_TABLE[LIST_SHOWN.0].store(own_shown as *const () as usize, Ordering::Relaxed);
-    OWN_TABLE[LIST_SHOW.0].store(own_show as *const () as usize, Ordering::Relaxed);
-    OWN_CHANGE_TABLE[LIST_CHANGE_WRITE.0].store(own_changed as *const () as usize, Ordering::Relaxed);
-    // SAFETY: inside the image, compared just above.
-    unsafe {
-        for (i, ours) in OWN_NUMBER_TABLE.iter().enumerate() {
-            ours.store(u64_at((base + NUMBER_TABLE + i * 8) as u64) as usize, Ordering::Relaxed);
-        }
-        OWN_NUMBER_CHANGE_TABLE[0].store(u64_at((base + NUMBER_CHANGE_TABLE) as u64) as usize, Ordering::Relaxed);
-    }
-    OWN_NUMBER_TABLE[NUMBER_READ.0].store(own_read_number as *const () as usize, Ordering::Relaxed);
-    OWN_NUMBER_TABLE[SWITCH_SHOWN.0].store(own_shown as *const () as usize, Ordering::Relaxed);
-    OWN_NUMBER_TABLE[NUMBER_SHOW.0].store(own_show as *const () as usize, Ordering::Relaxed);
-    OWN_NUMBER_CHANGE_TABLE[NUMBER_CHANGE_WRITE.0].store(own_changed as *const () as usize, Ordering::Relaxed);
-    // Seen in a test run: the title keeps its rows in a pool of a fixed size that
-    // its own graphics page nearly fills; asked for rows of ours on top, its factory found
-    // the pool empty and the title stopped itself. Until rows of ours are objects of our
-    // own, the words ask for the page alone.
-    if want.ours && !OWN_ROWS_READY {
-        tracing::warn!("title menu: the words ours and ours-all do nothing in this version (the title's pool of rows has no room for rows of ours); the graphics page is shown without them");
-    }
-    OWN_MODE.store(want.ours && OWN_ROWS_READY, Ordering::Relaxed);
-    OWN_ALL_MODE.store(want.ours_all && OWN_ROWS_READY, Ordering::Relaxed);
-    // SAFETY: inside the image, compared just above.
-    unsafe {
-        for (class, table) in [SWITCH_TABLE, NUMBER_TABLE].into_iter().zip(&HIDDEN_TABLES) {
-            for (i, ours) in table.iter().enumerate() {
-                ours.store(u64_at((base + class + i * 8) as u64) as usize, Ordering::Relaxed);
-            }
-            table[SWITCH_SHOWN.0].store(not_shown as *const () as usize, Ordering::Relaxed);
+    if want.ours {
+        // SAFETY: the title's functions and tables, compared just above, called as it calls them.
+        unsafe {
+            rows::prepare(rows::Title {
+                group_of: std::mem::transmute::<usize, unsafe extern "system" fn(u64, *const [u32; 2]) -> u64>(base + GROUP_OF.rva),
+                grow: std::mem::transmute::<usize, unsafe extern "system" fn(u64, u32)>(base + GROW.rva),
+                show_number: std::mem::transmute::<usize, unsafe extern "system" fn(u64, i32, u64, u32)>(base + SHOW_NUMBER.rva),
+                show_flag: std::mem::transmute::<usize, unsafe extern "system" fn(u64, u8, u64, u32)>(base + SHOW_FLAG.rva),
+                row_wrote: std::mem::transmute::<usize, unsafe extern "system" fn(u64)>(base + ROW_WROTE.rva),
+                base,
+                pool: (base + ROW_POOL) as u64,
+                view: crate::settings::row_view,
+                set: crate::settings::row_set,
+                into_copy: crate::settings::into_title_copy,
+            });
         }
     }
     LOG_MODE.store(want.log, Ordering::Relaxed);
-    ROW_MODE.store(want.row, Ordering::Relaxed);
     LATE_MODE.store(want.late, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     // The texts first: with them alone the title's menu is unchanged (no
@@ -2282,39 +2047,47 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    if want.graphics {
-        // SAFETY: as above.
-        match unsafe { callhook::hook_entry(base + ADD_PAGE.rva, ADD_PAGE.starts, adding_page) } {
-            Ok(()) => BEFORE_UI.store(true, Ordering::Relaxed),
-            Err(e) => tracing::warn!(error = %e, "title menu: the graphics page goes to the end of the page list"),
-        }
+    // SAFETY: as above.
+    match unsafe { callhook::hook_entry(base + ADD_PAGE.rva, ADD_PAGE.starts, adding_page) } {
+        Ok(()) => BEFORE_UI.store(true, Ordering::Relaxed),
+        Err(e) => tracing::warn!(error = %e, "title menu: the graphics page goes to the end of the page list"),
     }
-    if want.page || want.graphics {
-        match callhook::after_stub(pages_registered) {
-            Ok(stub) => {
-                AFTER_PAGES.store(stub, Ordering::Relaxed);
-                // SAFETY: as above.
-                match unsafe { callhook::hook_entry(base + REGISTER_PAGES.rva, REGISTER_PAGES.starts, registering_pages) }
-                {
-                    Ok(()) => {
-                        PAGE_MODE.store(want.page, Ordering::Relaxed);
-                        GRAPHICS_MODE.store(want.graphics, Ordering::Relaxed);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "title menu: no more pages; the row goes on the Display page"),
-                }
+    match callhook::after_stub(pages_registered) {
+        Ok(stub) => {
+            AFTER_PAGES.store(stub, Ordering::Relaxed);
+            // SAFETY: as above.
+            match unsafe { callhook::hook_entry(base + REGISTER_PAGES.rva, REGISTER_PAGES.starts, registering_pages) } {
+                Ok(()) => GRAPHICS_MODE.store(true, Ordering::Relaxed),
+                Err(e) => tracing::warn!(error = %e, "title menu: the graphics page is not listed"),
             }
-            Err(e) => tracing::warn!(error = %e, "title menu: no more pages; the row goes on the Display page"),
         }
-    }
-    if !(want.page || want.graphics) {
-        // SAFETY: as above.
-        if let Err(e) = unsafe { callhook::hook_entry(base + REGISTER_PAGES.rva, REGISTER_PAGES.starts, screen_entered) } {
-            tracing::warn!(error = %e, "title menu: the settings screen's entry is not said");
-        }
+        Err(e) => tracing::warn!(error = %e, "title menu: the graphics page is not listed"),
     }
     // SAFETY: as above.
     if let Err(e) = unsafe { callhook::hook_entry(base + ROW_WROTE.rva, ROW_WROTE.starts, row_wrote) } {
         tracing::warn!(error = %e, "title menu: a value changed in the title's menu is not said");
+    }
+    // (Without it "Restore default" on a row of ours does nothing: what the title writes goes
+    // where nobody reads.)
+    for (place, seen) in [(CLOSE, screen_closed as callhook::Before), (REVERT, not_saved as callhook::Before)] {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { callhook::hook_entry(base + place.rva, place.starts, seen) } {
+            tracing::warn!(error = %e, "title menu: {} is not seen", place.name);
+        }
+    }
+    if want.walk {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { callhook::hook_entry(base + SHOW_NUMBER.rva, SHOW_NUMBER.starts, number_shown) } {
+            tracing::warn!(error = %e, "title menu: what is shown after a write is not said");
+        }
+    }
+    let hooked = callhook::after_stub(restored).and_then(|stub| {
+        AFTER_RESTORE.store(stub, Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { callhook::hook_entry(base + RESTORE.rva, RESTORE.starts, restoring) }
+    });
+    if let Err(e) = hooked {
+        tracing::warn!(error = %e, "title menu: Restore default does nothing for F10's rows");
     }
     // SAFETY: as above.
     let theirs = image.get(COUNT_ROWS.rva..COUNT_ROWS.rva + 5).and_then(|b| callhook::jump_target(b, base + COUNT_ROWS.rva));
@@ -2330,19 +2103,26 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     };
     match placed {
         Ok(()) => {
+            OWN_MODE.store(want.ours, Ordering::Relaxed);
+            OWN_ALL_MODE.store(want.ours_all, Ordering::Relaxed);
             WALK_MODE.store(want.walk, Ordering::Relaxed);
             END_MODE.store(want.end, Ordering::Relaxed);
+            VISITS.store(want.visits, Ordering::Relaxed);
+            STEPS.store(want.steps, Ordering::Relaxed);
             tracing::info!(
-            page = PAGE_MODE.load(Ordering::Relaxed),
-            graphics = GRAPHICS_MODE.load(Ordering::Relaxed),
-                row = want.row,
+                graphics = GRAPHICS_MODE.load(Ordering::Relaxed),
+                ours = want.ours,
+                ours_all = want.ours_all,
                 late = want.late,
                 walk = want.walk,
-                ours = want.ours,
                 "title menu: placed (LARP_TITLE_MENU); F10 is as it was"
             );
         }
-        Err(e) => tracing::warn!(error = %e, "title menu: not placed; the title's menu is as it was"),
+        Err(e) => {
+            // (The page is not listed either: its rows would stand there without names or limits.)
+            GRAPHICS_MODE.store(false, Ordering::Relaxed);
+            tracing::warn!(error = %e, "title menu: not placed; the title's menu is as it was");
+        }
     }
 }
 
@@ -2415,23 +2195,14 @@ mod tests {
     }
 
     #[test]
-    fn our_hashes_are_four_and_have_texts() {
-        let ours = [OUR_GROUP, OUR_PAGE, OUR_LABEL, OUR_ABOUT];
-        for (i, a) in ours.iter().enumerate() {
-            assert!(our_text(*a).is_some());
-            assert!(ours.iter().skip(i + 1).all(|b| b != a));
-        }
-        // The control: a hash of the title's (its Display page) is not ours.
-        assert_eq!(our_text(DISPLAY_PAGE), None);
-    }
-
-    #[test]
     fn a_text_is_made_once_and_ends_in_a_nul() {
-        let first = c_text(OUR_GROUP).unwrap();
-        assert_eq!(c_text(OUR_GROUP), Some(first));
+        let heading = joaat("larp_heading_frames");
+        let first = c_text(heading).unwrap();
+        assert_eq!(c_text(heading), Some(first));
         // SAFETY: a leaked C string.
         let text = unsafe { std::ffi::CStr::from_ptr(first.cast()) };
-        assert_eq!(text.to_str(), Ok("Larp"));
+        assert_eq!(text.to_str(), Ok("Frames and upscaling"));
+        // The control: a hash of the title's (its Display page) is not ours.
         assert_eq!(c_text(DISPLAY_PAGE), None);
     }
 
@@ -2441,17 +2212,23 @@ mod tests {
         assert_eq!(want_of(None), off);
         assert_eq!(want_of(Some("0")), off);
         assert_eq!(want_of(Some("yes")), off);
-        let row = Want { row: true, ..off };
-        assert_eq!(want_of(Some("1")), row);
-        assert_eq!(want_of(Some(" rows ")), row);
-        assert_eq!(want_of(Some("page")), Want { page: true, ..row });
-        assert_eq!(want_of(Some("rows, graphics")), Want { graphics: true, ..row });
-        assert_eq!(want_of(Some("page,graphics")), Want { page: true, graphics: true, ..row });
         // The graphics page alone brings no row of ours.
         assert_eq!(want_of(Some("graphics,late,walk")), Want { graphics: true, late: true, walk: true, ..off });
         // `log` alone places nothing.
         assert_eq!(want_of(Some("log")), Want { log: true, ..off });
-        assert_eq!(want_of(Some("1,log")), Want { log: true, ..row });
+        // The words of the first prototype (a row and a page made by the title's own factory) are gone.
+        assert_eq!(want_of(Some("1,rows,page")), off);
+        // Rows of ours ask for the page they stand on; the other pages' only with the word for all.
+        let ours = Want { graphics: true, ours: true, ..off };
+        assert_eq!(want_of(Some(" ours ")), ours);
+        assert_eq!(want_of(Some("ours-all,log")), Want { ours_all: true, log: true, ..ours });
+        assert_eq!(want_of(Some("redraw")), Want { walk: true, steps: 1, ..ours });
+        // A test's steps alone put no page there; with what F10's row hands over they do.
+        assert_eq!(want_of(Some("step")), Want { walk: true, steps: 2, ..Want::default() });
+        assert_eq!(want_of(Some("ours,step")), Want { walk: true, steps: 2, ..ours });
+        assert_eq!(["graphics", "ours", "ours-all,log", "step", "log", ""].map(asks_for_the_page), [true, true, true, false, false, false]);
+        assert_eq!(want_of(Some("no-yes")), Want { walk: true, visits: 1, ..ours });
+        assert_eq!(want_of(Some("back")), Want { walk: true, visits: 2, ..ours });
     }
 
     #[test]
@@ -2463,7 +2240,7 @@ mod tests {
             assert_eq!(row_text(label).is_some(), true, "{key}");
             assert!(about == 0 || row_text(about).is_some(), "{key}");
             // None of them is a hash of ours.
-            assert_eq!(our_text(label), None, "{key}");
+            assert_eq!(own_text(label), None, "{key}");
         }
         // The page's own name falls back to ours too.
         assert_eq!(row_text(GRAPHICS_NAME), Some("Graphics"));
@@ -2488,7 +2265,7 @@ mod tests {
     impl Title {
         fn pressed(&mut self, press: Press, phase: Phase) {
             match (press, phase) {
-                (Press::A, Phase::Find { .. }) | (Press::A, Phase::Tabs { .. }) => {
+                (Press::A, Phase::Find { .. } | Phase::Back { .. }) => {
                     (self.seen.screens, self.seen.page, self.tab) = (self.seen.screens + 1, 1, 0);
                 }
                 (Press::Next, Phase::Tabs { .. }) => {
@@ -2582,6 +2359,133 @@ mod tests {
         assert!(pictures.contains(&"a row that was not meant changed"));
     }
 
+    /// The title for a walk through visits: it asks at the end of a visit on which a row changed
+    /// (`asks`), closes on any answer, and is entered again unless it is `lost`.
+    fn visited(visits: &'static [Visit], asks: bool, lost: bool) -> (Vec<Press>, Vec<&'static str>, Walk) {
+        let mut walk = Walk { visits, done: CHANGES.len(), ..Walk::new(false) };
+        let mut title = Title { seen: Seen::default(), tab: 0, changes_by: &[Press::Right, Press::Left], another_row: false, targets: [2, 4] };
+        let (mut presses, mut pictures) = (Vec::new(), Vec::new());
+        for i in 0..400 {
+            if matches!(walk.phase, Phase::Rows { .. }) {
+                title.seen.target = visits.get(walk.visit).filter(|v| walk.changed < v.changes.len()).map(|_| [2, 4][walk.changed]);
+            }
+            let before = walk.phase;
+            let act = walk.next(title.seen, 60.0 + i as f32 * 0.04);
+            pictures.extend(act.picture);
+            if act.ask {
+                title.seen.front = Some(true);
+            }
+            if let Some(press) = act.press {
+                presses.push(press);
+                match before {
+                    // Out: the title closes at once, or asks and closes on the answer.
+                    Phase::Leave if !asks => title.seen.closed += 1,
+                    Phase::Asked { .. } => title.seen.closed += 1,
+                    Phase::Reenter if lost => {}
+                    _ => title.pressed(press, walk.phase),
+                }
+            }
+            if walk.phase == Phase::Done {
+                break;
+            }
+        }
+        (presses, pictures, walk)
+    }
+
+    #[test]
+    fn the_walk_through_visits_answers_the_question_and_presses_only_inside_the_settings() {
+        use Press::{A, B, Down, Left, Menu, Next, Right};
+        let to_page = [Next, Next, Next, Next, Down, Down];
+        let start = [Menu, Down, Down, Down, Down, Down, A];
+        let both = [Right, Down, Down, Right];
+        // Changed and not saved, entered again, changed and saved.
+        let (presses, pictures, walk) = visited(NO_YES, true, false);
+        let expected = [&start[..], &to_page, &both, &[B, B, A], &to_page, &both, &[B, A]].concat();
+        assert_eq!(presses, expected);
+        assert_eq!((walk.phase, walk.visit), (Phase::Done, 2));
+        assert_eq!(pictures.iter().filter(|p| **p == "the title's question").count(), 2);
+        // The way back, by a title that does not ask: no answer is pressed.
+        let (presses, pictures, _) = visited(BACK, false, false);
+        let expected = [&start[..], &to_page, &[Left, B, A], &to_page, &[Left, B]].concat();
+        assert_eq!(presses, expected);
+        assert!(!pictures.contains(&"the title's question"));
+        // Not entered again (in a test run the walk pressed on beside the settings): no press more.
+        let (presses, pictures, walk) = visited(NO_YES, true, true);
+        let expected = [&start[..], &to_page, &both, &[B, B, A]].concat();
+        assert_eq!(presses, expected);
+        assert_eq!(walk.phase, Phase::Done);
+        assert!(pictures.contains(&"the settings were not entered again: no more presses"));
+        // Too late for a visit: nothing is changed on it.
+        let mut late = Walk { visits: NO_YES, phase: Phase::Rows { at: 2, step: 0 }, ..Walk::new(false) };
+        let at_row = Seen { screens: 1, page: GRAPHICS_PAGE, rows: 80, target: Some(2), value: Some(0), ..Seen::default() };
+        assert_eq!(late.next(at_row, LAST_VISIT_S).press, None);
+        // The rows it changes are on the page: one of ours, one of the title's.
+        assert_eq!(row_label("exposure"), own_label("exposure"));
+        assert_eq!(row_label("directional_shadow_quality"), 0x8916_3eb1);
+        assert_eq!(row_label("no_such_row"), u32::MAX);
+    }
+
+    /// The page for a walk by steps: its two rows at 5 and 8, each at its place 2 of 0 to 3; `from` the second it is reached, `dead` if the first of them does not change.
+    fn redrawn(steps: &'static [Step], rows: [&str; 2], from: f32, dead: bool) -> (Vec<Press>, Vec<&'static str>, [u8; 2]) {
+        let mut walk = Walk { steps, done: CHANGES.len(), phase: Phase::Tabs { moves: 4 }, ..Walk::new(false) };
+        let (places, mut values, mut marker) = ([5u32, 8], [2u8; 2], 0u32);
+        let (mut presses, mut pictures, mut wrote, mut age) = (Vec::new(), Vec::new(), 0, from);
+        while walk.phase != Phase::Done && presses.len() < 200 {
+            let row = match walk.phase {
+                Phase::Redraw { step, .. } => steps.get(step).and_then(|s| rows.iter().position(|k| *k == s.key)),
+                _ => None,
+            };
+            let (target, value) = (row.map(|r| places[r]), row.map(|r| values[r]));
+            let act = walk.next(Seen { screens: 1, page: GRAPHICS_PAGE, rows: 80, wrote, target, value, ..Seen::default() }, age);
+            pictures.extend(act.picture);
+            age += act.wait_ms.max(50) as f32 / 1000.0;
+            if let Some(press) = act.press {
+                age += if act.hold_ms == 0 { 0.14 } else { act.hold_ms as f32 / 1000.0 };
+                presses.push(press);
+                match press {
+                    Press::Down => marker += 1,
+                    Press::Up => marker -= 1,
+                    _ => {
+                        let on = places.iter().position(|p| *p == marker).expect("a press beside the rows meant");
+                        if !dead {
+                            values[on] = if press == Press::Right { values[on] + 1 } else { values[on] - 1 };
+                            wrote += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (presses, pictures, values)
+    }
+
+    #[test]
+    fn the_redraw_walk_takes_two_steps_the_same_way_and_leaves_all_as_it_was() {
+        let only = |presses: &[Press]| presses.iter().copied().filter(|p| !matches!(p, Press::Up | Press::Down)).collect::<Vec<_>>();
+        use Press::{Left, Right};
+        let rows = ["mirror_quality", "reflection_quality"];
+        let (presses, pictures, values) = redrawn(REDRAW, rows, 62.0, false);
+        assert_eq!(only(&presses), [Left, Left, Right, Right, Left, Right]);
+        assert_eq!(presses[..5], [Press::Down; 5]);
+        assert_eq!(pictures, REDRAW.iter().map(|s| s.what).chain(["every step is done"]).collect::<Vec<_>>());
+        assert_eq!(values, [2; 2]);
+        // Whenever the page is reached: every change begun is taken back.
+        for tenth in 600..900 {
+            assert_eq!(redrawn(REDRAW, rows, tenth as f32 / 10.0, false).2, [2; 2], "from {tenth}");
+        }
+        // A row that does not change: one press, and no more.
+        assert_eq!(only(&redrawn(REDRAW, rows, 62.0, true).0), [Left]);
+        // Its rows are the title's own.
+        assert_eq!((row_label("mirror_quality"), row_label("reflection_quality")), (0xb96b_da6d, 0xcd67_6af6));
+        // The steps on rows of ours: each one there and back, whenever the page is reached.
+        let rows = ["upscaler_sharpening", "exposure"];
+        let (presses, _, values) = redrawn(OWN_STEPS, rows, 62.0, false);
+        assert_eq!((only(&presses), values), (vec![Right, Left, Right, Left], [2; 2]));
+        for tenth in 600..900 {
+            assert_eq!(redrawn(OWN_STEPS, rows, tenth as f32 / 10.0, false).2, [2; 2], "from {tenth}");
+        }
+        assert!(rows.iter().all(|r| row_label(r) == own_label(r)));
+    }
+
     #[test]
     fn the_walk_enters_the_settings_only_on_a_yes_and_lists_the_page_late_only_after_its_picture() {
         use Press::{A, B, Down, Menu, Next};
@@ -2614,6 +2518,26 @@ mod tests {
             }
         }
         assert_eq!(listed, [Some(B)]);
+    }
+
+    /// A hidden row's table is its class's but for "is it shown", whatever the class; asked
+    /// again it is the same one, and a table of ours is not copied once more.
+    #[cfg(windows)]
+    #[test]
+    fn a_row_of_any_class_can_be_hidden() {
+        let class: Box<[u64; ROW_FUNCTIONS]> = Box::new(std::array::from_fn(|i| 0x1000 + i as u64));
+        // SAFETY: tables of our own.
+        unsafe {
+            let ours = hidden_table(class.as_ptr() as u64).expect("a table");
+            for i in 0..ROW_FUNCTIONS {
+                let expected = if i == SWITCH_SHOWN.0 { not_shown as *const () as u64 } else { class[i] };
+                assert_eq!(u64_at(ours + i as u64 * 8), expected, "function {i}");
+            }
+            assert_eq!(hidden_table(class.as_ptr() as u64), Some(ours));
+            assert_eq!(hidden_table(ours), Some(ours));
+            assert_eq!(hidden_table(0), None);
+        }
+        Box::leak(class);
     }
 
     #[test]
@@ -2707,16 +2631,29 @@ mod tests {
         let f = Fake::new(&[
             (0x9a46_cdb1, 1, &[(0x19c1_ad65, 1, 0, u32::MAX), (0x1861_e5a6, 2, 30, u32::MAX), (0x328d_c9f4, 3, 3, 3)]),
             (0xe195_934b, 2, &[(0, 0xf4e9_3d4c, 2, 3), (0, 0x1234_5678, 2, 3), (0xe0fd_16f8, 4, 0, 0)]),
-            (0x28a4_3c76, 3, &[(0xff7f_05de, 5, 0, u32::MAX), (0xfb0e_70c2, 6, 2, u32::MAX), (0xfb0e_70c2, 7, 9, u32::MAX)]),
+            (0x28a4_3c76, 3, &[(0xff7f_05de, 5, 0, u32::MAX), (0xfb0e_70c2, 6, 2, u32::MAX), (0xfb0e_70c2, 7, 9, u32::MAX), (0x6896_de76, 8, 1, 3), (0, 0x9999_9999, 1, 3)]),
         ]);
+        // The last row's label is missing and its member unknown; its place in the block names it.
+        let at = larp_game::settings::SETTINGS.iter().find(|s| s.key == "imposter_quality").and_then(|s| match s.target {
+            larp_game::settings::Target::Field { at, .. } => Some(at as u64),
+            _ => None,
+        });
+        let place = f.menu().wrapping_sub(MENU_COPY) + at.expect("a field of the block");
         // SAFETY: the fake menu's own memory, laid out as the hooks read it.
         unsafe {
             (f.row(2) as *mut u32).byte_add(ITEM_CONTROL as usize).write_unaligned(0x80f3_187a);
+            ((f.row(10) + ITEM_BOUND + 0x10) as *mut u64).write_unaligned(place);
             let did = tidy_rows(f.menu());
-            assert_eq!(did, Tidied { hidden: 2, ranged: 2, named: 1, headings: 3, bar: 1 });
+            assert_eq!(did, Tidied { hidden: 2, ranged: 2, named: 2, headings: 3, bar: 1, nameless: 2 });
             let state = |i: usize| ((f.row(i) + ITEM_STATE) as *const u8).read();
-            // Hidden: the desired frame rate and the adapter; the others show.
-            assert_eq!([state(0), state(1), state(2), state(6), state(7)], [0, 2, 0, 2, 0]);
+            // Hidden: the desired frame rate, the adapter, a list nobody has a name for and a row
+            // without a label of a member we do not know; the others show.
+            assert_eq!([0, 1, 2, 4, 6, 7, 9, 10].map(state), [0, 2, 0, 2, 2, 0, 2, 0]);
+            // Whatever rows a page has: one that shows has a name.
+            for i in 0..11 {
+                assert!(state(i) == 2 || row_text(u32_at(f.row(i) + ITEM_LABEL)).is_some_and(|n| !n.is_empty()), "row {i}");
+            }
+            assert_eq!(row_text(u32_at(f.row(10) + ITEM_LABEL)), Some("Imposter quality"));
             // Ranges: anisotropic filtering 0..4, the sync interval 0..2; a value outside ours keeps the title's row as it is.
             assert_eq!([u32_at(f.row(0) + ITEM_MAX), u32_at(f.row(7) + ITEM_MAX), u32_at(f.row(8) + ITEM_MAX)], [4, 2, u32::MAX]);
             assert_eq!(u32_at(f.row(2) + ITEM_CONTROL), LIST_CONTROL);
@@ -2729,7 +2666,7 @@ mod tests {
             let order = |g: usize| (f.groups[g][2] >> 32) as u32;
             assert_eq!([order(0), order(1), order(2)], [3, 2, 1]);
             // Where the walk finds the row to change: among the rows that show, in the arrays' order.
-            assert_eq!(place_of(f.menu(), 0xe0fd_16f8), (Some(4), 7, Some(0)));
+            assert_eq!(place_of(f.menu(), 0xe0fd_16f8), (Some(3), 7, Some(0)));
             // The control: a label no row has is nowhere, and the rows are counted all the same.
             assert_eq!(place_of(f.menu(), u32::MAX), (None, 7, None));
         }
@@ -2740,56 +2677,6 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), n);
-    }
-
-    #[test]
-    fn the_rows_of_ours_have_one_hash_each_and_the_user_s_order() {
-        // The five changed most stand first; no key twice; every hash stands for one thing.
-        assert_eq!(OWN[0].3[..4], ["frame_generation", "upscaler", "upscaler_mode", "frame_rate"]);
-        assert!(OWN[0].2 > HEADINGS.iter().map(|h| h.1).max().unwrap(), "our first heading above the title's");
-        assert!(OWN[1].2 < HEADINGS.iter().map(|h| h.1).min().unwrap(), "our last heading below them");
-        // Fifty-seven rows on four of the title's pages; no key twice.
-        let pages: Vec<u32> = OWN.iter().map(|o| o.4).collect();
-        assert_eq!(pages, [GRAPHICS_PAGE, GRAPHICS_PAGE, UI_PAGE, CAMERA_PAGE, CONTROLLER_PAGE]);
-        let keys: Vec<&str> = OWN.iter().flat_map(|o| o.3.iter().copied()).collect();
-        assert_eq!(keys.len(), 57);
-        let mut once = keys.clone();
-        once.sort_unstable();
-        once.dedup();
-        assert_eq!(once.len(), keys.len());
-        let mut hashes: Vec<u32> = keys.iter().flat_map(|k| [own_label(k), own_about(k)]).chain(OWN.iter().map(|o| joaat(o.0))).collect();
-        let n = hashes.len();
-        hashes.sort_unstable();
-        hashes.dedup();
-        assert_eq!(hashes.len(), n);
-        assert_eq!(own_of(own_label("upscaler")), Some(Own::Label("upscaler")));
-        assert_eq!(own_of(own_about("upscaler")), Some(Own::About("upscaler")));
-        assert_eq!(own_text(joaat("larp_heading_frames")), Some("Frames and upscaling"));
-        // A row's values are its own: the row's place and the choice give the number, the number gives them back.
-        let least = own_least("upscaler").expect("a row of ours") as u32;
-        assert_eq!(least, OWN_VALUES | 1 << 8);
-        assert_eq!(own_choice(least + 3), Some(("upscaler", 3)));
-        assert_eq!(own_choice(own_least("frame_generation").unwrap() as u32), Some(("frame_generation", 0)));
-        assert_eq!(own_least("no_such_row"), None);
-        // The controls: a small number (what a number row of the title's asks: its value), a text hash, a row past ours.
-        for other in [2, 0x100, 0x200, 0x50a5_e9c8, OWN_VALUES | 0xff00] {
-            assert_eq!(own_choice(other), None, "{other:#x}");
-        }
-        // No value of ours is a hash we name anything else by.
-        assert!(keys.iter().all(|k| own_of(own_least(k).unwrap() as u32).is_none()));
-        // The control: a hash that is none of ours, and none of the title's rows we name.
-        assert_eq!(own_of(0x1234_5678), None);
-        assert!(TITLE_ROWS.iter().all(|r| own_of(r.0).is_none()) && NAMED.iter().all(|n| own_of(n.0).is_none()));
-        // Rows of ours are not made in this version (the title's pool of rows).
-        assert!(!OWN_ROWS_READY);
-        // `ours` asks for the graphics page too.
-        let want = want_of(Some("ours,log"));
-        assert!(want.ours && want.graphics && want.log && !want.row && !want.walk);
-        assert!(!want_of(Some("graphics")).ours);
-        // The other pages' rows only with the word for all.
-        assert!(!want.ours_all);
-        let all = want_of(Some("ours-all"));
-        assert!(all.ours_all && all.ours && all.graphics);
     }
 
     /// The after stub gives the function's `rax` back from the word below
@@ -2824,11 +2711,12 @@ mod tests {
             let at = u64::from_le_bytes(text.0[TEXT_TEXT as usize..TEXT_TEXT as usize + 8].try_into().unwrap());
             (at, text.0[TEXT_FLAGS as usize])
         };
-        let (at, flags) = asked(OUR_LABEL, TEXT_FOUND | 2);
-        assert_eq!(at, c_text(OUR_LABEL).unwrap() as u64);
+        let heading = joaat("larp_heading_frames");
+        let (at, flags) = asked(heading, TEXT_FOUND | 2);
+        assert_eq!(at, c_text(heading).unwrap() as u64);
         assert_eq!(flags, 2, "found is cleared, the rest kept");
         // The controls: the title's own hash, and a text of its own under our hash.
         assert_eq!(asked(DISPLAY_PAGE, TEXT_FOUND), (0, TEXT_FOUND));
-        assert_eq!(asked(OUR_LABEL, TEXT_OWN), (0, TEXT_OWN));
+        assert_eq!(asked(heading, TEXT_OWN), (0, TEXT_OWN));
     }
 }

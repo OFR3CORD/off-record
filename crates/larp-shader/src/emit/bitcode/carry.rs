@@ -190,6 +190,35 @@ impl Module {
         }
     }
 
+    /// Gives the signature elements that calls of the `dx.op` functions `named` (without their
+    /// types) read or write the numbers `to` says, by the number each has; a call for an element
+    /// with none is taken away (a store: the caller sees to it that no load names one).
+    pub(crate) fn renumber_elements(&mut self, named: &[&str], to: &[Option<u32>]) {
+        let mut gone = std::collections::HashSet::new();
+        for i in 0..self.insts.len() {
+            let Op::Call(f, args) = &self.insts[i].op else { continue };
+            let name = self.funcs[*f as usize].name.strip_prefix("dx.op.").unwrap_or_default();
+            if !named.contains(&name.split('.').next().unwrap_or_default()) {
+                continue;
+            }
+            let id = args.get(1).and_then(|&a| self.int_value(a)).expect("an element's number is a constant");
+            match to[id as usize] {
+                Some(new) => {
+                    let new = self.i32(new);
+                    if let Op::Call(_, args) = &mut self.insts[i].op {
+                        args[1] = new;
+                    }
+                }
+                None => {
+                    gone.insert(i as u32);
+                }
+            }
+        }
+        for block in &mut self.blocks {
+            block.body.retain(|i| !gone.contains(i));
+        }
+    }
+
     /// See the module's notes. Does nothing to a module the fold did not fold.
     pub(crate) fn carry_mesh_fold_reads(&mut self, mode: Carry) -> Carried {
         self.carry_mesh_fold_reads_within(mode, &Reach::default())
@@ -787,10 +816,16 @@ impl Module {
                 within(self.root_binding(handle), 0, Some(self.most(at, MOST_DEPTH) + bytes))
             }
             // cbufferLoadLegacy(handle, register): the 16 bytes of a register named by a
-            // constant.
+            // constant; of a root constant buffer of ours also by one plus a number with a bound
+            // (the rows it begins before its view, `USER_DIRECT_ROWS`: at most 15).
             (Some(59), &[_, handle, register]) => {
-                let end = self.int_k(register).map(|(_, r)| 16 * r + 16);
-                end.is_some() && within(self.root_binding(handle), 2, end)
+                let view = self.root_binding(handle);
+                let row = match self.int_k(register) {
+                    Some((_, row)) => Some(row),
+                    None if view.is_some_and(|v| v.1 == crate::emit::shader::ROOT_CBV_SPACE) => Some(self.most(register, MOST_DEPTH)),
+                    None => None,
+                };
+                within(view, 2, row.map(|row| 16 * row + 16))
             }
             _ => false,
         }

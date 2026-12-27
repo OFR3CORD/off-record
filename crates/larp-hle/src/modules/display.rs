@@ -143,11 +143,16 @@ struct ShotResult {
 /// The folder screenshots go to: `screenshots` beside the title's saves and
 /// `settings.ini` (the data folder, `LARP_DATA_DIR`).
 fn shot_folder() -> Option<std::path::PathBuf> {
+    beside_saves("screenshots")
+}
+
+/// The folder `name` beside the title's saves.
+pub(super) fn beside_saves(name: &str) -> Option<std::path::PathBuf> {
     let storage = crate::runtime::title().storage;
     if storage.as_os_str().is_empty() {
-        return larp_core::Config::load().ok().map(|c| c.data_dir.join("screenshots"));
+        return larp_core::Config::load().ok().map(|c| c.data_dir.join(name));
     }
-    Some(storage.with_file_name("screenshots"))
+    Some(storage.with_file_name(name))
 }
 
 /// A file name for a shot taken now: `off-record-<unix seconds>-<n>.png`, `n` counting this run's shots.

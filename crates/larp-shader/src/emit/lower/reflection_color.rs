@@ -4,7 +4,7 @@
 //! Ported from Darner (Darner by TrustNo1, GPL-3.0-or-later): Paul Hachmang's
 //! `emit/lower/reflection_color.rs`, e110c35b ff., as of Darner 04007a3d; the scale of rays
 //! that were never sub-sampled (his d7950894) and the spikes of water and glass (BitWuehler's
-//! 66d7c0c5) since.
+//! 66d7c0c5) since, and a bright cloud's (trustno1-coder's 3918ba48).
 
 use super::*;
 use crate::emit::{REFLECTION_KEEP_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE};
@@ -102,6 +102,63 @@ pub(super) fn table(parts: &Parts, digest: [u8; 16]) -> Option<(usize, Resolve)>
     matched.into_iter().all(|found| found).then_some((input?, resolve))
 }
 
+/// How bright a sample of water or glass may be, whatever the rays around it brought.
+const GLINT: f32 = 48.0;
+
+/// A sample as it can be stored, and its brightest channel: black where a channel is no number,
+/// nothing below 0, an endless one the most the target holds.
+pub(in crate::emit) fn own_light(m: &mut super::super::bitcode::Module, c: usize, light: [V; 3]) -> ([V; 3], V) {
+    let (zero, lowest, most) = (m.f32(0), m.f32((-65000.0f32).to_bits()), m.f32(65408.0f32.to_bits()));
+    let numbers = light.map(|ch| m.cmp(c, pred::OGT, ch, lowest));
+    let all = m.bin(c, Bin::And, numbers[0], numbers[1]);
+    let all = m.bin(c, Bin::And, all, numbers[2]);
+    let light = light.map(|ch| {
+        let positive = m.cmp(c, pred::OGT, ch, zero);
+        let keep = m.bin(c, Bin::And, all, positive);
+        let over = m.cmp(c, pred::OGT, ch, most);
+        let ch = m.select(c, over, most, ch);
+        m.select(c, keep, ch, zero)
+    });
+    let top = brightest(m, c, light);
+    (light, top)
+}
+
+fn brightest(m: &mut super::super::bitcode::Module, c: usize, light: [V; 3]) -> V {
+    let first = m.cmp(c, pred::OGT, light[0], light[1]);
+    let top = m.select(c, first, light[0], light[1]);
+    let blue = m.cmp(c, pred::OGT, light[2], top);
+    m.select(c, blue, light[2], top)
+}
+
+/// What a sample whose brightest channel is `top` is multiplied by, for it to be no brighter than the
+/// mean of the samples `around` it (each with whether it counts; one that is no number or endless
+/// does not, and one counts for 1024 at most), or than [`GLINT`] where they are darker.
+pub(in crate::emit) fn glint_scale(m: &mut super::super::bitcode::Module, c: usize, top: V, around: &[([V; 3], V)]) -> V {
+    let (zero, one, bound) = (m.f32(0), m.f32(1.0f32.to_bits()), m.f32(GLINT.to_bits()));
+    let (largest, most) = (m.f32(f32::MAX.to_bits()), m.f32(1024.0f32.to_bits()));
+    let (mut sum, mut count) = (zero, zero);
+    for &(light, counts) in around {
+        let finite = light.map(|ch| m.cmp(c, pred::OLE, ch, largest));
+        let counts = finite.into_iter().fold(counts, |all, one| m.bin(c, Bin::And, all, one));
+        let top = brightest(m, c, light);
+        let over = m.cmp(c, pred::OGT, top, most);
+        let top = m.select(c, over, most, top);
+        let (add, step) = (m.select(c, counts, top, zero), m.select(c, counts, one, zero));
+        sum = m.bin(c, Bin::Add, sum, add);
+        count = m.bin(c, Bin::Add, count, step);
+    }
+    let any = m.cmp(c, pred::OGT, count, zero);
+    let count = m.select(c, any, count, one);
+    let mean = m.bin(c, Bin::SDiv, sum, count);
+    let brighter = m.cmp(c, pred::OGT, mean, bound);
+    let limit = m.select(c, brighter, mean, bound);
+    let over = m.cmp(c, pred::OGT, top, limit);
+    // (`top` is above `GLINT` where this counts; no division by nothing where it does not.)
+    let by = m.select(c, over, top, one);
+    let scale = m.bin(c, Bin::SDiv, limit, by);
+    m.select(c, over, scale, one)
+}
+
 impl Lower<'_> {
     pub(super) fn current_reflection_store(
         &mut self, site: Site, src: &Source, cs: &[V], guard: Option<V>, _inst: &Inst, _reg: u8,
@@ -169,26 +226,51 @@ impl Lower<'_> {
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
         let mut channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
-        // Scrub non-finite (`NaN`/`±Inf`) and extreme pre-scale garbage (`>= 48.0`) in
-        // water/alpha resolve before sparse inverse-rate scaling. Previously `reflection_rgb9e5`
-        // clamped `+Inf` to `65408.0`, which DLSS Ray Reconstruction smeared into glowing white
-        // and magenta horizontal bars on water.
-        if resolve.owner.is_some() {
-            let m = &mut self.s.m;
-            let zero_f = m.f32(0);
-            let pre_max = m.f32(48.0f32.to_bits());
-            let neg_limit = m.f32((-65000.0f32).to_bits());
-            // Ordered comparisons return false for NaN and ±Inf, catching non-finite channels
-            // as well as corrupt pre-scale spikes at or above 48.0 linear HDR.
-            let ch_ok = channels.map(|ch| {
-                let below = m.cmp(c, pred::OLT, ch, pre_max);
-                let above = m.cmp(c, pred::OGT, ch, neg_limit);
-                m.bin(c, Bin::And, below, above)
-            });
-            let rg_ok = m.bin(c, Bin::And, ch_ok[0], ch_ok[1]);
-            let all_ok = m.bin(c, Bin::And, rg_ok, ch_ok[2]);
-            channels = channels.map(|ch| m.select(c, all_ok, ch, zero_f));
+        // A sample of water and glass that is no number is black. One far brighter than those of the
+        // rays around it, which Ray Reconstruction would smear over the picture, gets as bright as
+        // they are, or `GLINT`. (Every sample of `GLINT` and more was black here, and a sunlit cloud
+        // is that bright in all of its pixels. After Darner 3918ba48 by trustno1-coder,
+        // GPL-3.0-or-later; the neighbours are read only for a sample above `GLINT`.)
+        if let Some(slot) = resolve.owner {
+            let (own, top) = own_light(&mut self.s.m, c, channels);
+            channels = own;
+            let bound = self.s.m.f32(GLINT.to_bits());
+            let bright = self.s.m.cmp(c, pred::OGT, top, bound);
+            let at = self.begin_guarded(Some(bright));
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let words = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let offset = self.s.m.i32(4 * slot);
+            let address = self.s.m.bin(c, Bin::Add, base, offset);
+            let index = self.heap_slot(RootType::Table, address, false);
+            let rays = self.s.heap_handle(c, index, false, false, (2, 0x405));
+            let mut around = Vec::with_capacity(8);
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let m = &mut self.s.m;
+                let (dx, dy) = (m.i32(dx as u32), m.i32(dy as u32));
+                // (Left of the first pixel and above it wrap round, and are past the last.)
+                let (x, y) = (m.bin(c, Bin::Add, cs[0], dx), m.bin(c, Bin::Add, cs[1], dy));
+                let (in_x, in_y) = (m.cmp(c, pred::IULT, x, width), m.cmp(c, pred::IULT, y, height));
+                let inside = m.bin(c, Bin::And, in_x, in_y);
+                let word = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, words, 66, &[rays, zero, x, y, iu, iu, iu, iu]);
+                let light = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &[source, zero, x, y, iu, iu, iu, iu]);
+                let m = &mut self.s.m;
+                let word = m.extract(c, word, 0);
+                let (none, filled) = (m.i32(u32::MAX), m.i32(1 << 29));
+                let some = m.cmp(c, pred::NE, word, none);
+                let flag = m.bin(c, Bin::And, word, filled);
+                let traced = m.cmp(c, pred::EQ, flag, zero);
+                let counts = m.bin(c, Bin::And, inside, some);
+                let counts = m.bin(c, Bin::And, counts, traced);
+                around.push(([0, 1, 2].map(|i| m.extract(c, light, i)), counts));
+            }
+            let dimmed = glint_scale(&mut self.s.m, c, top, &around);
+            let one = self.s.m.f32(1.0f32.to_bits());
+            let scale = self.end_guarded(at, &[(dimmed, one)])[0];
+            let c = self.cur;
+            channels = channels.map(|ch| self.s.m.bin(c, Bin::Mul, ch, scale));
         }
+        let c = self.cur;
         if let (Some(shift), Some(mask), Some(word)) = (resolve.sparse_shift, keep_mask, owner_word) {
             let m = &mut self.s.m;
             let shift_v = m.i32(shift);

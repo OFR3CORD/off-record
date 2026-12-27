@@ -1717,6 +1717,54 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
     );
 }
 
+thread_local! {
+    /// The title's pipeline whose views the thread looks up ([`asking`]); 0: none.
+    static ASKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Until dropped, the asks of this thread are for the views of `pipeline`
+/// ([`asked_by`]).
+pub(crate) struct Asking(());
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.set(0);
+    }
+}
+
+pub(crate) fn asking(pipeline: usize) -> Asking {
+    ASKING.set(pipeline);
+    Asking(())
+}
+
+/// The programs whose asks reached a taken buffer ([`ask_reaches_taken`]),
+/// and how many asks each made.
+static ASKED_BY: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts an ask that reached a taken buffer for the program asking now;
+/// the programs so far, most asks first.
+fn asked_by() -> String {
+    let program = match ASKING.get() {
+        0 => "no draw's or dispatch's views".to_owned(),
+        // (bound now, so alive)
+        p => crate::pipeline::peek_host_pipeline(p as crate::object::This)
+            .map_or_else(|| "a pipeline not made".to_owned(), |p| p.name.clone()),
+    };
+    count_program(&mut ASKED_BY.lock().unwrap_or_else(|e| e.into_inner()), program)
+}
+
+/// One ask more of `program` in `all`; the six with most, for a log line.
+fn count_program(all: &mut Vec<(String, u64)>, program: String) -> String {
+    match all.iter_mut().find(|p| p.0 == program) {
+        Some(p) => p.1 += 1,
+        None => all.push((program, 1)),
+    }
+    all.sort_by_key(|p| std::cmp::Reverse(p.1));
+    let named: Vec<String> = all.iter().take(6).map(|(name, times)| format!("{times} x {name}")).collect();
+    let more = all.len().saturating_sub(6);
+    if more == 0 { named.join("; ") } else { format!("{}; {more} more", named.join("; ")) }
+}
+
 /// Asks through windows of title memory that read part of a taken buffer,
 /// since the start.
 pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -1729,6 +1777,7 @@ pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
+    let programs = asked_by();
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
             at = format_args!("{at:#x}"),
@@ -1740,6 +1789,7 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
             buffers = %taken_met(at, len),
             released = %released_met(at, len),
             view_reads = %view_met(),
+            %programs,
             "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
              buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
              said, then each that doubles the count)"
@@ -1980,6 +2030,25 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ask that meets a buffer the card owns is counted for the program whose views are looked
+    /// up, most asks first.
+    #[test]
+    fn asks_that_meet_a_taken_buffer_are_counted_by_program() {
+        let mut all = Vec::new();
+        assert_eq!(count_program(&mut all, "a".into()), "1 x a");
+        count_program(&mut all, "b".into());
+        assert_eq!(count_program(&mut all, "b".into()), "2 x b; 1 x a");
+        for p in ["c", "d", "e", "f", "g"] {
+            count_program(&mut all, p.into());
+        }
+        assert!(count_program(&mut all, "a".into()).ends_with("; 1 more"));
+        {
+            let _asking = asking(0x10);
+            assert_eq!(ASKING.get(), 0x10);
+        }
+        assert_eq!(ASKING.get(), 0);
+    }
 
     /// From a long session: an ask for 0x1e02c7880+42120 that met
     /// the buffer 0x1e02cfd70+0x28c taken a frame before. The line could

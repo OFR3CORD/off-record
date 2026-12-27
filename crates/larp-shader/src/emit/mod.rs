@@ -102,6 +102,10 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// `ds_swizzle_b32` and `ds_bpermute_b32` from a lane the console has off, translated and run on
+/// the card (Windows).
+#[cfg(test)]
+mod absent_lane_tests;
 /// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
@@ -110,6 +114,10 @@ mod partial_wave_tests;
 /// `LARP_WAVE_EXACT` against the console's 64 lanes, translated and run on the card (Windows).
 #[cfg(test)]
 mod wave_exact_tests;
+/// Root constant buffers in the pixel stage of a mesh pipeline, drawn on the card: which rows
+/// NVIDIA's driver gives of another draw (`LARP_ROOT_CONSTANTS`).
+#[cfg(test)]
+mod stale_rows_tests;
 pub(crate) mod by_hash;
 pub mod census;
 pub use by_hash::{code_key, rules_for};
@@ -149,10 +157,10 @@ pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, ROOT_VIEW_TAIL, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_GLASS_SMUDGE_UAV, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK,
-    USER_DIRECT_ROWS, direct_rows,
+    USER_DIRECT_ROWS, direct_rows, LIST_ENTRIES, LIST_LEAD, SLOT_LIST_BASE, list_table,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{LOOP_REPORT_ENTRIES, ROW_REPORT, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -215,8 +223,9 @@ thread_local! {
     pub(crate) static TEST_ROOTED_CONSTANTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_ROOT_CONSTANTS` (`1` on, `0` off; off by default again since 2026-12-24: with it on the
-/// user saw lights and number plates flash): the tables' constant views a
+/// `LARP_ROOT_CONSTANTS` (`1` on; `nvidia` on with an NVIDIA card; off otherwise. On 2026-12-23,
+/// with rows the code names, lights and number plates were seen to flash with it:
+/// [`rooted_in_place`]): the tables' constant views a
 /// program reads through root views of its own ([`DirectConstant`]) are root constant buffers
 /// of the host's (`b<`[`SLOT_DIRECT_BASE`]` + k>` in [`ROOT_CBV_SPACE`], read with constant
 /// buffer loads) instead of root SRVs read as raw bytes. Which views, their ends and what the
@@ -229,14 +238,50 @@ pub fn rooted_constants() -> bool {
     if let Some(on) = TEST_ROOTED_CONSTANTS.get() {
         return on;
     }
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_ROOT_CONSTANTS").ok()?.trim() {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    });
-    // (Off unless asked, on any card.)
-    asked.unwrap_or(false)
+    static ASKED: std::sync::OnceLock<Rooted> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| rooted_asked(std::env::var("LARP_ROOT_CONSTANTS").ok().as_deref())).on(host_nvidia())
+}
+
+/// What `LARP_ROOT_CONSTANTS`, or `LARP_ROOT_LISTS`, asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rooted {
+    Off,
+    On,
+    /// `nvidia`: with an NVIDIA card. The card is known once the host is made, so this is not
+    /// answered before a translation asks.
+    Nvidia,
+}
+
+impl Rooted {
+    fn on(self, nvidia: bool) -> bool {
+        self == Rooted::On || self == Rooted::Nvidia && nvidia
+    }
+}
+
+/// [`rooted_constants`], or [`rooted_lists`], as `value` asks for it. (Off unless asked, on any card: what a start of
+/// the program asks for by itself is not said here, so that a change of it is no change of the
+/// translator.)
+fn rooted_asked(value: Option<&str>) -> Rooted {
+    match value.map(str::trim) {
+        Some("1") => Rooted::On,
+        Some("nvidia") => Rooted::Nvidia,
+        _ => Rooted::Off,
+    }
+}
+
+#[test]
+fn root_constants_are_off_unless_asked_and_nvidia_means_that_card_alone() {
+    for (value, other, nvidia) in [
+        (None, false, false),
+        (Some(""), false, false),
+        (Some("0"), false, false),
+        (Some("yes"), false, false),
+        (Some(" nvidia "), false, true),
+        (Some("1"), true, true),
+    ] {
+        let asked = rooted_asked(value);
+        assert_eq!((asked.on(false), asked.on(true)), (other, nvidia), "{value:?}");
+    }
 }
 
 /// `LARP_EVEN_MEETINGS` (on; `0` turns it off): in a thread group of several console waves, each
@@ -255,9 +300,10 @@ thread_local! {
     pub(crate) static TEST_ROOTED_IN_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_ROOT_CONSTANTS_IN_PLACE` (`1` on; off otherwise, until it is measured): with
-/// [`rooted_constants`], a root constant buffer of a table's constant view is read where the
-/// view lies whatever its first byte. A root constant buffer begins on 256 bytes and the
+/// `LARP_ROOT_CONSTANTS_IN_PLACE` (on; `graphics`: in the stages of a graphics pipeline alone;
+/// `0`: in none): with [`rooted_constants`], a root constant buffer of a table's constant view
+/// is read where the view lies whatever its first byte, by a `compute` program or a graphics
+/// stage. A root constant buffer begins on 256 bytes and the
 /// title's views on 16, so the host binds the 256 bytes below the view and tells the program
 /// by how many rows the view begins after them ([`USER_DIRECT_ROWS`], four bits a view); the
 /// program adds them to the row of each load. Without it a view off 256 bytes is copied on
@@ -267,13 +313,94 @@ thread_local! {
 /// The form is FUNK 2's 7ec1724 (a row shift in user data below `va & !0xFF`), with the
 /// rows kept within the 64 KiB a constant buffer view shows. Part of the translation: in
 /// [`crate::SWITCHES`].
-pub fn rooted_in_place() -> bool {
+///
+/// So no row of such a buffer is one the driver knows when it compiles the program, in any
+/// stage and on any card. That is what NVIDIA's driver needs to give a draw its own constants:
+/// at a row the code names, a pixel program of a mesh-shader pipeline now and then gets those
+/// of a draw before ([`USER_ZERO`]; lights that flash and another car's number plate, seen on
+/// 2026-12-23 with this buffer read at such rows). Where the rows are not added so (`0`), a
+/// graphics stage on NVIDIA adds the host's zero to them (`lower.rs` `rows_before`): there is no
+/// form left with a row the code names in a stage that was seen to read it wrong. `graphics`
+/// leaves such rows in compute programs, which read their user data so in every build: for
+/// comparing what the card makes of the two.
+pub fn rooted_in_place(compute: bool) -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ROOTED_IN_PLACE.get() {
         return on;
     }
+    static ASKED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| in_place_asked(std::env::var("LARP_ROOT_CONSTANTS_IN_PLACE").ok().as_deref()))[usize::from(compute)]
+}
+
+/// [`rooted_in_place`] as `value` asks for it: for a graphics stage, for a compute program.
+fn in_place_asked(value: Option<&str>) -> [bool; 2] {
+    match value.map(str::trim) {
+        Some("0") => [false; 2],
+        Some("graphics") => [true, false],
+        _ => [true; 2],
+    }
+}
+
+#[test]
+fn constants_are_read_in_place_unless_asked_otherwise() {
+    for (value, asked) in [
+        (None, [true; 2]),
+        (Some("1"), [true; 2]),
+        (Some(" graphics "), [true, false]),
+        (Some("0"), [false; 2]),
+        (Some(""), [true; 2]),
+    ] {
+        assert_eq!(in_place_asked(value), asked, "{value:?}");
+    }
+}
+
+/// With the `diagnostics` feature and `LARP_ROOT_ROWS_PROBE=1`, and [`rooted_constants`]: the
+/// proof of the driver's fault in the title's own draws. Root constant buffers are read as they
+/// were on 2026-12-23, at the rows the code names, and a pixel program on NVIDIA reads each of
+/// its first such rows a second time, at that row plus the host's zero ([`USER_ZERO`]): both
+/// loads are of one buffer in one draw, so any difference is the driver's. A pixel that finds
+/// one says which program, view and row in the host's report buffer
+/// (`shader::Shader::report_row`), and `larp-gpu`'s `loopreport` says each once. Never for play:
+/// the draws are wrong as they were then. Part of the translation: in [`crate::SWITCHES`].
+pub fn root_rows_probe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOT_ROWS_PROBE.get() {
+        return on;
+    }
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_ROOT_CONSTANTS_IN_PLACE").is_ok_and(|v| v.trim() == "1"))
+    // (`rooted_constants` is asked each time: its answer may wait for the card.)
+    *ASKED.get_or_init(|| cfg!(feature = "diagnostics") && std::env::var("LARP_ROOT_ROWS_PROBE").is_ok_and(|v| v.trim() == "1"))
+        && rooted_constants()
+}
+
+/// `LARP_ROOT_LISTS` (`1` on; `nvidia` on with an NVIDIA card; off until it is measured): the lists that name the views of the
+/// tables a program reads at two places fixed in its code or more ([`SLOT_TABLES`]), up to three,
+/// are root constant buffers of the host's too ([`SLOT_LIST_BASE`]). A view's heap slot, and the
+/// bytes a raw view begins early by ([`SLOT_SHIFTS`]), are then constants, where the card reads
+/// one and then the other from memory before every access. After Darner 72c9f222 by
+/// trustno1-coder (GPL-3.0-or-later; `DARNER_ROOT_LISTS`: card time 36.3 to 35.4 ms a frame,
+/// compute programs 19.5 to 18.7, RTX 5070, native 1440p), with the driver's fault kept out from
+/// the start: a graphics stage on NVIDIA reads them at no row the driver knows ([`USER_ZERO`]).
+/// With or without [`rooted_constants`]. Part of the translation: in [`crate::SWITCHES`].
+pub fn rooted_lists() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROOTED_LISTS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Rooted> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| rooted_asked(std::env::var("LARP_ROOT_LISTS").ok().as_deref())).on(host_nvidia())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`rooted_lists`] as asked on this thread.
+    pub(crate) static TEST_ROOTED_LISTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`root_rows_probe`] as asked on this thread.
+    pub(crate) static TEST_ROOT_ROWS_PROBE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_ONE_WAVE_LDS` (off by default): LDS in a compute group that is one host wave of 32
@@ -861,20 +988,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // host-scoped }
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let mut native = translated_program(&c)?;
+    let native = first_program(&c)?;
+    translate_native(&c, native)
+}
+
+/// [`translate`] of one of the programs of `c`, as [`crate::native_programs`] reads it: everything the
+/// game's translation does with it. (`off-record translate` takes its shader from here too, so that
+/// what it lists, validates and compares is what is played.)
+pub fn translate_native(c: &Container, mut native: NativeProgram) -> Result<HostShader, ShaderError> {
+    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's array bounds it)
+    tile_balance::apply(c.raw, &mut native);
     // The screen effects left out, as this thread is asked ([`with_postfx_strips`]; none
     // unless a `LARP_NO_...` switch is set: the code as it was).
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match without_f16_ops(|| translate_built(&c, &native, &q)) {
+    if let Some(q) = sites::substituted(c, &native, &p) {
+        match without_f16_ops(|| translate_built(c, &native, &q)) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, &native, &p)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -883,6 +1019,102 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// An input or output by its semantic, as D3D12 links stages.
+pub type Semantic = (String, u32);
+
+/// What a shader's signature leaves out ([`translate_without_unread`], [`translate_for_inputs`]).
+/// It is left out when the shader is written ([`shader::Shader::finish`]), never before the
+/// program is lowered: where a packed 16-bit value lies is worked out from the whole signature.
+enum Link {
+    /// A pixel program's inputs that it never reads.
+    Unread,
+    /// Every output of a mesh program a pixel program of these inputs does not ask for (never a
+    /// system value).
+    For(Vec<Semantic>),
+}
+
+thread_local! {
+    static LINK: std::cell::RefCell<Option<Link>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_link<R>(link: Link, f: impl FnOnce() -> R) -> R {
+    let was = LINK.replace(Some(link));
+    let r = f();
+    LINK.replace(was);
+    r
+}
+
+/// Which of a finished pixel program's inputs, or a mesh program's per-vertex outputs, [`LINK`]
+/// leaves out; `None` where it leaves out none.
+pub(super) fn left_out(pixel: bool, elements: &[container::SigElement]) -> Option<Vec<bool>> {
+    let out: Vec<bool> = LINK.with_borrow(|link| match link {
+        Some(Link::Unread) if pixel => elements.iter().map(|e| e.kind == 0 && e.usage == 0).collect(),
+        // (D3D12 does not mind the case of a semantic)
+        Some(Link::For(asked)) if !pixel => elements
+            .iter()
+            .map(|e| e.kind == 0 && !asked.iter().any(|(name, index)| *index == e.index && name.eq_ignore_ascii_case(&e.name)))
+            .collect(),
+        _ => Vec::new(),
+    });
+    out.contains(&true).then_some(out)
+}
+
+/// The inputs a translated pixel program declares, with whether it reads each (system values are
+/// not among them).
+pub fn declared_inputs(dxil: &[u8]) -> Result<Vec<(Semantic, bool)>, ShaderError> {
+    let c = Container::parse(dxil)?;
+    let Some(part) = c.part(FourCC::ISG1) else { return Ok(Vec::new()) };
+    let elements = signature(part.data)?;
+    let rows = part.data.get(8..).unwrap_or_default().chunks_exact(32);
+    Ok(elements
+        .into_iter()
+        .zip(rows)
+        .filter(|(e, _)| e.kind == 0)
+        .map(|(e, row)| ((e.name, e.index), row[25] != 0))
+        .collect())
+}
+
+/// Whether a translated mesh program's outputs take more than D3D12 allows
+/// ([`container::MESH_OUTPUT_LIMIT`]), as the validator measures them.
+pub fn mesh_output_over(dxil: &[u8]) -> bool {
+    let over = || -> Result<bool, ShaderError> {
+        let c = Container::parse(dxil)?;
+        let of = |part: FourCC| c.part(part).map_or(Ok(Vec::new()), |p| signature(p.data));
+        let psv = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("no PSV0"))?.data;
+        // (behind the size of the runtime info: the mesh stage's part of it, its last two halves
+        // the most vertices and primitives)
+        let most = crate::dxbc::u32_at(psv, 16)?;
+        let bytes = container::mesh_output_bytes(&of(FourCC::OSG1)?, &of(FourCC::PSG1)?, most & 0xffff, most >> 16);
+        Ok(bytes > container::MESH_OUTPUT_LIMIT)
+    };
+    over().unwrap_or(false)
+}
+
+/// Whether a translated mesh program and a translated pixel program belong together, element by
+/// element ([`container::pair_fits`]): what holds for the two of [`translate_for_inputs`] and
+/// [`translate_without_unread`], and not for a short program beside another's.
+pub fn pair_fits(mesh: &[u8], pixel: &[u8]) -> Result<(), String> {
+    let elements = |dxil: &[u8], part: FourCC| -> Result<Vec<container::SigElement>, ShaderError> {
+        Container::parse(dxil)?.part(part).map_or(Ok(Vec::new()), |p| signature(p.data))
+    };
+    let of = |dxil: &[u8], part: FourCC| elements(dxil, part).map_err(|e| e.to_string());
+    container::pair_fits(&of(mesh, FourCC::OSG1)?, &of(mesh, FourCC::PSG1)?, &of(pixel, FourCC::ISG1)?)
+}
+
+/// [`translate`] (or, with `quad_masked`, [`translate_quad_masked`]) of a pixel program without
+/// the inputs it never reads. The code is the same but for the inputs' numbers: only its
+/// signature is shorter, so that the stage before need not write them.
+pub fn translate_without_unread(container: &[u8], quad_masked: bool) -> Result<HostShader, ShaderError> {
+    with_link(Link::Unread, || if quad_masked { translate_quad_masked(container) } else { translate(container) })
+}
+
+/// [`translate`] of a mesh program that writes, beside its system values, only the outputs named
+/// in `inputs` (a pixel program's, [`declared_inputs`]). For the programs whose outputs take more
+/// than D3D12 allows ([`mesh_output_over`]): what the pixel stage does not ask for reaches nothing.
+pub fn translate_for_inputs(container: &[u8], inputs: &[Semantic]) -> Result<HostShader, ShaderError> {
+    with_link(Link::For(inputs.to_vec()), || translate(container))
 }
 
 /// [`translate`] with every table's constant view read through the lists
@@ -942,10 +1174,18 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+    let mut native = first_program(c)?;
+    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's array bounds it)
+    tile_balance::apply(c.raw, &mut native);
+    Ok(native)
+}
+
+/// [`translated_program`] as the container has it.
+fn first_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
+    crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -956,10 +1196,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
-    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's array bounds it)
-    tile_balance::apply(c.raw, &mut native);
-    Ok(native)
+        })
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1422,36 +1659,165 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
+/// A place of a program where a lane the console reads, or a sample's derivatives take, may not be as it
+/// is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LanesLeft {
+    /// Byte offset in the console's code: of the branch that keeps a quad's lanes apart, or of the
+    /// read.
+    pub offset: usize,
+    pub what: &'static str,
+}
+
+thread_local! {
+    /// [`lanes_left`].
+    static LANES_LEFT: std::cell::RefCell<Vec<LanesLeft>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The reads among them, of the lowering under way: a program is lowered in several tries, and
+    /// what an earlier one left the last may not ([`forget_reads_left`]).
+    static READS_LEFT: std::cell::RefCell<Vec<LanesLeft>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What the last translation on this thread could not make as the console has it, of the lanes that
+/// other lanes read: the branches of a pixel program around a sample with implicit derivatives or a
+/// read within the quad that no quad could take together, each with the reason, and the reads
+/// of another lane in a compute program that stay as the host gives them. By offset; taken once.
+///
+/// From 6f31b20a4 (quad-fallback-1225), which named the samples.
+pub fn lanes_left() -> Vec<LanesLeft> {
+    let mut left = LANES_LEFT.take();
+    left.append(&mut READS_LEFT.take());
+    left.sort_unstable();
+    left
+}
+
+/// Begins a lowering: no read left yet.
+fn forget_reads_left() {
+    drop(READS_LEFT.take());
+}
+
+/// Adds a read to [`lanes_left`].
+fn note_read_left(offset: usize, what: &'static str) {
+    READS_LEFT.with_borrow_mut(|left| left.push(LanesLeft { offset, what }));
+}
+
+/// Adds a branch to [`lanes_left`] (once: a program is made in several forms).
+fn note_left(offset: usize, what: &'static str) {
+    LANES_LEFT.with_borrow_mut(|left| {
+        if !left.iter().any(|l| l.offset == offset) {
+            left.push(LanesLeft { offset, what });
+        }
+    });
+}
+
 /// [`translate_built`] of one structurisation.
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    drop(lanes_left());
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    // A pixel program whose samples with implicit derivatives sit behind per-lane branches:
-    // those branches taken by each quad together, as whole-quad mode brings the quad to the
-    // console's sampler. (The resources stay tracked on the per-lane form, as [`widen`]'s
-    // can be: the code is the same, and a lane outside EXEC in such a branch is masked off
-    // there.) The per-lane form where that does not translate. Ported from Fidelity 4495467
-    // by 808squigg, GPL-3.0-or-later.
+    // A pixel program whose samples with implicit derivatives, or reads within a quad, sit behind
+    // per-lane branches: those branches taken by each quad together, as whole-quad mode brings
+    // the quad to the console's sampler. (The resources stay tracked on the per-lane form, as
+    // [`widen`]'s can be: the code is the same, and a lane outside EXEC in such a branch is
+    // masked off there.) A branch no quad can take stays per-lane. Ported from Fidelity
+    // 4495467 by 808squigg, GPL-3.0-or-later.
     if native.stage == HwStage::Ps
         && quad_branches_on()
-        && let Some(together) = quads_together(p, &st)
+        && let Some(shader) = emit_by_quad(p, &st, &|st| emit(c, native, p, st, &io, &res))
     {
-        lower::take_quad_wide();
-        if let Ok(shader) = emit(c, native, p, &together, &io, &res) {
-            QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
-            return Ok(shader);
-        }
-        lower::take_quad_wide();
+        return Ok(shader);
     }
     emit(c, native, p, &st, &io, &res)
 }
 
+/// The pixel program `p` (per-lane: `st`), as `emit` makes it, with the branches around its samples and
+/// its reads within the quad taken by each quad together: all of them, or those that can be. None
+/// when there is none, or none can.
+///
+/// All at once first, which nearly every program takes. If that form cannot be made, the samples'
+/// branches alone, as before the reads came: no program loses what it had. Then branch by
+/// branch, the outer ones first (an inner one's quads are only whole where the outer one's are);
+/// one that cannot be taken stays per-lane, alone, and is named ([`lanes_left`]).
+fn emit_by_quad<S>(
+    p: &ir::Program,
+    st: &structure::Structured,
+    emit: &dyn Fn(&structure::Structured) -> Result<S, ShaderError>,
+) -> Option<S> {
+    /// The most branches tried one by one: each try translates the program.
+    const TRIES: usize = 64;
+    let attempt = |st: &structure::Structured| {
+        lower::take_quad_wide();
+        let made = emit(st);
+        let taken = lower::take_quad_wide();
+        made.map(|shader| (shader, taken))
+    };
+    let whole = quads_by(p, st, true);
+    if matches!(whole, Ok(None)) {
+        note_apart(p, st);
+        return None;
+    }
+    let mut best: Option<((S, u32), structure::Structured)> = None;
+    let mut wide = std::collections::HashSet::new();
+    if let Ok(Some((_, together))) = whole
+        && let Ok(shader) = attempt(&together)
+    {
+        best = Some((shader, together));
+    } else {
+        if let Ok(Some((samples, together))) = quads_by(p, st, false)
+            && let Ok(shader) = attempt(&together)
+        {
+            (wide, best) = (samples, Some((shader, together)));
+        }
+        let mut refused = std::collections::HashSet::new();
+        for tried in 0.. {
+            let at = best.as_ref().map_or(st, |(_, at)| at);
+            let next = lower::branches_apart_quads(p, at, true)
+                .and_then(|all| all.into_iter().filter(|b| !wide.contains(b) && !refused.contains(b)).min());
+            let Some(next) = next else { break };
+            let offset = p.blocks[next].insts.last().map_or(p.blocks[next].offset, |i| i.machine.offset);
+            if tried == TRIES {
+                note_left(offset, "a quad kept together at more branches than are tried one by one");
+                break;
+            }
+            let mut more = wide.clone();
+            more.insert(next);
+            match structure::structure_wide(p, &more).and_then(|at| Ok((attempt(&at)?, at))) {
+                Ok(made) => (wide, best) = (more, Some(made)),
+                Err(e) => {
+                    refused.insert(next);
+                    note_left(
+                        offset,
+                        match e {
+                            ShaderError::Unsupported { what, .. } => what,
+                            ShaderError::Isa { reason, .. } | ShaderError::Malformed(reason) => reason,
+                            ShaderError::NotDxbc => "not a DXBC container",
+                        },
+                    );
+                }
+            }
+        }
+    }
+    note_apart(p, best.as_ref().map_or(st, |(_, at)| at));
+    let ((shader, taken), _) = best?;
+    QUADS_TOGETHER.with(|n| n.set(n.get() + taken));
+    Some(shader)
+}
+
+/// Names the branches that keep a quad's lanes apart in `st` and that no quad can take.
+fn note_apart(p: &ir::Program, st: &structure::Structured) {
+    if lower::branches_apart_quads(p, st, true).is_none() {
+        note_left(0, "a program with an indirect exit, whose branches are not followed for its quads");
+    }
+    for offset in lower::quads_apart_for_good(p, st) {
+        note_left(offset, "a quad kept together at a branch on no lane mask of the wave");
+    }
+}
+
 /// `LARP_QUAD_BRANCHES=off`: a pixel program's branches around its samples with implicit
-/// derivatives stay per-lane ([`quads_together`] not made), as before.
+/// derivatives stay per-lane ([`emit_by_quad`] not asked), as before.
 fn quad_branches_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1468,7 +1834,7 @@ thread_local! {
 }
 
 /// The branches the translations on this thread since the last call had each quad take
-/// together ([`quads_together`]); taken once.
+/// together ([`emit_by_quad`]); taken once.
 pub fn quad_branches_taken() -> u32 {
     QUADS_TOGETHER.take()
 }
@@ -1477,22 +1843,34 @@ pub fn quad_branches_taken() -> u32 {
 /// samples with implicit derivatives taken by each quad together ([`lower::branches_apart_quads`],
 /// [`structure::structure_wide`]), widened round by round as the outer ones bring the inner
 /// ones together. None when there is no such branch, or it cannot be made.
+#[cfg(test)]
 fn quads_together(p: &ir::Program, st: &structure::Structured) -> Option<structure::Structured> {
+    quads_by(p, st, true).ok().flatten().map(|(_, together)| together)
+}
+
+/// The branches so taken, and that structure. With `reads` those around the reads within the quad
+/// too. None when there is no such branch.
+fn quads_by(
+    p: &ir::Program,
+    st: &structure::Structured,
+    reads: bool,
+) -> Result<Option<(std::collections::HashSet<usize>, structure::Structured)>, ShaderError> {
     let mut wide = std::collections::HashSet::new();
     let mut made: Option<structure::Structured> = None;
     for _ in 0..32 {
         let at = made.as_ref().unwrap_or(st);
-        let more: Vec<usize> = lower::branches_apart_quads(p, at)?
-            .into_iter()
-            .filter(|b| !wide.contains(b))
-            .collect();
+        let Some(more) = lower::branches_apart_quads(p, at, reads) else {
+            let what = "a quad kept together past an indirect exit";
+            return Err(ShaderError::Unsupported { offset: 0, what });
+        };
+        let more: Vec<usize> = more.into_iter().filter(|b| !wide.contains(b)).collect();
         if more.is_empty() {
             break;
         }
         wide.extend(more);
-        made = Some(structure::structure_wide(p, &wide).ok()?);
+        made = Some(structure::structure_wide(p, &wide)?);
     }
-    made
+    Ok(made.map(|made| (wide, made)))
 }
 
 /// Emits a program whose earlier stages already ran.

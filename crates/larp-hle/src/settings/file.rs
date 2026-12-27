@@ -183,6 +183,7 @@ fn localize_start_reason(why: &str) -> &str {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "Ray Reconstruction runs, and only DLSS has it" => "setting.start_reason.ray_reconstruction",
         _ => return why,
     };
     larp_core::i18n::text(key)

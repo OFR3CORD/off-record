@@ -55,10 +55,10 @@ starts reuse the cache and are much faster.
 
 | Version | Output | Rendered at | Average fps | 1% low |
 |---|---|---|---|---|
-| **0.2.0** | 2560x1440 | 1707x960 (DLSS Quality) | **52.1** | **36** |
-| 0.1.1 | 2560x1440 | 1707x960 (DLSS Quality) | 47.8 | 30 |
+| **0.2.0** | 2560x1440 | 1707x960 (DLSS Quality) | **52.6** | **33.8** |
+| 0.1.1 | 2560x1440 | 1707x960 (DLSS Quality) | 47.8 | 32.3 |
 
-Each is the mean of two runs, flown in turn (0.1.1, 0.2.0, 0.2.0, 0.1.1) on a warm shader cache at 13:00 game time: ray-traced sun and local shadows on, global illumination High, frame generation off, a 60 fps cap. The graphics card was the limit in all four. Runs with other settings do not compare with these.
+Each is the mean of two runs, flown on one day in the order 0.1.1, 0.2.0, 0.2.0, 0.1.1, on a warm shader cache at 13:00 game time: ray-traced sun and local shadows on, global illumination High, frame generation off, a 60 fps cap. The graphics card was the limit in all four. Runs with other settings do not compare with these.
 
 Frame generation 2x (DLSS frame generation, RTX 40 series and newer) shows up to twice as many frames as these numbers; we have not benchmarked it yet. Expect lower numbers on the first start while the shader cache fills, and on busy parts of the map.
 
@@ -139,6 +139,7 @@ DualShock 4 controllers (USB and Bluetooth). The full guide is
 | Pause | `Esc` or `P` | Menu |
 | Off Record settings menu | `F10` | |
 | Performance overlay | `F9` | |
+| Keep a picture fault for a report | `Pause` or `F11` | |
 | Borderless window on or off | `Alt+Enter` | |
 
 - **Capture the mouse:** after shader compilation finishes, left-click inside the game window.
@@ -226,12 +227,19 @@ share it. Nothing is uploaded anywhere.
 - the Off Record build (shown in the window title and on the `Off Record build` line at the top of the log)
 - your settings: resolution, upscaler, frame generation and any `LARP_*` switches you set
 - the log zip from `zip-logs`
+- for a picture fault: press `Pause` (or `F11`) while you see it. Off Record then keeps about one second of
+  pictures and a text with frame times in the `picture-marks` folder, beside your saves (up to about 270 MB a
+  press, ten presses a run). Nothing is sent anywhere. They are pictures of your game: look at them before you
+  share the folder
 - what happened, and the steps that make it happen
 
 ## Settings worth knowing
 
 Most settings are in the in-game `F10` menu, and Off Record saves them to `settings.ini` in the data
 folder. You can also set them as environment variables. An environment variable wins over the menu.
+
+As a test, `F10` > Display > Menu can also put these settings into the game's own settings menu. It is off by
+default, and `F10` stays as it is.
 
 | Switch | Values | What it does |
 |---|---|---|
@@ -241,7 +249,7 @@ folder. You can also set them as environment variables. An environment variable 
 | `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance` | Render size while upscaling. The default is `performance`. |
 | `LARP_FRAME_GENERATION` | `off`, `2x` to `6x` | Generated frames between the game's frames. Needs upscaling on. |
 | `LARP_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode. The default is `on`. |
-| `LARP_RR` | `0`, `1` | NVIDIA DLSS Ray Reconstruction for the ray-traced reflections. The default is off. The launcher has it under Upscaling. |
+| `LARP_RR` | `0`, `1` | NVIDIA DLSS Ray Reconstruction for the ray-traced reflections. The default is off. `F10` and the launcher have it under Upscaling. |
 | `LARP_SUN_RAYS` | `1`, `2`, `4` | Rays a pixel for the ray-traced sun shadows. `F10` has it under Upscaling, Detail. |
 | `LARP_HDR` | `0`, `1` | HDR10 output when Windows HDR is on. |
 | `LARP_PERF_OVERLAY` | `mini`, `medium` | Shows the performance overlay from the start. In game, `F9` steps through small, medium and off. |

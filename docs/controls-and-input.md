@@ -37,6 +37,7 @@ Off Record adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll
 | **Pause** | `Esc` or `P` | Menu |
 | **Off Record Settings Menu** | **`F10`** | — |
 | **Off Record Performance Overlay** | **`F9`** | — |
+| **Mark a picture fault** (keeps the next second's frames in `picture-marks`, beside the saves: pictures of the game at half size and a text with frame times and free memory, up to about 270 MB a press, ten presses a run. Nothing is sent anywhere. Look at the pictures before you share the folder) | **`Pause`**, or **`F11`** without a mod that owns the keyboard | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

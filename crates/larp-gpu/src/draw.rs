@@ -20,6 +20,12 @@ pub fn set_reflection_routes(current_color: bool, direct_owners: bool) {
     DIRECT_REFLECTION_OWNERS.store(direct_owners, Ordering::Relaxed);
 }
 
+/// Whether the title is patched for Ray Reconstruction ([`set_reflection_routes`]): its own filter of
+/// the reflections is out until the next start.
+pub fn reflections_unfiltered() -> bool {
+    CURRENT_REFLECTION_RESOLVE.load(Ordering::Relaxed)
+}
+
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
@@ -285,27 +291,8 @@ pub(crate) fn window_report(frames: f64) {
     }
 }
 
-/// Diagnostics: an unordered access view a command binds, as
-/// [`State::note_views`] tells them apart: title memory `[start, end)`, or a
-/// texture by the title's resource (a placed one by its memory's address).
 #[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewKey {
-    Range(u64, u64),
-    Texture(usize),
-}
-
-#[cfg(feature = "diagnostics")]
-impl ViewKey {
-    /// Whether the two name memory in common.
-    fn meets(&self, other: &ViewKey) -> bool {
-        match (self, other) {
-            (ViewKey::Range(a, b), ViewKey::Range(c, d)) => a < d && c < b,
-            (ViewKey::Texture(a), ViewKey::Texture(b)) => a == b,
-            _ => false,
-        }
-    }
-}
+use crate::unordered::ViewKey;
 
 /// Diagnostics: a view bound in a host list: the title's barrier calls
 /// ordering execute-indirect recorded into the list before its last bind,
@@ -328,6 +315,8 @@ struct Views {
     bound: Vec<Bound>,
     indirect: bool,
     keys: Vec<ViewKey>,
+    /// The buffers and textures the command in hand reads otherwise.
+    uses: Vec<(ViewKey, crate::unordered::Use)>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -337,6 +326,7 @@ impl crate::host::Reuse for Views {
         self.bound.reuse();
         self.indirect = false;
         self.keys.reuse();
+        self.uses.reuse();
     }
 }
 
@@ -1192,6 +1182,9 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// What stands before it in scratch memory ([`list_lead`]): how early each view its words
+    /// name begins ([`Lead`]), kept with the words.
+    lead: Lead,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1217,6 +1210,51 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+}
+
+/// The dwords before each table's list in scratch memory (`larp_shader::emit::LIST_LEAD`), or 0
+/// where no program reads a list through a root constant buffer
+/// (`larp_shader::emit::rooted_lists`): lists then lie as they did.
+fn list_lead() -> usize {
+    static LEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LEAD.get_or_init(|| if larp_shader::emit::rooted_lists() { larp_shader::emit::LIST_LEAD as usize } else { 0 })
+}
+
+/// How early the raw views a list names begin, as its program reads it from what stands before
+/// the list (`larp_shader::emit::LIST_LEAD`): two bits an entry, in steps of 4 bytes, for the
+/// first entries. (The rest read the view heap's table of them.)
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Lead([u32; larp_shader::emit::LIST_LEAD as usize]);
+
+impl Lead {
+    /// Entry `k` names a view that begins `shift` bytes early (0, 4, 8 or 12).
+    fn set(&mut self, k: usize, shift: u32) {
+        if let Some(word) = self.0.get_mut(k / 16) {
+            let at = 2 * (k % 16);
+            *word = *word & !(3 << at) | (shift / 4 & 3) << at;
+        }
+    }
+}
+
+/// Every entry's shift stands where the translated programs read it
+/// (`emit::lower`'s `rooted_shift`), is another's nowhere, and can be set again; past the lead's
+/// entries nothing is written.
+#[test]
+fn a_lists_lead_holds_each_entrys_shift() {
+    let entries = larp_shader::emit::LIST_LEAD as usize * 16;
+    let shift = |lead: &Lead, k: usize| {
+        let (all, bit) = (lead.0[k / 16], 2 * (k as u32 % 16));
+        (if bit < 2 { all << (2 - bit) } else { all >> (bit - 2) }) & 12
+    };
+    let of = |k: usize| (k as u32 * 7 % 4) * 4;
+    let mut lead = Lead::default();
+    (0..entries).for_each(|k| lead.set(k, of(k)));
+    lead.set(entries, 12);
+    assert!((0..entries).all(|k| shift(&lead, k) == of(k)), "{lead:?}");
+    // One entry's view made anew.
+    lead.set(17, 12);
+    lead.set(17, 4);
+    assert!((0..entries).all(|k| shift(&lead, k) == if k == 17 { 4 } else { of(k) }), "{lead:?}");
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -5759,6 +5797,14 @@ impl State {
                         }
                         continue;
                     }
+                    if !srv && let Some(table) = larp_shader::emit::list_table(slot) {
+                        // Ours: a table's list, with what stands before it.
+                        let gpu = self.rooted_list(table);
+                        if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                            return false;
+                        }
+                        continue;
+                    }
                     if larp_shader::emit::is_direct_constant_slot(slot) {
                         // Ours: the constants of a table's constant view the shader reads at
                         // fixed offsets (`larp_shader::emit::DirectConstant`); none, the buffer
@@ -6780,7 +6826,17 @@ impl State {
             views.list = id;
         }
         views.keys.clear();
+        views.uses.clear();
         let stores = self.view_keys(compute, &mut views.keys);
+        self.read_keys(compute, &mut views.uses);
+        if let Some(Some((at, len))) = indirect {
+            views.uses.push((ViewKey::Range(at, at.saturating_add(len.max(1))), crate::unordered::Use::Record));
+        }
+        let command = crate::unordered::Command { program: self.pipeline, dispatch: compute, stores };
+        let pairs = crate::barriers::stores(list, |s| s.command(command, &views.keys, &views.uses));
+        crate::unordered::count(&pairs, |p| {
+            crate::pipeline::peek_host_pipeline(p as This).map_or_else(|| format!("pipeline {p:#x}"), |p| p.name.clone())
+        });
         if let Some(record) = indirect {
             use crate::barriers::Execution;
             let first = !std::mem::replace(&mut views.indirect, true);
@@ -6817,6 +6873,46 @@ impl State {
             }
         }
         self.views = views;
+    }
+
+    /// Diagnostics: what the bound pipeline's stages read through shader
+    /// resource and constant views, into `uses`, seen as far as
+    /// [`State::view_keys`] sees the unordered ones. (A constant view of a
+    /// table is a copy in the list's own memory for most programs.)
+    #[cfg(feature = "diagnostics")]
+    fn read_keys(&self, compute: bool, uses: &mut Vec<(ViewKey, crate::unordered::Use)>) {
+        use crate::unordered::Use;
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let roots = self.roots_ref(compute);
+        for stage in &p.stages {
+            for &(slot, _) in stage.root_srvs.iter().chain(&stage.root_cbvs) {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    continue;
+                }
+                if let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) {
+                    uses.push((ViewKey::Range(address, address.saturating_add(size.max(4))), Use::Buffer));
+                }
+            }
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                uses.push(match (crate::descriptor::host::buffer_range(&view), &view) {
+                    (Some((at, len)), _) => (ViewKey::Range(at, at.saturating_add(len.max(1))), Use::Buffer),
+                    (None, View::Shader(r, _)) => (ViewKey::Texture(*r), Use::Texture),
+                    (None, View::Placed(false, _, desc)) => {
+                        (ViewKey::Texture((u64::from(desc[10]) | u64::from(desc[11]) << 32) as usize), Use::Texture)
+                    }
+                    _ => continue,
+                });
+            }
+        }
     }
 
     /// Diagnostics: the unordered access views the bound pipeline's stages
@@ -7554,7 +7650,7 @@ impl State {
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
             for &(slot, _) in views {
-                if slot >= larp_shader::emit::sites::SLOT_RTAS || larp_shader::emit::is_direct_constant_slot(slot) {
+                if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
@@ -8029,7 +8125,7 @@ impl State {
             }
             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
                 for &(slot, _) in views {
-                    if slot >= larp_shader::emit::sites::SLOT_RTAS || larp_shader::emit::is_direct_constant_slot(slot) {
+                    if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
                         continue;
                     }
                     match self.roots_ref(compute).get(usize::from(slot)) {
@@ -8342,6 +8438,8 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        // (whose views they are, for the count of those that meet a buffer the card owns)
+        let _asking = crate::regions::asking(self.pipeline);
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -8523,7 +8621,11 @@ impl State {
                          slot"
                     );
                 }
-                let start = words.len();
+                // (On 256 bytes with what stands before it, as a root constant buffer shows it.)
+                let before = words.len();
+                let start = if list_lead() == 0 { before } else { before.next_multiple_of(64) + list_lead() };
+                words.resize(start, 0);
+                let mut lead = built.lead;
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
                 // Each twin made readable as the kind the layout names its
@@ -8550,6 +8652,7 @@ impl State {
                     let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
                     if let Some(w) = words.get_mut(start + *k as usize) {
                         *w = word;
+                        lead.set(*k as usize, host.shift(word));
                     }
                 }
                 if table_plan.every_slot {
@@ -8559,8 +8662,10 @@ impl State {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                        lead.set(k as usize, host.shift(word));
                     }
                 }
+                words[start - list_lead()..start].copy_from_slice(&lead.0[..list_lead()]);
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -8587,8 +8692,9 @@ impl State {
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
+            words.resize(list_lead(), 0);
             words.push(host.title_null());
-            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+            starts.push(Placed { slot: 0, source: Source::Own(list_lead()), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together.
         if !words.is_empty() {
@@ -8606,23 +8712,32 @@ impl State {
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        // (Each on 256 bytes with what stands before it, where a root constant buffer may show it.)
+        let room = |len: usize| if list_lead() == 0 { len } else { (list_lead() + len).next_multiple_of(64) };
         for _ in 0..3 {
-            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
+            let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| room(p.len)).sum();
             if away == 0 {
                 break;
             }
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
-            let mut at = 0;
+            let mut next = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
+                let at = next + list_lead();
                 {
-                    let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
-                        Source::Own(start) => &words[start..start + p.len],
+                    let (lead, from): (&[u32], &[u32]) = match p.source {
+                        Source::Table(table) => {
+                            let built = self.built_ref(compute, table);
+                            (&built.lead.0[..list_lead()], &built.words[..])
+                        }
+                        Source::Own(start) => (&words[start - list_lead()..start], &words[start..start + p.len]),
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
-                    // scratch memory, which nothing else writes; `at` and
-                    // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    // scratch memory, which nothing else writes; what stands
+                    // before the list, `at` and the list's length are within it.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(lead.as_ptr(), to.add(next), lead.len());
+                        std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len);
+                    };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -8630,7 +8745,7 @@ impl State {
                     (built.chunk, built.offset) = (p.chunk, p.offset);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
-                at += p.len;
+                next += room(p.len);
             }
             target = chunk;
         }
@@ -8753,6 +8868,8 @@ impl State {
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
+                // (The null slot's view begins where it begins.)
+                built.lead = Lead::default();
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -8823,6 +8940,9 @@ impl State {
                         self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
+                if list_lead() != 0 && (!from_before || entry.word != built.words[k as usize]) {
+                    built.lead.set(k as usize, host.shift(entry.word));
+                }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
@@ -8831,7 +8951,7 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.chunk, built.offset) = self.put_list(list, heap_key, host, &built.lead, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -8872,13 +8992,16 @@ impl State {
                     built.made = false;
                     return None;
                 };
+                if list_lead() != 0 && entry.word != *word {
+                    built.lead.set(k as usize, host.shift(entry.word));
+                }
                 changed |= entry.word != *word;
                 *word = entry.word;
                 *e = walked(*e, &entry);
             }
             built.owe();
             if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                let Some(place) = self.put_list(list, heap_key, host, &built.lead, &built.words) else {
                     built.made = false;
                     return None;
                 };
@@ -9110,6 +9233,45 @@ impl State {
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
+    }
+
+    /// A table's list `words` written into `list`'s scratch memory ([`State::place`]), behind
+    /// `lead` where lists have one ([`list_lead`]): its chunk and byte offset. (Room there begins
+    /// on 256 bytes, so what stands before the list does.)
+    fn put_list(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        lead: &Lead,
+        words: &[u32],
+    ) -> Option<(usize, u64)> {
+        let before = list_lead();
+        let (chunk, offset, to) = self.place(list, heap_key, host, before + words.len())?;
+        // SAFETY: room for both in the list's scratch memory, which nothing else writes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(lead.0.as_ptr(), to, before);
+            std::ptr::copy_nonoverlapping(words.as_ptr(), to.add(before), words.len());
+        }
+        Some((chunk, offset + before as u64 * 4))
+    }
+
+    /// The host GPU address of a root constant buffer over the list of the view table of root
+    /// parameter `table` (`larp_shader::emit::SLOT_LIST_BASE`), as the bind's lists were placed
+    /// just now ([`State::stage_lists`]): of what stands before the list. For a table the title
+    /// did not set, of the bind's first list: such a program read another list's words before,
+    /// too, and those are slots of views. None if the bind placed no list.
+    fn rooted_list(&self, table: u8) -> Option<u64> {
+        let starts = &self.scratch.starts;
+        let p = starts.iter().find(|p| p.slot == table).or_else(|| {
+            once!(table, "table list: a shader reads one of a table the title did not set");
+            starts.first()
+        })?;
+        let chunk = p.chunk as *mut std::ffi::c_void;
+        // SAFETY: the buffer of a scratch chunk, which the host list holds until its reset.
+        let chunk = unsafe { ID3D12Resource::from_raw_borrowed(&chunk) }?;
+        // SAFETY: a live buffer.
+        Some(unsafe { chunk.GetGPUVirtualAddress() } + p.offset - list_lead() as u64 * 4)
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):

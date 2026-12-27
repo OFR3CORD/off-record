@@ -269,7 +269,7 @@ impl Host {
 
     /// The error with the debug layer's messages since the last call, if
     /// the layer is on (`LARP_D3D12_DEBUG`).
-    fn explained(&self, e: windows::core::Error) -> String {
+    pub(crate) fn explained(&self, e: windows::core::Error) -> String {
         let mut text = err(e);
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
             return text;
@@ -384,7 +384,7 @@ impl Host {
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh

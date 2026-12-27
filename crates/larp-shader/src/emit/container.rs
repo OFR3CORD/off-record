@@ -72,7 +72,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // the rows sorted by register (unallocated last), those of one register by
+    // their name's place, not by column: an element listed later may stand in
+    // a lower column (`NORMAL.xyz` behind `TEXCOORD3.w`).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +92,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -113,6 +115,49 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+/// Gives a pixel program's inputs that share a register one interpolation mode, as the validator
+/// asks: an input the program never reads (`usage` 0) takes the mode of one it reads there. A
+/// console program may read one per vertex, which makes it `nointerpolation`, and leave its
+/// neighbour as declared. No value the program reads changes. Inputs that are read keep their
+/// modes, also where two of a register differ (none in the title's programs).
+pub(crate) fn one_mode_a_register(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        if inputs[i].usage != 0 || inputs[i].row.is_none() {
+            continue;
+        }
+        let read = inputs.iter().find(|e| e.usage != 0 && e.row == inputs[i].row).map(|e| e.interp);
+        if let Some(mode) = read {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
+/// Whether a mesh program's outputs (`vertex`, `primitive`) and a pixel program's `inputs` are a
+/// pair, element by element: every input has the output of its semantic in its type and columns
+/// (a per-vertex one in its register too), and no per-vertex output is one the pixel program does
+/// not ask for. System values are not looked at.
+pub(crate) fn pair_fits(vertex: &[SigElement], primitive: &[SigElement], inputs: &[SigElement]) -> Result<(), String> {
+    let same = |a: &SigElement, b: &SigElement| {
+        a.kind == 0 && b.kind == 0 && a.index == b.index && a.name.eq_ignore_ascii_case(&b.name)
+    };
+    for i in inputs.iter().filter(|i| i.kind == 0) {
+        let (o, row) = match vertex.iter().find(|o| same(o, i)) {
+            Some(o) => (o, o.row == i.row),
+            None => match primitive.iter().find(|o| same(o, i)) {
+                Some(o) => (o, true),
+                None => return Err(format!("no output for the input {}{}", i.name, i.index)),
+            },
+        };
+        if !(row && o.comp == i.comp && o.col == i.col && o.cols >= i.cols) {
+            return Err(format!("the output {}{} lies elsewhere than the input or is of another type", i.name, i.index));
+        }
+    }
+    match vertex.iter().find(|o| o.kind == 0 && !inputs.iter().any(|i| same(o, i))) {
+        Some(o) => Err(format!("an output no input asks for, {}{}", o.name, o.index)),
+        None => Ok(()),
+    }
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
@@ -449,6 +494,79 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn element(name: &str, row: u32, col: u8, cols: u8, interp: u8, usage: u8) -> SigElement {
+        SigElement { name: name.into(), index: 0, kind: 0, comp: 9, interp, row: Some(row), col, cols, usage, half: false }
+    }
+
+    /// The rows of a signature, by their names.
+    fn names_in_order(part: &[u8]) -> Vec<String> {
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
+        (0..word(0))
+            .map(|i| {
+                let name = &part[word(8 + 32 * i + 4)..];
+                String::from_utf8(name[..name.iter().position(|&b| b == 0).unwrap()].to_vec()).unwrap()
+            })
+            .collect()
+    }
+
+    /// The validator takes the entries of one register in the order of their names' places, which
+    /// is the order the elements are listed in, whatever columns they stand in. The registers and
+    /// columns themselves stay as they are.
+    #[test]
+    fn entries_of_one_register_follow_the_order_of_their_names() {
+        let listed = [
+            element("TEXCOORD3", 1, 3, 1, 2, 1),
+            element("NORMAL", 1, 0, 3, 2, 7),
+            element("COLOR", 0, 0, 4, 2, 15),
+        ];
+        let part = signature(&listed, true);
+        assert_eq!(names_in_order(&part), ["COLOR", "TEXCOORD3", "NORMAL"]);
+        // (register, columns) of each entry
+        let places: Vec<(u32, u8)> = (0..3)
+            .map(|i| {
+                let e = &part[8 + 32 * i..];
+                (u32::from_le_bytes(e[20..24].try_into().unwrap()), e[24])
+            })
+            .collect();
+        assert_eq!(places, [(0, 0b1111), (1, 0b1000), (1, 0b0111)]);
+    }
+
+    /// A mesh and a pixel program are a pair only if every input finds its output where it reads
+    /// it, and nothing is put out that is not asked for.
+    #[test]
+    fn a_pair_fits_element_by_element() {
+        let out = [element("NORMAL", 1, 0, 3, 2, 7), element("TEXCOORD", 2, 0, 2, 2, 3)];
+        let flat = [element("COLOR", 0, 0, 4, 1, 15)];
+        let fits = |inputs: &[SigElement]| pair_fits(&out, &flat, inputs);
+        // The case of a name does not count; a per-primitive output has registers of its own.
+        let asked = [element("normal", 1, 0, 3, 2, 7), element("TEXCOORD", 2, 0, 2, 2, 3), element("COLOR", 5, 0, 4, 1, 15)];
+        assert_eq!(fits(&asked), Ok(()));
+        assert!(fits(&asked[..1]).is_err(), "an output nobody asks for");
+        let with = |last: SigElement| fits(&[element("NORMAL", 1, 0, 3, 2, 7), last]);
+        assert_eq!(with(element("TEXCOORD", 2, 0, 2, 2, 3)), Ok(()));
+        assert!(with(element("TEXCOORD", 3, 0, 2, 2, 3)).is_err(), "another register");
+        assert!(with(element("TEXCOORD", 2, 1, 2, 2, 3)).is_err(), "another column");
+        assert!(with(element("TEXCOORD", 2, 0, 3, 2, 7)).is_err(), "more columns than are put out");
+        assert!(with(SigElement { index: 1, ..element("TEXCOORD", 2, 0, 2, 2, 3) }).is_err(), "another index");
+        assert!(with(SigElement { comp: 5, ..element("TEXCOORD", 2, 0, 2, 2, 3) }).is_err(), "another type");
+        let more = [element("NORMAL", 1, 0, 3, 2, 7), element("TEXCOORD", 2, 0, 2, 2, 3), element("TANGENT", 4, 0, 4, 2, 15)];
+        assert!(fits(&more).is_err(), "an input nobody puts out");
+    }
+
+    /// An input that is never read takes the mode of the one read in its register, and no other.
+    #[test]
+    fn an_unread_input_takes_the_mode_of_the_one_read_beside_it() {
+        let mut inputs = [
+            element("A", 0, 0, 2, 2, 0),
+            element("B", 0, 2, 2, 1, 3),
+            element("C", 1, 0, 2, 2, 0),
+            element("D", 2, 0, 1, 2, 1),
+            element("E", 2, 1, 1, 1, 1),
+        ];
+        one_mode_a_register(&mut inputs);
+        assert_eq!(inputs.each_ref().map(|e| e.interp), [1, 1, 2, 2, 1]);
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {

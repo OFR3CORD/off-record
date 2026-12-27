@@ -511,6 +511,15 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
+    /// Whether what shaders wrote through unordered access views before it is
+    /// ordered before what follows.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn orders_stores(&self) -> bool {
+        // (ALL, NON_PIXEL_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING.)
+        let shaders = self.sync[0] & (SYNC_ALL | 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | 0x2000) != 0;
+        shaders && (self.access[0] == ACCESS_COMMON || self.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -1183,6 +1192,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
             list.note_op(line);
         }
         recorded(list, wait.site());
+        stores(list, |s| s.global(&wait.global()));
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
@@ -1483,7 +1493,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
+            {
+                recorded(list, stats::SITE_TITLE);
+                stores(list, |s| {
+                    for global in &read.kept {
+                        s.global(global);
+                    }
+                    for &(resource, _) in &read.told {
+                        s.texture(resource);
+                    }
+                    for &resource in &read.ranged_named {
+                        s.texture(resource);
+                    }
+                });
+            }
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -2258,6 +2281,8 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
+    stores(list, |s| s.global(&FULL));
+    #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
@@ -2298,6 +2323,15 @@ pub(crate) struct Marks {
     /// each its texture, the host state the use needs and the use's place
     /// in the code: counted when the list is submitted ([`submitted`]).
     pending: Vec<(usize, u32, (&'static str, u32))>,
+    /// The writes through unordered access views no barrier has ordered yet
+    /// (`crate::unordered`).
+    stores: crate::unordered::Stores,
+}
+
+/// Diagnostics: `with` on the writes of `list` no barrier has ordered yet.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stores<R>(list: &HostList, with: impl FnOnce(&mut crate::unordered::Stores) -> R) -> R {
+    with(&mut marks(list).stores)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2728,6 +2762,7 @@ pub(crate) mod stats {
 
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
+        crate::unordered::report(frames);
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
         let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();

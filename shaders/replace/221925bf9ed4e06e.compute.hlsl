@@ -802,6 +802,14 @@ void comp_main()
             precise float _499 = (-0.0f) - _494;
             float _501 = (_298 && (_299 && ((1u == (3u & _475)) || ((2u == (7u & _475)) || (1u == (1u & (_475 >> 6u))))))) ? _499 : _494;
             uint _502 = asuint(_501);
+            // The depths of the quad's other pixels (console 0x17ef4-0x17f14: DPP with fi, the register of a lane that is off
+            // too). Read here, where every pixel that has a depth is: behind the branch that uses them the others are
+            // gone, and a read of a lane that is not there is not defined.
+            uint _502_quad = WaveGetLaneIndex() & 4294967292u;
+            uint _502_turn = (WaveGetLaneIndex() & 3u) << 1u;
+            uint _502_at177 = WaveReadLaneAt(_502, _502_quad | ((177u >> _502_turn) & 3u));
+            uint _502_at27 = WaveReadLaneAt(_502, _502_quad | ((27u >> _502_turn) & 3u));
+            uint _502_at78 = WaveReadLaneAt(_502, _502_quad | ((78u >> _502_turn) & 3u));
             bool _503 = 0.0f == _471;
             bool _65552;
             bool _67453;
@@ -18781,7 +18789,7 @@ void comp_main()
                             uint _55334 = _55324 | ((27u >> _55321) & 3u);
                             uint _55335 = WaveReadLaneAt(_55098, _55334);
                             float _55338 = rsqrt(mad(_55300, _55300, mad(_55327, _55327, _55329 ? 0.0f : _55328)));
-                            uint _55339 = WaveReadLaneAt(_502, _55334);
+                            uint _55339 = _502_at27;
                             precise float _55340 = _55313 * _55338;
                             bool _55341 = _55338 == 0.0f;
                             float _55343 = (_55329 || _55341) ? 0.0f : _55340;
@@ -18789,8 +18797,8 @@ void comp_main()
                             precise float _55348 = _55331 * _55343;
                             precise float _55353 = _55338 * _55300;
                             uint _55359 = _55324 | ((177u >> _55321) & 3u);
-                            uint _55360 = WaveReadLaneAt(_502, _55359);
-                            uint _55361 = WaveReadLaneAt(_502, _55325);
+                            uint _55360 = _502_at177;
+                            uint _55361 = _502_at78;
                             precise float _55363 = 1.0f / _42529;
                             uint _55364 = WaveReadLaneAt(_55098, _55359);
                             bool _55367 = _298 && (_299 && _55318);

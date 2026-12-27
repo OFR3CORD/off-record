@@ -70,15 +70,15 @@ What Off Record takes from Darner, with the commits the code cites:
   Jesper-Andersson) and waterfall loops over a register index (`969bdf54` by Jesper-Andersson); the shadow tile
   loop's bound (`4aa5ce6d` by Lucid); reflection repairs with Ray Reconstruction (`d7950894` by Paul Hachmang,
   `66d7c0c5` and `7b7acb84` by BitWuehler, `5dd36bb7`, `333c63ae` and `1a963c15` by luoshengjin, `2b62ac91`,
-  `024aed9c`, `cd1ef4ba`); the water reflections' resolve (`085dc5b9`); `LARP_ANISO`
+  `024aed9c`, `cd1ef4ba`); bright clouds in glass and water (`3918ba48`); the water reflections' resolve (`085dc5b9`); `LARP_ANISO`
   (`2290c495`); one rebuild for a walk through the upscaler modes (`850db4ef`); DLSS's jitter count (`ae6d50b3` by
   Jesper-Andersson, `a73884f1` by andrewpozdnakov7); polls that do not sleep (`bb4df555` by andrewpozdnakov7, after
   PR #659 by Nyutt and PR #538 by holoslicer); every form of the character decorations waited for (`c979c189`);
   cutscene bars on wide outputs
   (`3f015d91`); memory ranking (`5cc16033`, `67f13888`); trigger feedback at gear changes and for passengers
   (`f793db13`, `f3b383ea`); thick 3D textures (`0ab5dbef`); thread priorities (`0feb1b3e` by Davetheshrew-git); and the ideas behind
-  `LARP_ROOT_CONSTANTS` (`075bf172`, from Vodka's promoted bindings and the Whiskey fork), `LARP_HEAP_SPLIT`
-  (`b71ed859`) and `LARP_OWN_PACE` (`f6191ebe`), which are all off by default.
+  `LARP_ROOT_CONSTANTS` (`075bf172`, from Vodka's promoted bindings and the Whiskey fork, and `a16566fd`),
+  `LARP_ROOT_LISTS` (`72c9f222`), `LARP_HEAP_SPLIT` (`b71ed859`) and `LARP_OWN_PACE` (`f6191ebe`), which are all off by default.
 - The hot-path performance bundle (`698373f4`), supersampling (`3054daf6`), native 1440p (`43f6a740`,
   `c123732b`, `c87806e6`, `bb3dc1ba`, `f88bf0b7`), indirect draw fixes (`8d561758` by untried844), pipeline
   blob and crash handling fixes (`d085413c`, `ab62c47`), post-processing switches (`d5cb4901`, `fb6d6844`,
@@ -116,7 +116,8 @@ shows "worldsmith by worldsmithh".
   Taken in 0.2.0: ray-query guards (`d6710c4` by skuzadev, crediting Vados2343 #3699 and LiquidChrist), the
   streetlamp profile as a cube array (PandaChanMan #1221, also in LarpSandwich), integer textures in the material
   masks (found by fromthemoonx, #4684), the hair colour tables (#1881), and, through Darner, the water resolve
-  (Nerr/larp-nerr `f73e22b` through aqu1nex, #533, and PoolBoyVI, #1285).
+  (Nerr/larp-nerr `f73e22b` through aqu1nex, #533, and PoolBoyVI, #1285) and each draw's own root constants on
+  NVIDIA cards (#3894 by subbon, after #3213 by shiroaki193; `LARP_ROOT_CONSTANTS`, off by default).
 - **jaxe** by MrEikka, GPL-3.0-or-later: join wake-ups, heap feeds, async compute lists, queue and slab changes
   and shader emit changes (`64eb9a0`, `ef06405`, `66e37da`, `251ce4f`, `4da2e64`, amd branch `09023980`), and in
   0.2.0 the local lights' second shadow atlas with its tests (`6282ec2` by DexterZoo) and a log of bursts
@@ -128,7 +129,7 @@ shows "worldsmith by worldsmithh".
   **Layne/larp**: structures of cleaned positions built anew, comparison samplers' reduction, and the blur count's
   flags with Ray Reconstruction.
 - **Legend** (`c6d629b` by fixafail) by way of **FUNK** (`f0e5e5c`), GPL-3.0-or-later: the layer's own
-  texture writes told after their bytes are in. FUNK 2 `7ec1724`: the row shift behind `LARP_ROOT_CONSTANTS_IN_PLACE` (off by default).
+  texture writes told after their bytes are in. FUNK 2 `7ec1724`: the row shift behind `LARP_ROOT_CONSTANTS_IN_PLACE` (with `LARP_ROOT_CONSTANTS`, off by default).
 - **Vertex** 2.0.5 by GIMZZY, GPL-3.0-or-later: the driver cache (from WIESZJAKbuild v1.1.0 by WIESZJAK), the
   PGO build script, heap index kinds and the placement keep boost.
 - **DropItLikeItsHot** (larp-dilih) by RicerBoy, GPL-3.0-or-later: the Wave32 pin by c0ldpiston (`f6d3562`),

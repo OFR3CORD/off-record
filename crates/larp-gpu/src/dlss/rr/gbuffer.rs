@@ -22,7 +22,7 @@ pub(super) struct Slot {
 /// The last binding of the G-buffer pass `LARP_RR_GBUFFER` names.
 #[derive(Clone, Debug)]
 pub(crate) struct Bound {
-    /// The frame it was recorded for (`queue::presented() + 1` then).
+    /// Its stamp ([`super::World::stamp`]).
     pub frame: u64,
     /// The texture of each slot (0: a null view).
     pub(super) slots: Vec<Slot>,
@@ -30,12 +30,44 @@ pub(crate) struct Bound {
     pub size: [u32; 2],
 }
 
-static LATEST: Mutex<BTreeMap<u64, Bound>> = Mutex::new(BTreeMap::new());
+static LATEST: Mutex<Passes> = Mutex::new(Passes::new());
+
+/// The last binding of the G-buffer pass for each depth texture (by serial).
+pub(super) struct Passes(BTreeMap<u64, Bound>);
+
+impl Passes {
+    pub(super) const fn new() -> Passes {
+        Passes(BTreeMap::new())
+    }
+
+    /// The pass was bound with depth texture `depth`; those not bound for long are let go.
+    pub(super) fn note(&mut self, frame: u64, depth: u64, slots: Vec<Slot>, size: [u32; 2]) {
+        self.0.retain(|_, binding| super::fresh(binding.frame, frame));
+        if self.0.get(&depth).is_none_or(|binding| binding.frame <= frame) {
+            self.0.insert(depth, Bound { frame, slots, size });
+        }
+    }
+
+    pub(super) fn latest(&self, depth: u64) -> Option<&Bound> {
+        self.0.get(&depth)
+    }
+}
 
 /// The latest binding of the G-buffer pass for this depth texture.
 pub(crate) fn latest(depth: usize) -> Option<Bound> {
     let serial = crate::resource::host_copy_made(depth as crate::object::This)?.serial;
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).get(&serial).cloned()
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest(serial).cloned()
+}
+
+/// The formats of the last pass of four targets or more that was not the G-buffer pass
+/// ([`other`]).
+static OTHER: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The key of the last pass of four targets or more that is not the G-buffer pass, for the line of
+/// an upscale that finds no G-buffer: what the scene was drawn with instead, if it was.
+pub(super) fn other() -> String {
+    let formats = OTHER.lock().unwrap_or_else(|e| e.into_inner());
+    if formats.is_empty() { "none".to_owned() } else { pass_key(&formats) }
 }
 
 /// `pass:<f0>/<f1>/...`: a binding's key, as `LARP_RR_GBUFFER` takes it.
@@ -57,20 +89,19 @@ pub(crate) fn bound(handles: &[u64], depth: u64) {
     }
     let slots: Vec<Slot> = handles.iter().map(|&h| slot_of(h)).collect();
     if !matches(super::map(), &slots) {
+        if slots.len() >= 4 {
+            *OTHER.lock().unwrap_or_else(|e| e.into_inner()) = slots.iter().map(|s| s.view_format).collect();
+        }
         return;
     }
-    let frame = crate::queue::presented() + 1;
+    let frame = super::WORLD.stamp();
     let Some(depth) = crate::descriptor::dsv_record(depth).map(|r| describe(r.resource, r.depth_desc().map_or(0, |d| d.Format.0 as u32))) else {
         return;
     };
     if let Ok(width) = u32::try_from(depth.width)
         && fits(&slots, Some(depth), [width, depth.height])
     {
-        let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-        latest.retain(|_, binding| frame.saturating_sub(binding.frame) <= super::FRESH_FRAMES);
-        if latest.get(&depth.serial).is_none_or(|binding| binding.frame <= frame) {
-            latest.insert(depth.serial, Bound { frame, slots, size: [width, depth.height] });
-        }
+        LATEST.lock().unwrap_or_else(|e| e.into_inner()).note(frame, depth.serial, slots, [width, depth.height]);
     }
 }
 

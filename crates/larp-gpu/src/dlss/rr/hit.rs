@@ -124,7 +124,7 @@ pub(crate) fn note(list: &HostList, distance: usize, owners: usize, depth: usize
     let Some(view) = super::View::of_constants(constants) else { return };
     let Some(device) = crate::host::host().map(|host| &host.device) else { return };
     let Some(clock) = CLOCK.get_or_init(|| buffer(device)) else { return };
-    let frame = crate::queue::presented() + 1;
+    let frame = super::WORLD.stamp();
     let serials = [distance.serial, owners.serial];
     let stamp = {
         let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,7 +158,7 @@ pub(crate) fn note(list: &HostList, distance: usize, owners: usize, depth: usize
     }
 }
 
-pub(super) fn take(host: &HostList, frame: u64, depth: usize, jitter: [f32; 2], render: [u32; 2]) -> Option<Matched> {
+pub(super) fn take(host: &HostList, now: u64, depth: usize, jitter: [f32; 2], render: [u32; 2]) -> Option<Matched> {
     let clock = CLOCK.get()?.as_ref()?;
     let depth = resource::host_copy_made(depth as crate::object::This)?;
     let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,8 +174,7 @@ pub(super) fn take(host: &HostList, frame: u64, depth: usize, jitter: [f32; 2], 
             .iter()
             .rev()
             .find(|(seen, view)| {
-                (frame.saturating_sub(super::FRESH_FRAMES)..=frame.saturating_add(4)).contains(seen)
-                    && jitter_matches(view)
+                super::fresh(*seen, now) && jitter_matches(view)
             })
             .map(|(_, view)| *view)
     };
@@ -191,6 +190,6 @@ pub(super) fn take(host: &HostList, frame: u64, depth: usize, jitter: [f32; 2], 
     if route.serials != [distance_copy.serial, owners_copy.serial] {
         return None;
     }
-    tracing::trace!(frame, list = host as *const HostList as usize, serials = ?route.serials, depth = depth.serial, ?jitter, view_matched = view.is_some(), "RR hit tile bound");
+    tracing::trace!(frame = now, list = host as *const HostList as usize, serials = ?route.serials, depth = depth.serial, ?jitter, view_matched = view.is_some(), "RR hit tile bound");
     Some(Matched { resources: [distance, owners], view, stamp: [route.stamp.clone(), clock.clone()] })
 }

@@ -20,6 +20,9 @@ use larp_hle::modules::d3d12x::shader_replace;
 
 #[derive(Default)]
 struct Tally {
+    /// The DXIL of each shader that reached the checks, in order.
+    #[cfg(test)]
+    shaders: Vec<Vec<u8>>,
     containers: usize,
     duplicates: usize,
     programs: usize,
@@ -78,6 +81,9 @@ struct Tally {
     live_quads: usize,
     live_quad_kills: [usize; 2],
     live_quads_before: usize,
+    /// Programs with a lane that others read, or a sample's derivatives take, not as on the console,
+    /// by reason (`emit::lanes_left`).
+    lanes_left: BTreeMap<&'static str, usize>,
     /// Compute programs emitted as console waves in two host waves that meet around their LDS
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
@@ -130,6 +136,9 @@ impl Tally {
         self.unlisted += other.unlisted;
         self.io_programs += other.io_programs;
         self.io_raised += other.io_raised;
+        for (what, n) in other.lanes_left {
+            *self.lanes_left.entry(what).or_default() += n;
+        }
         self.interpolated += other.interpolated;
         self.vertex_values += other.vertex_values;
         self.compressed += other.compressed;
@@ -323,6 +332,13 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    println!(
+        "lanes left   {}",
+        match t.lanes_left.is_empty() {
+            true => "none: every lane that others read is as on the console".to_owned(),
+            false => t.lanes_left.iter().map(|(what, n)| format!("{n} programs: {what}")).collect::<Vec<_>>().join("; "),
+        }
+    );
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -490,13 +506,30 @@ fn translate_program(
                     None
                 }
             };
-            if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
+            if res.is_some() && raised.is_some() && structured.is_some() {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                // (the stages above are for the tally; the shader is the one the game makes)
+                match emit::translate_native(container, p.clone()) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        let left = emit::lanes_left();
+                        for what in left.iter().map(|l| l.what).collect::<std::collections::BTreeSet<_>>() {
+                            *t.lanes_left.entry(what).or_default() += 1;
+                        }
+                        if t.list {
+                            t.lines.extend(left.iter().map(|l| format!("{}  lanes left at {:#x}: {}", label(), l.offset, l.what)));
+                        }
+                        if let Some(why) = emit::live_quads_fell_back() {
+                            t.live_quads_before += 1;
+                            if t.list {
+                                t.lines.push(format!(
+                                    "{}  killed lanes leave at the kill, as before (going on with their quad: {why})",
+                                    label()
+                                ));
+                            }
+                        }
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -598,6 +631,8 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    #[cfg(test)]
+    t.shaders.push(shader.dxil.clone());
     if t.list && !shader.half_views.is_empty() {
         t.lines.push(format!(
             "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
@@ -882,6 +917,122 @@ fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
 /// `LARP_HOST_WAVE_ROWS`: only `1` (the spaces around it left out) stands for a card's yes.
 fn host_wave_rows_from_env(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
+}
+
+/// What the tool lists, validates and compares is the shader the game makes.
+#[cfg(test)]
+mod as_played_tests {
+    use super::*;
+    use larp_shader::native::{ResourceType, RootParam, StageIo, UsedResource};
+
+    /// What stands behind the lane branch of [`pixel`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Behind {
+        /// `image_sample`: the quad's derivatives.
+        Sample,
+        /// `v_mov_b32` with DPP across x: a lane of the quad.
+        Quad,
+        /// `v_mul_f32`: the lane's own.
+        Own,
+    }
+
+    /// A pixel program that takes a branch on its lane's number (lanes 0 and 1 of a quad go in, `inner`:
+    /// behind a second one inside it) and there makes the colour it exports.
+    fn pixel(behind: Behind, inner: bool) -> NativeProgram {
+        const EXEC: u32 = 126;
+        let load = |op: u32, dst: u32, base: u32| [0xF400_0000 | op << 18 | dst << 6 | base >> 1, 125 << 25];
+        let vop1 = |op: u32, dst: u32, src: u32| 0x7E00_0000 | dst << 17 | op << 9 | src;
+        let vop2 = |op: u32, dst: u32, b: u32, a: u32| op << 25 | dst << 17 | b << 9 | a;
+        let below = |n: u32| 0x7C00_0000 | 0xC4 << 17 | 4 << 9 | 128 + n; // v_cmp_gt_u32 vcc_lo, n, v4
+        let narrow = |save: u32| 0xBE80_0000 | save << 16 | 0x3C << 8 | 106; // s_and_saveexec_b32 save, vcc_lo
+        let widen = |save: u32| 0x8000_0000 | 0x10 << 23 | EXEC << 16 | save << 8 | EXEC; // s_or_b32
+        let body: Vec<u32> = match behind {
+            Behind::Sample => vec![
+                vop2(0x08, 6, 5, 240), // v_mul_f32 v6, 0.5, v5
+                vop1(0x01, 7, 240),    // v_mov_b32 v7, 0.5
+                // image_sample v[8:11], v[6:7], s[16:23], s[24:27] dmask:0xf dim:2D
+                0x3C << 26 | 0x20 << 18 | 0xF << 8 | 1 << 3,
+                (24 >> 2) << 21 | (16 >> 2) << 16 | 8 << 8 | 6,
+            ],
+            // v_mov_b32 v8, v5: lanes 1, 0, 3, 2 of the quad, bound_ctrl and fi
+            Behind::Quad => vec![vop1(0x01, 8, 0xFA), 0xFF << 24 | 3 << 18 | 0xB1 << 8 | 5],
+            Behind::Own => vec![vop2(0x08, 8, 5, 240)],
+        };
+        let mut words = vec![0xBE80_0380 | 1 << 16, 0xBE80_0380 | 3 << 16]; // s1, s3 = 0
+        words.extend(load(3, 16, 0)); // s_load_dwordx8 s[16:23], s[0:1], 0
+        words.extend(load(2, 24, 2)); // s_load_dwordx4 s[24:27], s[2:3], 0
+        words.extend([0xD400_0000 | 0x365 << 16 | 4, 128 << 18 | 128 << 9 | 193]); // v_mbcnt_lo_u32_b32 v4, -1, 0
+        words.push(vop1(0x06, 5, 256 + 4)); // v_cvt_f32_u32 v5, v4
+        words.extend((8..12).map(|r| vop1(0x01, r, 128)));
+        let within = body.len() as u32;
+        if inner {
+            words.extend([below(3), narrow(29), 0xBF88_0000 | within + 4]); // s_cbranch_execz
+        }
+        words.extend([below(2), narrow(28), 0xBF88_0000 | within]);
+        words.extend(body);
+        words.push(widen(28));
+        if inner {
+            words.push(widen(29));
+        }
+        words.extend([0xF800_180F, 0x0B0A_0908, 0xBF81_0000]); // exp mrt0 v8, v9, v10, v11 done vm; s_endpgm
+        let table = |user_data: u8, slot: u8| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind: ResourceType, dwords: u8, user_data: u8, slot: u8| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![table(0, 0), table(2, 1)],
+            used: vec![used(ResourceType::Srv, 8, 0, 0), used(ResourceType::Sampler, 4, 2, 1)],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+                cb_shader_mask: 0xF,
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_tool_makes_the_shader_the_game_makes() {
+        let container = Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        for behind in [Behind::Sample, Behind::Quad, Behind::Own] {
+            for inner in [false, true] {
+                let what = format!("{behind:?}, inner {inner}");
+                let native = pixel(behind, inner);
+                let game = emit::translate_native(&container, native.clone()).unwrap_or_else(|e| panic!("{what}: {e}")).dxil;
+                let mut t = Tally::default();
+                let mut checks = Checks { validator: None, host: None };
+                assert!(translate_program(&container, "as_played", &native, &|| what.clone(), &mut t, &mut checks), "{what}");
+                assert!(t.shaders == [game.clone()], "{what}: the tool's shader is another one than the game's");
+                // The control: the per-lane form, which the tool once listed, is another program
+                // where the branch leaves lanes of a quad out that the block reads.
+                let p = larp_shader::spill::build(&native).expect("built");
+                let st = structure::structure(&p).expect("structured");
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+                let raised = io::raise(&p, &native).expect("I/O");
+                let lanes = emit::emit(&container, &native, &p, &st, &raised, &res).expect("emitted").dxil;
+                assert_eq!(lanes == game, behind == Behind::Own, "{what}: whether the quad's branches make a difference");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,22 @@ fn the_fallback_without_the_geometry_stage_passed_over_is_not_refused() {
     assert_eq!(retries, 1);
 }
 
+/// A compute pipeline's creation (no geometry stage): passed over under
+/// `off-record warm` because its blob is on disk, it is not refused (it was
+/// said as "host pipeline: refused, Operation aborted"); one the host
+/// refuses still is, and neither is tried twice.
+#[test]
+fn a_compute_pipeline_passed_over_is_not_refused() {
+    let (made, asked, retries) = run(false, &[Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+    assert_eq!((asked, retries), (vec![false], 0));
+    let (made, asked, retries) = run(false, &[Outcome::Refused]);
+    assert!(matches!(made, Fallback::Refused(ref e) if e.code() == E_INVALIDARG), "{made:?}");
+    assert_eq!((asked, retries), (vec![false], 0));
+    let (made, ..) = run(false, &[Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
+}
+
 #[test]
 fn a_pipeline_passed_over_with_the_geometry_stage_is_not_tried_without_it() {
     let (made, asked, retries) = run(true, &[Outcome::PassedOver]);

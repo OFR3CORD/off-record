@@ -133,7 +133,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch", "+supersampling"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "+title_menu", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -183,7 +183,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+sun_shadow_rays", "+fuller_reflections", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+sun_shadow_rays", "+fuller_reflections", "+ray_reconstruction", "+graphics_preset"]),
         ],
     ),
     (
@@ -1444,7 +1444,7 @@ fn key_row(item: Item) -> menu::ControlRow {
 }
 
 /// Whether a change of start option `key` (`super::extra::STARTS`) takes effect at once.
-fn start_now(key: &str) -> bool {
+pub(super) fn start_now(key: &str) -> bool {
     matches!(key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
         || key.starts_with("panel_")
         || key.starts_with("vibration_")

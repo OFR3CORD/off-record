@@ -1140,6 +1140,184 @@ fn supersampling(window: Option<(u32, u32)>, series_s: bool) {
     }
 }
 
+/// Whether a choice of the settings menu may change a pipeline the title makes. A play start sets
+/// the choice's variable, a pre-compile (`off-record warm`) only where it may ([`pipeline_choices`]):
+/// with a variable on the wrong side either the first play refuses the list the pre-compile wrote,
+/// or a play takes a list whose pipelines are not its own. The second is the worse one: a new row
+/// is [`Pipelines`](Changes::Pipelines) until the code read says otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Changes {
+    /// It may: the variable is part of the warm list's identity, and the pre-compile sets it too.
+    Pipelines,
+    /// It does not: the variable is in the list's `RUNTIME_ONLY` (`larp_gpu` `pipeline::manifest`).
+    NoPipeline,
+}
+use Changes::{NoPipeline, Pipelines};
+
+/// The settings menu's choices handed over as variables: the choice's key, its variable, its side,
+/// and the variable's value for the choice's (`None`: nothing handed over).
+type MenuChoice = (&'static str, &'static str, Changes, fn(&str) -> Option<&'static str>);
+const MENU_CHOICES: &[MenuChoice] = &[
+    ("controls", "LARP_CONTROLS", NoPipeline, |v| match v {
+        "mnk" => Some("mnk"),
+        "pad" => Some("pad"),
+        _ => None,
+    }),
+    ("prompts", "LARP_PROMPTS", NoPipeline, |v| match v {
+        "xbox" => Some("xbox"),
+        "playstation" => Some("playstation"),
+        "keys" => Some("keys"),
+        _ => None,
+    }),
+    ("ds_triggers", "LARP_DS_TRIGGERS", NoPipeline, |v| match v {
+        "0" => Some("0"),
+        "1" => Some("1"),
+        _ => None,
+    }),
+    ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", NoPipeline, |v| match v {
+        "medium" => Some("medium"),
+        "weak" => Some("weak"),
+        "off" => Some("off"),
+        _ => None,
+    }),
+    ("ds_lightbar", "LARP_DS_LIGHTBAR", NoPipeline, |v| match v {
+        "off" => Some("off"),
+        "blue" => Some("blue"),
+        "red" => Some("red"),
+        "amber" => Some("amber"),
+        "magenta" => Some("magenta"),
+        "white" => Some("white"),
+        _ => None,
+    }),
+    ("ds_haptics", "LARP_DS_HAPTICS", NoPipeline, |v| match v {
+        "0" => Some("0"),
+        "1" => Some("1"),
+        _ => None,
+    }),
+    ("haptics_gain", "LARP_HAPTICS_GAIN_DB", NoPipeline, |v| match v {
+        "0" => Some("0"),
+        "4" => Some("4"),
+        "6" => Some("6"),
+        "8" => Some("8"),
+        "10" => Some("10"),
+        "12" => Some("12"),
+        "14" => Some("14"),
+        _ => None,
+    }),
+    ("mfg_unlocker", "LARP_MFG_UNLOCKER", NoPipeline, |v| (v == "1").then_some("1")),
+    ("fg_backend", "LARP_FG_BACKEND", NoPipeline, |v| (v == "streamline").then_some("streamline")),
+    ("perf_overlay", "LARP_PERF_OVERLAY", NoPipeline, |v| match v {
+        "mini" => Some("mini"),
+        "1" | "medium" => Some("medium"),
+        _ => None,
+    }),
+    ("advisor", "LARP_NO_ADVISOR", NoPipeline, |v| (v == "0").then_some("1")),
+    ("stretch", "LARP_STRETCH", NoPipeline, |v| (v == "1").then_some("1")),
+    // Shader compile speed (`larp_gpu` `make::CompileSpeed`); normal hands nothing over.
+    ("shader_compile_speed", "LARP_COMPILE_SPEED", NoPipeline, |v| match v {
+        "fast" => Some("fast"),
+        "max" => Some("max"),
+        _ => None,
+    }),
+    // Ray-traced sun shadow rays (`larp_gpu::sun_rays`); default hands nothing over.
+    ("sun_shadow_rays", "LARP_SUN_RAYS", Pipelines, sun_rays_setting),
+    // Fuller ray-traced reflections (`crate::reflections`); off hands nothing over.
+    ("fuller_reflections", "LARP_RT_REFLECTIONS", NoPipeline, fuller_reflections_setting),
+    // DLSS Ray Reconstruction (`larp_gpu::dlss::rr`); off hands nothing over.
+    ("ray_reconstruction", "LARP_RR", Pipelines, |v| (v == "1").then_some("1")),
+    // The tables' constants as root constant buffers (`larp_shader::emit::rooted_constants`); default leaves
+    // it to [`ROOT_CONSTANTS`].
+    ("root_constants", "LARP_ROOT_CONSTANTS", Pipelines, |v| (v == "0").then_some("0")),
+    // The title's own settings menu with its graphics page (`larp_hle::titlemenu`), a test; off hands nothing over.
+    ("title_menu", "LARP_TITLE_MENU", NoPipeline, title_menu_setting),
+    // Supersampling (`larp_core::supersample`, Darner 3054daf6).
+    ("supersampling", "LARP_SUPERSAMPLING", NoPipeline, |v| match v {
+        "1.25" => Some("1.25"),
+        "1.5" => Some("1.5"),
+        "2" => Some("2"),
+        _ => None,
+    }),
+    ("display_mode", "LARP_DISPLAY_MODE", NoPipeline, |v| (v == "borderless").then_some("borderless")),
+    ("panel_corner", "LARP_PANEL_CORNER", NoPipeline, |v| match v {
+        "top-right" => Some("top-right"),
+        "bottom-left" => Some("bottom-left"),
+        "bottom-right" => Some("bottom-right"),
+        _ => None,
+    }),
+    ("panel_opacity", "LARP_PANEL_OPACITY", NoPipeline, |v| match v {
+        "0" => Some("0"),
+        "25" => Some("25"),
+        "75" => Some("75"),
+        "100" => Some("100"),
+        _ => None,
+    }),
+    ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", NoPipeline, |v| (v == "0").then_some("0")),
+    ("panel_gpu_temp", "LARP_PANEL_GPU_TEMP", NoPipeline, |v| (v == "1").then_some("1")),
+    ("panel_scale", "LARP_PANEL_SCALE", NoPipeline, |v| match v {
+        "50" => Some("50"),
+        "60" => Some("60"),
+        "70" => Some("70"),
+        "80" => Some("80"),
+        "90" => Some("90"),
+        "110" => Some("110"),
+        "120" => Some("120"),
+        "130" => Some("130"),
+        "140" => Some("140"),
+        "150" => Some("150"),
+        _ => None,
+    }),
+    ("panel_color", "LARP_PANEL_COLOR", NoPipeline, |v| match v {
+        "plum" => Some("plum"),
+        "graphite" => Some("graphite"),
+        "navy" => Some("navy"),
+        "petrol" => Some("petrol"),
+        "forest" => Some("forest"),
+        "wine" => Some("wine"),
+        "violet" => Some("violet"),
+        "brown" => Some("brown"),
+        "midnight" => Some("midnight"),
+        _ => None,
+    }),
+];
+
+/// What the settings menu's file hands over as variables, read here for a play ([`menu_choices`]) and a
+/// pre-compile ([`pipeline_choices`]) alike: each choice on a side `wanted` says, unless `fixed` says that the
+/// environment has its variable or, for Ray Reconstruction, `refused` says why this run does without it.
+fn menu_chosen(
+    settings: &Path,
+    wanted: impl Fn(Changes) -> bool,
+    fixed: impl Fn(&str) -> bool,
+    refused: impl Fn() -> Option<&'static str>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut chosen = Vec::new();
+    for &(key, var, changes, to) in MENU_CHOICES {
+        if !wanted(changes) || fixed(var) {
+            continue;
+        }
+        let Some(to) = larp_hle::settings::menu_value(settings, key).as_deref().and_then(to) else { continue };
+        if var == "LARP_RR"
+            && let Some(why) = refused()
+        {
+            println!("settings       menu: Ray Reconstruction not used in this run: {why}");
+            continue;
+        }
+        chosen.push((var, to));
+    }
+    chosen
+}
+
+/// Sets the variables of [`menu_chosen`]. Before any thread of ours reads the environment.
+fn take_menu_choices(settings: &Path, wanted: impl Fn(Changes) -> bool) {
+    let fixed = |var: &str| std::env::var_os(var).is_some();
+    let refused = || rr_refused(upscaler_chosen(settings).as_deref(), larp_hle::dlss::nvidia_card);
+    for (var, to) in menu_chosen(settings, wanted, fixed, refused) {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(var, to) };
+        larp_hle::settings::set_by_menu(var);
+        println!("settings       menu: {var}={to}");
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1152,149 +1330,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 23] = [
-        ("controls", "LARP_CONTROLS", |v| match v {
-            "mnk" => Some("mnk"),
-            "pad" => Some("pad"),
-            _ => None,
-        }),
-        ("prompts", "LARP_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "playstation" => Some("playstation"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
-            "medium" => Some("medium"),
-            "weak" => Some("weak"),
-            "off" => Some("off"),
-            _ => None,
-        }),
-        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
-            "off" => Some("off"),
-            "blue" => Some("blue"),
-            "red" => Some("red"),
-            "amber" => Some("amber"),
-            "magenta" => Some("magenta"),
-            "white" => Some("white"),
-            _ => None,
-        }),
-        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
-            "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
-            _ => None,
-        }),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
-            _ => None,
-        }),
-        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        // Shader compile speed (`larp_gpu` `make::CompileSpeed`); normal hands nothing over.
-        ("shader_compile_speed", "LARP_COMPILE_SPEED", |v| match v {
-            "fast" => Some("fast"),
-            "max" => Some("max"),
-            _ => None,
-        }),
-        // Ray-traced sun shadow rays (`larp_gpu::sun_rays`); default hands nothing over.
-        ("sun_shadow_rays", "LARP_SUN_RAYS", sun_rays_setting),
-        // Fuller ray-traced reflections (`crate::reflections`); off hands nothing over.
-        ("fuller_reflections", "LARP_RT_REFLECTIONS", fuller_reflections_setting),
-        // Supersampling (`larp_core::supersample`, Darner 3054daf6).
-        ("supersampling", "LARP_SUPERSAMPLING", |v| match v {
-            "1.25" => Some("1.25"),
-            "1.5" => Some("1.5"),
-            "2" => Some("2"),
-            _ => None,
-        }),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
-        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-            "top-right" => Some("top-right"),
-            "bottom-left" => Some("bottom-left"),
-            "bottom-right" => Some("bottom-right"),
-            _ => None,
-        }),
-        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "75" => Some("75"),
-            "100" => Some("100"),
-            _ => None,
-        }),
-        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("panel_gpu_temp", "LARP_PANEL_GPU_TEMP", |v| (v == "1").then_some("1")),
-        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-            "50" => Some("50"),
-            "60" => Some("60"),
-            "70" => Some("70"),
-            "80" => Some("80"),
-            "90" => Some("90"),
-            "110" => Some("110"),
-            "120" => Some("120"),
-            "130" => Some("130"),
-            "140" => Some("140"),
-            "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
-            _ => None,
-        }),
-    ];
-    for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
-            // SAFETY: at the start, before any thread of ours reads the environment.
-            unsafe { std::env::set_var(var, to) };
-            larp_hle::settings::set_by_menu(var);
-            println!("settings       menu: {var}={to}");
-        }
-    }
-    // The settings file's anisotropic filtering (`larp_gpu::aniso`), unless LARP_ANISO is set.
-    if std::env::var_os("LARP_ANISO").is_none()
-        && let Some(to) = larp_hle::settings::layer_value(&settings, "anisotropic_filtering").as_deref().and_then(aniso_setting)
-    {
-        // SAFETY: at the start, before any thread of ours reads the environment.
-        unsafe { std::env::set_var("LARP_ANISO", to) };
-        println!("settings       anisotropic_filtering: LARP_ANISO={to}");
-    }
-    // The settings file's sun shadow rays (`larp_gpu::sun_rays`), unless LARP_SUN_RAYS is set
-    // (by the environment, or just above by the menu's row).
-    if std::env::var_os("LARP_SUN_RAYS").is_none()
-        && let Some(to) = larp_hle::settings::layer_value(&settings, "rt_sun_shadow_rays").as_deref().and_then(sun_rays_setting)
-    {
-        // SAFETY: at the start, before any thread of ours reads the environment.
-        unsafe { std::env::set_var("LARP_SUN_RAYS", to) };
-        println!("settings       rt_sun_shadow_rays: LARP_SUN_RAYS={to}");
-    }
+    take_menu_choices(&settings, |_| true);
+    file_pipeline_choices(&settings);
+    own_pipeline_defaults();
     // The settings file's fuller reflections (`crate::reflections`), unless LARP_RT_REFLECTIONS is set
     // (by the environment, or just above by the menu's switch).
     if std::env::var_os("LARP_RT_REFLECTIONS").is_none()
@@ -1307,6 +1345,73 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
+
+/// The settings file's choices that change pipelines, each unless its variable is set.
+fn file_pipeline_choices(settings: &Path) {
+    // The settings file's anisotropic filtering (`larp_gpu::aniso`), unless LARP_ANISO is set.
+    if std::env::var_os("LARP_ANISO").is_none()
+        && let Some(to) = larp_hle::settings::layer_value(settings, "anisotropic_filtering").as_deref().and_then(aniso_setting)
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("LARP_ANISO", to) };
+        println!("settings       anisotropic_filtering: LARP_ANISO={to}");
+    }
+    // The settings file's sun shadow rays (`larp_gpu::sun_rays`), unless LARP_SUN_RAYS is set
+    // (by the environment, or just above by the menu's row).
+    if std::env::var_os("LARP_SUN_RAYS").is_none()
+        && let Some(to) = larp_hle::settings::layer_value(settings, "rt_sun_shadow_rays").as_deref().and_then(sun_rays_setting)
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("LARP_SUN_RAYS", to) };
+        println!("settings       rt_sun_shadow_rays: LARP_SUN_RAYS={to}");
+    }
+}
+
+/// For `off-record warm`: of what [`menu_choices`] takes over for a play, the choices that change
+/// pipelines, in its order, so that the pre-compile makes and lists the play's pipelines.
+/// `settings`: the title's settings file. Before any thread of ours reads the environment.
+pub fn pipeline_choices(settings: &Path) {
+    take_menu_choices(settings, |changes| changes == Pipelines);
+    file_pipeline_choices(settings);
+    own_pipeline_defaults();
+}
+
+/// What a play and a pre-compile ask of `LARP_ROOT_CONSTANTS` where neither the environment nor the
+/// settings menu says anything: `nvidia` (on with an NVIDIA card, off with every other) or `0` (off).
+/// It stands here and not in the translator, whose text is in the shader cache's key: shaders prepared
+/// under either word stay good when this one changes.
+const ROOT_CONSTANTS: &str = "0";
+
+/// The same for `LARP_ROOT_LISTS` (the lists of the tables' views as constants,
+/// `larp_shader::emit::rooted_lists`): `nvidia` or `0`. Said even where it is `0`: the shader cache's
+/// key holds the word, so shaders prepared with it stay good.
+const ROOT_LISTS: &str = "0";
+
+/// `LARP_ROOT_LISTS` beside `constants`, what stands for `LARP_ROOT_CONSTANTS`: where those are off,
+/// by the menu's Off or by the environment, the lists are off too.
+fn root_lists_beside(constants: &str) -> &'static str {
+    if constants.trim() == "0" { "0" } else { ROOT_LISTS }
+}
+
+/// Sets [`ROOT_CONSTANTS`] and [`ROOT_LISTS`], for a play ([`menu_choices`]) and a pre-compile
+/// ([`pipeline_choices`]) alike. Before any thread of ours reads the environment, and after the
+/// menu's choices.
+fn own_pipeline_defaults() {
+    let ask = |var: &'static str, word: &'static str| -> String {
+        if let Some(said) = std::env::var_os(var) {
+            return said.to_string_lossy().into_owned();
+        }
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(var, word) };
+        // (Not the player's own setting of the variable: the menu's row stays free to choose.)
+        larp_hle::settings::set_by_menu(var);
+        println!("settings       default: {var}={word}");
+        word.to_owned()
+    };
+    let constants = ask("LARP_ROOT_CONSTANTS", ROOT_CONSTANTS);
+    ask("LARP_ROOT_LISTS", root_lists_beside(&constants));
+}
+
 /// The menu's `sun_shadow_rays` or the settings file's `rt_sun_shadow_rays` as `LARP_SUN_RAYS` takes it: 1, 2 or 4;
 /// `default`, nothing and anything else leave the layer's own count (`larp_gpu::sun_rays::DEFAULT`).
 fn sun_rays_setting(value: &str) -> Option<&'static str> {
@@ -1331,6 +1436,59 @@ mod sun_rays_setting_tests {
         }
     }
 }
+/// The upscaler this run starts with, as written: the environment's, else the settings file's.
+fn upscaler_chosen(settings: &Path) -> Option<String> {
+    std::env::var("LARP_UPSCALER").ok().filter(|v| !v.trim().is_empty()).or_else(|| larp_hle::settings::layer_value(settings, "upscaler"))
+}
+
+/// Why the menu's Ray Reconstruction is not handed over, if it is not. The start could fall back to DLSS
+/// or FSR by itself, but with `LARP_RR=1` every shader would be made in Ray Reconstruction's form for
+/// nothing, and `LARP_RT_REFLECTIONS` left out. The default upscaler is DLSS where the card has it.
+fn rr_refused(upscaler: Option<&str>, nvidia: impl Fn() -> bool) -> Option<&'static str> {
+    let upscaler = upscaler.map(|u| u.trim().to_ascii_lowercase());
+    if !matches!(upscaler.as_deref(), None | Some("" | "default" | "dlss" | "1")) {
+        return Some("it needs the DLSS upscaler, and another one is chosen");
+    }
+    (!nvidia()).then_some("it needs an NVIDIA RTX card, and Windows names none")
+}
+
+#[cfg(test)]
+mod rr_refused_tests {
+    use super::rr_refused;
+
+    #[test]
+    fn ray_reconstruction_needs_dlss_and_an_nvidia_card() {
+        for dlss in [None, Some("default"), Some("dlss"), Some(" DLSS "), Some("1")] {
+            assert_eq!(rr_refused(dlss, || true), None, "{dlss:?}");
+            assert!(rr_refused(dlss, || false).is_some_and(|why| why.contains("NVIDIA")), "{dlss:?}");
+        }
+        for other in ["fsr", "off", "dittosr", "0", "2", "3"] {
+            // (The card is not asked for where the upscaler already says no.)
+            assert!(rr_refused(Some(other), || unreachable!()).is_some_and(|why| why.contains("DLSS upscaler")), "{other}");
+        }
+    }
+}
+
+/// The menu's `title_menu` as `LARP_TITLE_MENU` takes it: only On (`1`) says anything, and it
+/// asks for the title's graphics page with F10's own rows on it (no test run's words): whoever turns
+/// the page on finds both in one place.
+fn title_menu_setting(value: &str) -> Option<&'static str> {
+    (value == "1").then_some("ours")
+}
+
+#[cfg(test)]
+mod title_menu_setting_tests {
+    use super::title_menu_setting;
+
+    #[test]
+    fn only_on_asks_for_the_page_with_our_rows() {
+        assert_eq!(title_menu_setting("1"), Some("ours"));
+        for other in ["0", "", "off", "default", "graphics", "ours", "2"] {
+            assert_eq!(title_menu_setting(other), None, "{other}");
+        }
+    }
+}
+
 /// The menu's `fuller_reflections` as `LARP_RT_REFLECTIONS` takes it: only On (`1`) says anything.
 fn fuller_reflections_setting(value: &str) -> Option<&'static str> {
     (value == "1").then_some("full")
@@ -1357,6 +1515,84 @@ fn aniso_setting(value: &str) -> Option<&'static str> {
         "8" => Some("8"),
         "16" => Some("16"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod menu_choice_tests {
+    use super::{Changes, MENU_CHOICES, ROOT_CONSTANTS, ROOT_LISTS, menu_chosen, root_lists_beside};
+    use larp_hle::modules::d3d12x::changes_no_pipeline;
+
+    /// A pre-compile takes from the menu's file what a play takes and what changes pipelines, Ray
+    /// Reconstruction among it: else the next play makes the pipelines, or at least their list, a second time.
+    #[test]
+    fn a_pre_compile_takes_the_plays_choices_that_change_pipelines() {
+        let dir = std::env::temp_dir().join(format!("larp-menu-chosen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let file = "ray_reconstruction = 1\nsun_shadow_rays = 4\ndisplay_mode = borderless\ntitle_menu = 1\npanel_scale = 80\n";
+        std::fs::write(dir.join("menu_style.ini"), file).unwrap();
+        let play = |fixed: &str, refused: Option<&'static str>| menu_chosen(&settings, |_| true, |v| v == fixed, || refused);
+        let warm = |fixed: &str, refused: Option<&'static str>| {
+            menu_chosen(&settings, |c| c == Changes::Pipelines, |v| v == fixed, || refused)
+        };
+        assert_eq!(warm("", None), [("LARP_SUN_RAYS", "4"), ("LARP_RR", "1")]);
+        // Without Ray Reconstruction where the play goes without it, and nothing the environment has.
+        assert_eq!(warm("", Some("another upscaler")), [("LARP_SUN_RAYS", "4")]);
+        assert_eq!(warm("LARP_RR", None), [("LARP_SUN_RAYS", "4")]);
+        for (fixed, refused) in [("", None), ("", Some("another upscaler")), ("LARP_RR", None), ("LARP_SUN_RAYS", None)] {
+            let mut of_play = play(fixed, refused);
+            assert!(of_play.contains(&("LARP_DISPLAY_MODE", "borderless")));
+            of_play.retain(|(var, _)| !changes_no_pipeline(var));
+            assert_eq!(warm(fixed, refused), of_play, "{fixed} {refused:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Root constants: the menu's Off hands `0` over, and the menu cannot ask for more than the
+    /// program does by itself, which never asks for them with a card that is not NVIDIA's.
+    #[test]
+    fn root_constants_can_be_turned_off_in_the_menu_and_not_on() {
+        let to = MENU_CHOICES.iter().find(|c| c.0 == "root_constants").expect("its row").3;
+        assert_eq!([to("0"), to(""), to("1"), to("nvidia")], [Some("0"), None, None, None]);
+        assert!(["nvidia", "0"].contains(&ROOT_CONSTANTS), "{ROOT_CONSTANTS}");
+    }
+
+    /// The menu's Off for the constants turns the lists off as well; with them on, by whatever word,
+    /// the lists are what the program asks for by itself, never more than with an NVIDIA card.
+    #[test]
+    fn root_lists_go_off_with_the_constants() {
+        assert_eq!([root_lists_beside("0"), root_lists_beside(" 0 ")], ["0", "0"]);
+        assert_eq!([root_lists_beside("nvidia"), root_lists_beside("1")], [ROOT_LISTS, ROOT_LISTS]);
+        assert!(["nvidia", "0"].contains(&ROOT_LISTS), "{ROOT_LISTS}");
+    }
+
+    /// Each row's side is the warm list's: a row said to change no pipeline whose variable is in the
+    /// list's identity makes the first play after a pre-compile refuse the list; the other way round
+    /// a play would take a list made with another choice.
+    #[test]
+    fn every_menu_choice_stands_on_the_side_the_warm_list_takes_it_on() {
+        for &(key, var, changes, _) in MENU_CHOICES {
+            assert_eq!(changes_no_pipeline(var), changes == Changes::NoPipeline, "{key}: {var} is {changes:?} here");
+        }
+    }
+
+    /// A new row of the settings menu that is read at the start has to be decided on here: one with
+    /// a variable by a row of [`MENU_CHOICES`] (which says its side), one without by its name below.
+    #[test]
+    fn every_menu_row_read_at_the_start_is_decided_on() {
+        // No variable: `off-record run`'s own numbers for memory, a preset that writes other options, and whether
+        // the panel is shown (`larp_gpu` `overlay::panels`).
+        const WITHOUT: [&str; 4] = ["stream_budget", "card_budget", "graphics_preset", "panel_shown"];
+        for (key, first) in larp_hle::settings::menu_start_rows() {
+            match first.filter(|f| f.starts_with("LARP_")) {
+                Some(var) => assert!(
+                    MENU_CHOICES.iter().any(|c| c.0 == key && c.1 == var),
+                    "the menu's new row {key} ({var}): add it to MENU_CHOICES and say whether it may change a pipeline"
+                ),
+                None => assert!(WITHOUT.contains(&key), "the menu's new row {key} has no variable: may it change a pipeline?"),
+            }
+        }
     }
 }
 

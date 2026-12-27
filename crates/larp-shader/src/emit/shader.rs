@@ -119,6 +119,34 @@ pub const fn is_direct_constant_slot(slot: u8) -> bool {
     slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
 }
 
+/// `b<SLOT_LIST_BASE + p>` in [`ROOT_CBV_SPACE`]: a root constant buffer the host binds over the
+/// list of the view table of root parameter `p` ([`SLOT_TABLES`]), for a program that loads
+/// descriptors of the table from places fixed in its code (`super::rooted_lists`): [`LIST_LEAD`]
+/// dwords that hold how early each view begins, then the list's dwords. Clear of
+/// [`SLOT_DIRECT_BASE`]'s slots and of every slot of ours above. After Darner 72c9f222 by
+/// trustno1-coder (GPL-3.0-or-later).
+pub const SLOT_LIST_BASE: u8 = 160;
+/// The dwords before a table's list that hold the [`SLOT_SHIFTS`] of each view it names, in
+/// steps of 4 bytes: two bits an entry, the first in the lowest bits, of its first
+/// [`LIST_LEAD`]` * 16` entries (0 for a dword that names bytes by their place,
+/// [`BYTES_IN_HEAP`]). Written with the list: a slot shows one view for as long as a list that
+/// names it stands (`larp-gpu`'s `descriptor::stage`, "the order of lists"). 64 bytes: a list on
+/// 256 bytes takes no more memory for it than without, unless its last 256 bytes were full.
+/// (Darner has 256 bytes for 1,024 entries; 0.6 % of the title's views lie past 256.)
+pub const LIST_LEAD: u32 = 16;
+/// The entries of a table a root constant buffer over its list shows: a constant buffer view
+/// shows 64 KiB.
+pub const LIST_ENTRIES: u32 = (1 << 14) - LIST_LEAD;
+
+/// The root parameter of the view table whose list root constant buffer `slot` shows
+/// ([`SLOT_LIST_BASE`]); none for every other slot.
+pub const fn list_table(slot: u8) -> Option<u8> {
+    match slot.checked_sub(SLOT_LIST_BASE) {
+        Some(p) if p < TITLE_ROOT_SLOTS => Some(p),
+        _ => None,
+    }
+}
+
 /// Where the bytes a root SRV of a table's constant view reads lie
 /// (`larp-gpu`'s `crate::draw::Constants`), for [`direct_plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +253,11 @@ pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
 
 const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
 
+/// Set in the offset of an entry of the report's buffer that is no loop's
+/// ([`Shader::report_row`]): the root constant buffer's slot is in bits 16 to 23 of it, the row
+/// below. (No program has a loop at such an offset.)
+pub const ROW_REPORT: u32 = 1 << 31;
+
 /// The program and loop offset of a loop report entry, if it is whole
 /// ([`loop_report_entry`]).
 pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
@@ -288,13 +321,19 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// every other user-data read of a graphics stage, and every read of a root
+/// constant buffer of ours that adds no other number of the host's
+/// ([`USER_DIRECT_ROWS`]), adds it to its row
+/// (`lower.rs` `unknown_row`, `user_zero_wanted`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
-/// programs of mesh-shader pipelines (objects drawn black or flashing). The
-/// same rows read at an unknown row are always right.
+/// programs of mesh-shader pipelines (objects drawn black or flashing; of root
+/// constant buffers too, lights that flash, a car with another car's number
+/// plate). The same rows read at an unknown row are always right. (For a
+/// table's root constant buffers: after Darner a16566fd by trustno1-coder,
+/// GPL-3.0-or-later, from subbon's fix in Vodka, pull request 3894, which
+/// adapts shiroaki193's, 3213.)
 pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` codes of user-data dwords the host sets for DLSS Ray Reconstruction's
 /// reflection programs (`LARP_RR=1`, `super::rr`): the frame counter and the per-layer
@@ -315,7 +354,8 @@ pub const USER_GLASS_SMUDGE_UAV: u32 = 0x10d;
 /// (0 to 15, [`direct_rows`]) by which the root constant buffer the host binds begins before
 /// the view's first byte. A root constant buffer begins on 256 bytes and a console view on
 /// 16: the host binds the 256 bytes below the view and the program adds the rows to the row
-/// of every load through it, so the card reads the view's bytes where they lie.
+/// of every load through it, so the card reads the view's bytes where they lie, and at no row
+/// the driver knows when it compiles the program ([`USER_ZERO`]).
 pub const USER_DIRECT_ROWS: u32 = 0x10e;
 
 /// For a table's constant view whose first byte is at host address `at`, read to `end`
@@ -331,6 +371,7 @@ pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// RawAndStructuredBuffers: of the root views declared ([`super::Shader::declares_raw_buffers`]).
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     /// 16-bit types present, as native 16-bit operations
@@ -735,7 +776,6 @@ impl Shader {
             &[bind, r, f],
         );
         let h = self.annotate(block, h, 11, 0);
-        self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h
     }
@@ -761,7 +801,7 @@ impl Shader {
         );
         // (shape 16: a ray-tracing structure)
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
         h
     }
@@ -786,7 +826,6 @@ impl Shader {
             &[bind, r, f],
         );
         let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
     }
@@ -918,13 +957,29 @@ impl Shader {
     /// same dwords.
     pub fn report_loop(&mut self, block: usize, hash: u64, offset: u32) {
         let (entry, d) = loop_report_entry(hash, offset);
+        let at = self.m.i32(entry * 16);
+        self.report(block, at, d);
+    }
+
+    /// Stores, in `block`, that program `hash` read other bytes at row `row` of the root
+    /// constant buffer at `slot` ([`SLOT_DIRECT_BASE`]) than at the same row plus the host's
+    /// zero (`super::root_rows_probe`), where `differs` says so; elsewhere the store goes past
+    /// the view's end, which drops it.
+    pub fn report_row(&mut self, block: usize, differs: V, hash: u64, slot: u8, row: u32) {
+        let (entry, d) = loop_report_entry(hash, ROW_REPORT | u32::from(slot) << 16 | row & 0xFFFF);
+        let (at, past) = (self.m.i32(entry * 16), self.m.i32(0x7FFF_FFC0));
+        let at = self.m.select(block, differs, at, past);
+        self.report(block, at, d);
+    }
+
+    /// Stores the report's dwords `d` at byte `at` of the view at [`loop_report_slot`].
+    fn report(&mut self, block: usize, at: V, d: [u32; 4]) {
         let slot = self.m.i32(loop_report_slot());
         let (s, n) = (self.m.bool(false), self.m.bool(false));
         let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
-        let at = self.m.i32(entry * 16);
+        self.flags |= flags::RESOURCE_HEAP;
         let undef = self.m.undef(self.t.i32);
         let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
         let (all, align) = (self.m.i8(15), self.m.i32(4));
@@ -1033,6 +1088,7 @@ impl Shader {
                 views.push(((u32::from(slot), ROOT_CBV_SPACE, 0), bytes));
             }
         }
+        // (Of a table's list the host says nothing here: it is as long as the table.)
         for &(slot, _) in &self.root_cbvs {
             if is_direct_constant_slot(slot)
                 && let Some(bytes) = direct(slot)
@@ -1047,10 +1103,41 @@ impl Shader {
         Reach { views }
     }
 
+    /// Whether the module declares a raw buffer, which the flags have to say
+    /// ([`flags::RAW_BUFFERS`]): a root view that is one. The validator counts the resources
+    /// declared, so neither the host's ray-tracing structures (they stand among the root SRVs, and
+    /// are none) nor a raw view of the heap, which no module declares. (A trace program that reads
+    /// its tables' lists through root constant buffers may have structures and no other root view.)
+    pub(super) fn declares_raw_buffers(&self) -> bool {
+        !self.root_uavs.is_empty() || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot))
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.pixel {
+            container::one_mode_a_register(&mut self.inputs);
+        }
+        // Before the clean-up, which takes away what only an output left out was made of.
+        if self.pixel || self.mesh.is_some() {
+            let elements = if self.pixel { &mut self.inputs } else { &mut self.outputs };
+            if let Some(out) = super::left_out(self.pixel, elements) {
+                let mut kept = 0;
+                let numbers: Vec<Option<u32>> = out
+                    .iter()
+                    .map(|&out| {
+                        (!out).then(|| {
+                            kept += 1;
+                            kept - 1
+                        })
+                    })
+                    .collect();
+                self.m.renumber_elements(if self.pixel { &["loadInput", "attributeAtVertex"] } else { &["storeVertexOutput"] }, &numbers);
+                let mut out = out.iter();
+                elements.retain(|_| out.next() == Some(&false));
+            }
+        }
         if super::even_meetings() && self.threads.is_some_and(|t| t.iter().product::<u32>() > 64) {
             self.m.even_meetings(i64::from(super::lower::MEETING_MODE));
         }
@@ -1084,6 +1171,9 @@ impl Shader {
             self.flags &= !flags::NATIVE_16BIT;
         }
         self.m.set_native_16bit(native16);
+        if self.declares_raw_buffers() {
+            self.flags |= flags::RAW_BUFFERS;
+        }
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change.
         self.try_fold_mesh_wave32();

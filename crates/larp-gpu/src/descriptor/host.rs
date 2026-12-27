@@ -1371,6 +1371,15 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// The bytes by which the view at host slot `index` begins early ([`Self::set_shift`]); 0 for
+    /// what is no slot of the heap (a list's word that names bytes by their place). For a list
+    /// that names the slot: it shows this view for as long as the list stands
+    /// (`super::stage`, "the order of lists"; a single slot is the list's own).
+    pub(crate) fn shift(&self, index: u32) -> u32 {
+        let held = self.shifts.as_ref().and_then(|s| s.2.held.get(index as usize));
+        held.map_or(0, |held| u32::from(held.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)

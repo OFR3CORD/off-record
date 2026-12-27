@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 184] = [
+const RUNTIME_ONLY: [&str; 199] = [
     // Of the watch of late frames, the look at threads that stand: a part of its line.
     "LARP_LATE_STANDS",
     // The watch of late frames (`larp_loader::watch_late_frames`): lines in the log.
@@ -297,6 +297,26 @@ const RUNTIME_ONLY: [&str; 184] = [
     "LARP_PACK_BLOBS",
     "LARP_PACK_SHADERS",
     "LARP_PACK_MOVE",
+    // What a play start takes over from the settings menu's file (apps/larp `run::menu_choices`) and
+    // `off-record warm` does not: the window, the pads, the panel, the advisor. With them in the identity the
+    // first play after a pre-compile refused the list that had just been written, for any player with
+    // one of these set. The choices that do change pipelines (LARP_RR, LARP_ANISO, LARP_SUN_RAYS) stay
+    // in, and `off-record warm` takes them over too (`run::pipeline_choices`).
+    "LARP_DISPLAY_MODE",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_MFG_UNLOCKER",
+    "LARP_NO_ADVISOR",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_PERF_OVERLAY",
+    "LARP_STRETCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -810,6 +830,12 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
+/// Whether a run with the variable `key` set takes the warm list of a run without it, and the other
+/// way round: for the tests of what sets variables (apps/larp's menu choices).
+pub fn changes_no_pipeline(key: &str) -> bool {
+    !affects_blobs(OsStr::new(key))
+}
+
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
@@ -1040,6 +1066,24 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         assert!(affects_blobs(OsStr::new("LARP_RESOLUTION")));
+    }
+
+    /// What only a play start sets, from the settings menu's file, keeps the list the pre-compile
+    /// wrote; what changes pipelines does not.
+    #[test]
+    fn the_menus_window_pad_and_panel_choices_keep_the_manifest() {
+        let of = |name: &str| (OsString::from(name), OsString::from("1"));
+        let warm = blob_env([of("LARP_RR")].into_iter());
+        let play = [
+            "LARP_RR", "LARP_DISPLAY_MODE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR", "LARP_DS_TRIGGERS",
+            "LARP_DS_TRIGGER_STRENGTH", "LARP_HAPTICS_GAIN_DB", "LARP_MFG_UNLOCKER", "LARP_NO_ADVISOR", "LARP_PANEL_COLOR",
+            "LARP_PANEL_CORNER", "LARP_PANEL_OPACITY", "LARP_PANEL_SCALE", "LARP_PANEL_SMALL_DETAIL", "LARP_PERF_OVERLAY",
+            "LARP_STRETCH",
+        ];
+        assert_eq!(blob_env(play.into_iter().map(of)), warm);
+        for input in ["LARP_ANISO", "LARP_SUN_RAYS"] {
+            assert_ne!(blob_env(["LARP_RR", input].into_iter().map(of)), warm, "{input}");
+        }
     }
 
     fn name(n: u8) -> [u8; 16] {

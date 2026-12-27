@@ -18956,6 +18956,12 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     })
 }
 
+/// The size of the swap chain's pictures; none before it is made.
+pub(crate) fn output_size() -> Option<[u32; 2]> {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    (size != 0).then_some([(size >> 32) as u32, size as u32])
+}
+
 /// Called when frame generation made a frame: once a run, warns if the
 /// swap chain is larger than the window it is shown in
 /// ([`oversized_generation_warning`]), the window read every 256th frame
@@ -21904,6 +21910,10 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            // A frame of a marked picture fault (`crate::mark`).
+            if crate::mark::on() {
+                crate::mark::shown(copy, shown, [own.0, own.1]);
+            }
             let reads = if whole {
                 crate::barriers::ACCESS_COPY_SOURCE
             } else {

@@ -1045,6 +1045,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                             dropped_in_earlier_frame(dropped, frame),
                             async_pipelines(),
                         ) {
+                            if dropped == NO_DROPPED_FRAME {
+                                missed_in_play(p, frame);
+                            }
                             record_budget_miss(&p.dropped_frame, frame);
                         } else {
                             wait_for(p, frame);
@@ -1266,6 +1269,30 @@ fn async_pipelines() -> bool {
 /// lost in at most one frame by default, never for good.
 fn skips_wait_in_play(lasting: bool, loaded: bool, dropped_earlier: bool, repeat: bool) -> bool {
     !lasting && loaded && (repeat || !dropped_earlier)
+}
+
+/// Pipelines whose first draws in play were left out ([`missed_in_play`]).
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// In play the draws of frame `frame` with `p`, not made yet, are left out
+/// ([`skips_wait_in_play`]): what they draw is missing from that frame. Said
+/// by name, the first 64 pipelines and then each count that doubles: the frame
+/// line's drops are an average over some 200 frames, where such a frame rounds to 0.
+#[cold]
+fn missed_in_play(p: &Pending, frame: u64) {
+    let nth = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth > 64 && !nth.is_power_of_two() {
+        return;
+    }
+    let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    tracing::info!(
+        nth,
+        frame,
+        shaders = %shaders.join(" + "),
+        shadow_caster = p.shadow_caster,
+        "pipeline: not made yet at its first draw in play; its draws are left out of this frame (the first 64 \
+         pipelines, then each count that doubles)"
+    );
 }
 
 /// Whether `dropped_frame` names a frame before `frame` (#1642): a pipeline

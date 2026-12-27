@@ -5,6 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -21,6 +22,9 @@ use crate::host::host;
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "host/mesh_limit_tests.rs"]
+mod mesh_limit_tests;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -474,8 +478,12 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
-    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    /// It reads its view tables through lists (`t<SLOT_TABLES>`, or root constant buffers over
+    /// them, `rooted_lists`).
     pub(crate) lists: bool,
+    /// It reads some table's list through a root constant buffer
+    /// (`larp_shader::emit::SLOT_LIST_BASE`).
+    pub(crate) rooted_lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -642,8 +650,10 @@ impl Plan {
                 }
             })
             .collect();
+        let rooted_lists = host.root_cbvs.iter().any(|&s| larp_shader::emit::list_table(s).is_some());
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || rooted_lists,
+            rooted_lists,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -897,24 +907,7 @@ impl HostPipeline {
         let mut places = Vec::new();
         for (i, (translated, &(_, visibility, _))) in picked.iter().zip(&stages).enumerate() {
             let t = &translated.host;
-            let mut own = Vec::with_capacity(t.static_samplers.len());
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                own.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
-            }
+            let own = static_samplers(t, visibility);
             staged_samplers.push((i, visibility, own, &t.static_samplers));
         }
         // (Each stage keeps its root SRVs of table constant views within its share,
@@ -985,6 +978,7 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        let codes = stage_codes(&bound, codes.iter().map(|c| &**c).collect());
         let code = |i: usize| {
             codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -996,7 +990,7 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(codes.get(i));
+        let dxil = |i: usize| codes.get(i).map_or(&[][..], |c| &**c);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1008,18 +1002,33 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+            // (No geometry stage, so no second try: the same three ends as
+            // a graphics pipeline's.)
+            let made = with_rect_fallback(
+                false,
+                |_| {
+                    super::blobs::pipeline(
+                        &name,
+                        "compute",
+                        // SAFETY: the description points at live data; the cached
+                        // blob outlives the call.
+                        |cached| unsafe {
+                            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                        },
+                    )
                 },
+                super::blobs::passed_over,
+                || (),
             );
             let pso = match made {
-                Ok(pso) => pso,
-                Err(e) => {
+                Fallback::Made(pso, _) => pso,
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`,
+                // a compute pipeline's under `off-record warm`). It was said as
+                // "refused, Operation aborted", a warning for each of up
+                // to 2,700 programs of a pre-compile, beside the real
+                // refusals.
+                Fallback::PassedOver => return None,
+                Fallback::Refused(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -1495,11 +1504,87 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from what holds it while the
-/// pipeline is made (none for an absent stage): what [`HostPipeline::new`]'s
-/// `code` points the description at.
-fn code_slice<'a>(code: Option<&'a super::code::Held<'_>>) -> &'a [u8] {
-    code.map_or(&[], |c| &**c)
+/// A stage's immediate samplers as static ones.
+fn static_samplers(t: &larp_shader::emit::HostShader, visibility: D3D12_SHADER_VISIBILITY) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    let desc = |n: usize, s: &larp_shader::emit::StaticSampler| D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+        ShaderRegister: n as u32,
+        RegisterSpace: SAMPLER_SPACE,
+        ShaderVisibility: visibility,
+    };
+    t.static_samplers.iter().enumerate().map(|(n, s)| desc(n, s)).collect()
+}
+
+/// The code each stage of a pipeline is made of: `whole`, each stage's own, or for a mesh
+/// program over D3D12's limit the two of [`within_mesh_limit`]. Never one short stage beside a
+/// whole one: a short mesh program lacks what another pixel program reads.
+fn stage_codes<'a>(bound: &[Stage], whole: Vec<&'a [u8]>) -> Vec<Cow<'a, [u8]>> {
+    let mesh = bound.first().is_some_and(|s| s.shader.stage == "mesh");
+    match mesh.then(|| within_mesh_limit(bound, whole[0])).flatten() {
+        Some(pair) => pair.map(Cow::Owned).into(),
+        None => whole.into_iter().map(Cow::Borrowed).collect(),
+    }
+}
+
+/// The code of a mesh pipeline's two stages (`bound`: mesh, pixel) where the mesh program's
+/// (`mesh`) outputs take more than the 32 KiB D3D12 allows a mesh shader: the pixel program without
+/// the inputs it never reads and the mesh program without the outputs that one does not ask for
+/// (`larp_shader::emit::translate_without_unread`, `translate_for_inputs`). `None` where the
+/// outputs fit, as nearly everywhere (50 of the title's 6,705 mesh programs did not, in
+/// 85 pairs, and all fit so), and where a stage has other code than its own translation: then
+/// the pipeline is made as before (said once a pair, if the outputs do not fit).
+///
+/// The NVIDIA driver took the programs over the limit; what other drivers do with them is
+/// not known.
+fn within_mesh_limit(bound: &[Stage], mesh: &[u8]) -> Option<[Vec<u8>; 2]> {
+    use larp_shader::emit;
+    if !emit::mesh_output_over(mesh) {
+        return None;
+    }
+    let made = || -> Result<[Vec<u8>; 2], String> {
+        let [ms, ps] = bound else { return Err("no pixel stage".to_owned()) };
+        if ms.lists || ps.lists || ms.translated().replaced || ps.translated().replaced {
+            return Err("a stage with other code than its own translation".to_owned());
+        }
+        let pixel = crate::shader_cache::host_shader_without_unread(&ps.shader.container, ps.quad)?;
+        let inputs: Vec<emit::Semantic> =
+            emit::declared_inputs(&pixel.dxil).map_err(|e| e.to_string())?.into_iter().map(|i| i.0).collect();
+        // (not kept in the shader cache: a pair's own, and the pipeline's blob holds what is made of it)
+        let mesh = emit::translate_for_inputs(&ms.shader.container, &inputs).map_err(|e| e.to_string())?;
+        for (made, own) in [(&mesh, &ms.translated().host), (&pixel, &ps.translated().host)] {
+            if !same_bindings(made, own) {
+                return Err(format!("the {:?} stage binds otherwise so", made.stage));
+            }
+        }
+        if emit::mesh_output_over(&mesh.dxil) {
+            return Err("its pixel program reads too many of them".to_owned());
+        }
+        emit::pair_fits(&mesh.dxil, &pixel.dxil)?;
+        Ok([mesh.dxil, pixel.dxil])
+    };
+    match made() {
+        Ok(pair) => Some(pair),
+        Err(why) => {
+            let shaders: Vec<&str> = bound.iter().map(|s| s.shader.hash.as_str()).collect();
+            tracing::warn!(?shaders, why, "mesh program: its outputs take more than D3D12 allows, made all the same");
+            None
+        }
+    }
+}
+
+/// Whether two translations of a program are the same but for their code.
+fn same_bindings(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
+    let with_code = larp_shader::emit::HostShader { dxil: b.dxil.clone(), ..a.clone() };
+    with_code == *b
 }
 
 /// A stage's translation: its program's quad mask variant, the one that reads
@@ -1516,13 +1601,14 @@ fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
 
 /// The root parameters of `stages`' bindings, the ranges their tables point at
 /// (alive until the root signature is made) and the stages bound. Past 64 dwords
-/// the stages with root SRVs of table constant views read those through the
-/// lists instead, as before they had them: a pipeline that fit then still fits.
+/// the stages with root SRVs of table constant views, or root constant buffers over their
+/// tables' lists, read those through the lists instead, as before they had them: a pipeline that
+/// fit then still fits.
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
     let made = bindings_as(stages, &vec![false; stages.len()])?;
-    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty()).collect();
+    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty() || s.plan.rooted_lists).collect();
     if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
         return Some(made);
     }
@@ -1836,7 +1922,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.
@@ -2029,6 +2114,13 @@ mod direct_tests {
         let plan = Plan::of(&t);
         assert!(!plan.lists && plan.tables.is_empty() && plan.table_used.is_empty());
         assert_eq!(plan.direct, [d]);
+        // A table whose list it reads through a root constant buffer alone: listed as any other.
+        t.used = vec![used(1, 0, ResourceType::Srv), used(1, 24, ResourceType::Srv)];
+        (t.host.root_srvs, t.host.direct_constants) = (Vec::new(), Vec::new());
+        t.host.root_cbvs = vec![larp_shader::emit::SLOT_LIST_BASE + 1];
+        let plan = Plan::of(&t);
+        assert!(plan.lists && plan.rooted_lists);
+        assert_eq!(plan.tables.iter().map(|t| (t.slot, t.named.len())).collect::<Vec<_>>(), [(1, 4)]);
     }
 
     /// A stage of 40 dwords beside one whose root SRVs of table constant views
@@ -2091,6 +2183,19 @@ mod direct_tests {
             bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
+
+        // So with root constant buffers over its tables' lists.
+        let mut rooted = larp_shader::emit::host::stub_ps();
+        rooted.root_cbvs = (0..3).map(|p| larp_shader::emit::SLOT_LIST_BASE + p).collect();
+        let mut lists = larp_shader::emit::host::stub_ps();
+        lists.root_srvs = vec![SLOT_TABLES];
+        let ps = shader("pixel", rooted, lists);
+        for (user, dwords, fell_back) in [(56, 56 + 6, false), (60, 60 + 1, true)] {
+            let vs = shader("vertex", user_data(user), larp_shader::emit::host::stub_ps());
+            let (params, _ranges, bound) =
+                bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
+            assert_eq!((root_dwords(&params), bound[1].lists), (dwords, fell_back), "{user} dwords beside them");
+        }
     }
 
     /// A stage as `bindings` takes it, translated as `host` (no lists variant).

@@ -144,15 +144,17 @@ pub fn rr_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, the
-/// translations of `emit/partial_wave_tests.rs`, and
+/// translations of `emit/partial_wave_tests.rs` and `emit/absent_lane_tests.rs`, and
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/absent_lane_tests.rs"),
         include_str!("emit/bitcode/opt/model.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
+        include_str!("emit/stale_rows_tests.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave_exact_tests.rs"),
         include_str!("ir/tests.rs"),
@@ -191,6 +193,9 @@ pub const SWITCHES: &[&str] = &[
     // `0`: waterfall loops over an M0 register index stay as they stand (`resource::track`,
     // Darner 969bdf54).
     "LARP_MOVREL_WATERFALL",
+    // `0`: normalized buffer codes by integers, not in three float operations (`emit::lower`'s
+    // `norm_fused`).
+    "LARP_NORM_FUSED",
     // LDS in a group of one host wave of 32 (`emit::one_wave_lds`, larp-more-better 862f596).
     "LARP_ONE_WAVE_LDS",
     // `off`: a pixel program's branches around implicit-derivative samples stay per lane
@@ -199,9 +204,16 @@ pub const SWITCHES: &[&str] = &[
     // `1`: the tables' constant views read through root views of their own are root constant
     // buffers (`emit::rooted_constants`, after Darner 075bf172).
     "LARP_ROOT_CONSTANTS",
-    // `1`: those root constant buffers are read where their views lie, from the 256 bytes
-    // below with a row count the host sets (`emit::rooted_in_place`).
+    // `0`, `graphics`: those root constant buffers are not read where their views lie, from the
+    // 256 bytes below with a row count the host sets, or in graphics stages alone
+    // (`emit::rooted_in_place`).
     "LARP_ROOT_CONSTANTS_IN_PLACE",
+    // `1`: the lists of the tables read at fixed places are root constant buffers
+    // (`emit::rooted_lists`, after Darner 72c9f222).
+    "LARP_ROOT_LISTS",
+    // `1`, diagnostics builds: the rows NVIDIA's driver reads wrong, found in the title's own
+    // draws (`emit::root_rows_probe`).
+    "LARP_ROOT_ROWS_PROBE",
     // DLSS Ray Reconstruction (`emit::rr_enabled`): every translation is keyed on it.
     "LARP_RR",
     "LARP_SHADER_LOOP_LIMIT",

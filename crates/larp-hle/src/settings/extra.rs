@@ -275,6 +275,20 @@ pub(super) const STARTS: &[Start] = &[
     // Fuller ray-traced reflections (apps/larp `reflections`): Off (the console's) hands nothing
     // over, On hands over `LARP_RT_REFLECTIONS=full`.
     Start { key: "fuller_reflections", store: Store::Menu, values: OFF_ON, first: Some("LARP_RT_REFLECTIONS") },
+    // DLSS Ray Reconstruction (`larp_gpu::dlss::rr`): Off hands nothing over, On hands over `LARP_RR=1`.
+    Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
+    // The tables' constants as root constant buffers (`larp_shader::emit::rooted_constants`): default is what
+    // the program asks for by itself (apps/larp `run`: them with an NVIDIA card), Off hands over
+    // `LARP_ROOT_CONSTANTS=0`. For a player whose lamps or number plates flash.
+    Start {
+        key: "root_constants",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("0", "menu.choice.off")],
+        first: Some("LARP_ROOT_CONSTANTS"),
+    },
+    // The title's own settings menu with its graphics page listed and named (`crate::titlemenu`),
+    // a test: Off hands nothing over, On hands over `LARP_TITLE_MENU=graphics`.
+    Start { key: "title_menu", store: Store::Menu, values: OFF_ON, first: Some("LARP_TITLE_MENU") },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -285,6 +299,12 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
 ];
+
+/// The rows kept in the menu's own file: each one's key and the variable or option of the command
+/// line that goes first. For apps/larp's test that each is decided on for the warm list.
+pub fn menu_start_rows() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
+    STARTS.iter().filter(|s| s.store == Store::Menu).map(|s| (s.key, s.first))
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -389,6 +409,14 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     if is_strength(o.key) {
         return nearest(o, strength_now(o.key));
     }
+    if o.key == "title_menu" && fixed(i) {
+        // (The environment decides: the switch shows whether it asks for the graphics page.)
+        return usize::from(std::env::var("LARP_TITLE_MENU").is_ok_and(|v| crate::titlemenu::asks_for_the_page(&v)));
+    }
+    if o.key == "ray_reconstruction" && fixed(i) {
+        // (The environment decides, a launcher's switch of its own above all: the row shows that.)
+        return usize::from(std::env::var("LARP_RR").is_ok_and(|v| v == "1"));
+    }
     if o.key == "fuller_reflections" && fixed(i) {
         // (The environment or the settings file's `rt_reflections` decides: the switch shows that.)
         return usize::from(std::env::var("LARP_RT_REFLECTIONS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("full")));
@@ -448,7 +476,7 @@ fn nearest(o: &Start, now: f32) -> usize {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
+pub(super) fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
@@ -1025,6 +1053,18 @@ mod tests {
         }
     }
 
+    /// The title's own menu with the graphics page: a switch, Off first, with a label and help that
+    /// say it is a test, whose rows stand there, that a change stays, and that the next start takes it.
+    #[test]
+    fn title_menu_is_a_test_switch_that_is_off_first() {
+        let o = &STARTS[start("title_menu").expect("title_menu")];
+        assert_eq!(o.values, OFF_ON);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_TITLE_MENU"), 0));
+        assert_eq!(larp_core::i18n::lookup("look.start.title_menu.label"), Some("Settings inside the game's own menu (test)"));
+        let about = larp_core::i18n::lookup("look.start.title_menu.about").expect("its help");
+        assert!(about.contains("next start") && about.contains("F10's own") && about.contains("stay"), "{about}");
+    }
+
     /// Fuller ray-traced reflections: a switch, Off (the console's picture) first; the row has a
     /// label and help and stands beside the sun shadow rays.
     #[test]
@@ -1035,6 +1075,32 @@ mod tests {
         assert_eq!(larp_core::i18n::lookup("look.start.fuller_reflections.label"), Some("Fuller ray-traced reflections"));
         let about = larp_core::i18n::lookup("look.start.fuller_reflections.about").expect("its help");
         assert!(about.contains("next start"), "{about}");
+    }
+
+    /// Ray Reconstruction: a switch, Off first, whose help names what it needs and when it takes effect.
+    #[test]
+    fn ray_reconstruction_is_a_switch_that_is_off_first() {
+        let o = &STARTS[start("ray_reconstruction").expect("ray_reconstruction")];
+        assert_eq!(o.values, OFF_ON);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_RR"), 0));
+        assert_eq!(larp_core::i18n::lookup("look.start.ray_reconstruction.label"), Some("Ray Reconstruction"));
+        let about = larp_core::i18n::lookup("look.start.ray_reconstruction.about").expect("its help");
+        assert!(about.contains("RTX card") && about.contains("next start"), "{about}");
+    }
+
+    /// Root constants: Default first, then Off and nothing else; the help says what Off is for, that
+    /// the shaders are prepared again, and when it takes effect.
+    #[test]
+    fn root_constants_offers_the_default_and_off() {
+        let i = start("root_constants").expect("root_constants");
+        let o = &STARTS[i];
+        assert_eq!(o.values.iter().map(|&(v, _)| v).collect::<Vec<_>>(), ["", "0"]);
+        assert_eq!((o.store, o.first, default_of(o)), (Store::Menu, Some("LARP_ROOT_CONSTANTS"), 0));
+        assert!(larp_core::i18n::lookup("look.start.root_constants.label").is_some());
+        let about = larp_core::i18n::lookup("look.start.root_constants.about").expect("its help");
+        for said in ["NVIDIA", "flash", "prepared again", "next start"] {
+            assert!(about.contains(said), "{said}: {about}");
+        }
     }
 
     /// Ray-traced sun shadow rays: Default first (the layer's own count, so the row never

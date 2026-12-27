@@ -63,12 +63,23 @@ pub(crate) mod rr;
 mod sanitize;
 pub(crate) mod nanwho;
 mod bias_mask;
-pub use crate::draw::set_reflection_routes;
+pub use crate::draw::{reflections_unfiltered, set_reflection_routes};
 pub use rr::set_reflection_quality;
 
 /// Whether DLSS Ray Reconstruction (`LARP_RR=1`) is available and DLSS is selected.
 pub fn rr_ready() -> bool {
     rr::available() && asked_upscaler() == DLSS
+}
+
+/// Whether an NVIDIA card is in this PC, by Windows' list, before any device is made; `true` where the
+/// list cannot be read (NGX says the rest at the start).
+pub fn nvidia_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: a factory of our own and descriptions read by value.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return true };
+        (0..32).map_while(|i| factory.EnumAdapters1(i).ok()).any(|a| a.GetDesc1().is_ok_and(|d| d.VendorId == 0x10de))
+    }
 }
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -1342,6 +1353,12 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+/// The render and output sizes of the last upscaling; 0 before the first.
+pub(crate) fn sizes() -> ([u32; 2], [u32; 2]) {
+    let [a, b, c, d] = SIZES.each_ref().map(|s| s.load(Relaxed));
+    ([a, b], [c, d])
+}
+
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1459,6 +1476,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     if upscaler == DLSS {
         crate::sharpen::context_made(ctx.flags & FFX_HDR != 0);
         rr::kept_light::begin();
+        crate::mark::begin();
     }
     tracing::info!(
         upscaler = name(upscaler),
@@ -2005,10 +2023,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // DLSS Ray Reconstruction first (`LARP_RR=1`): when it evaluates, the frame is done;
         // else DLSS as without it (Darner e110c35b ff., Paul Hachmang).
         let mut rr_used_list = false;
+        // (every upscale counts, whether Ray Reconstruction takes it or not)
+        let world = rr::WORLD.upscale();
         if rr::ready() {
             let guides = rr::gather(
                 list,
                 &rr::DispatchInfo {
+                    world,
                     render,
                     jitter,
                     mvec_scale: scale,
@@ -2057,6 +2078,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if let Some(rr_feature) = rr_feature {
                     // Where Ray Reconstruction keeps an old light it is asked to follow the new.
                     let kept_light = rr::kept_light::mask(list, render, reset || rr::switching(true));
+                    // A frame of a marked picture fault (`crate::mark`): the colour as the upscaler is given it.
+                    let marked = if crate::mark::on() {
+                        let told = crate::mark::Told {
+                            dispatch,
+                            reconstruction: true,
+                            reset,
+                            pre_exposure,
+                            frame_ms,
+                            jitter,
+                            render,
+                            output: upscale,
+                        };
+                        // SAFETY: the host texture of the title's exposure, alive through the call.
+                        let exposure = exposure.as_ref().and_then(|e| unsafe { ID3D12Resource::from_raw_borrowed(e) });
+                        crate::mark::before(list, state, color_res, vectors_res, exposure, told)
+                    } else {
+                        None
+                    };
+                    if let Some(at) = marked {
+                        crate::mark::guides(at, list, state, &guides.named(depth_res, vectors_res, kept_light.as_ref()));
+                    }
                     crate::cardzones::own(list, "layer: upscaler (DLSS Ray Reconstruction)");
                     let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                     let world_to_view = guides.view.world_to_camera_view();
@@ -2176,6 +2218,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         }
                         EVALUATED.fetch_add(1, Relaxed);
                         RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                        if let Some(at) = marked {
+                            crate::mark::after(at, list, state, out_res, rr_reset);
+                        }
+                        if rr_reset {
+                            crate::mark::reset(dispatch);
+                        }
                         code = FFX_OK;
                         crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
                         crate::dlssfg::dispatched(
@@ -2333,6 +2381,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             render,
             ctx.max_render,
         );
+        // A frame of a marked picture fault (`crate::mark`): the colour as the upscaler is given it.
+        let marked = if crate::mark::on() {
+            let told = crate::mark::Told {
+                dispatch,
+                reconstruction: false,
+                reset,
+                pre_exposure,
+                frame_ms,
+                jitter,
+                render,
+                output: upscale,
+            };
+            // SAFETY: the host texture of the title's exposure, alive through the call.
+            let exposure = exposure.as_ref().and_then(|e| unsafe { ID3D12Resource::from_raw_borrowed(e) });
+            crate::mark::before(list, state, color_res, vectors_res, exposure, told)
+        } else {
+            None
+        };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -2384,6 +2450,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
+            if let Some(at) = marked {
+                crate::mark::after(at, list, state, out_res, reset);
+            }
+            if reset {
+                crate::mark::reset(dispatch);
+            }
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame

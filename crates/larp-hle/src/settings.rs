@@ -91,6 +91,10 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            // Any other upscaler would show the reflections as traced: the title's filter of them is patched out.
+            When::Reset if self.def.target == Target::Upscaler && larp_gpu::dlss::reflections_unfiltered() => {
+                When::Start("Ray Reconstruction runs, and only DLSS has it")
+            }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
@@ -211,17 +215,6 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the switch `key` (an option whose choices are off and on) is on
-/// in the settings file, for a row of the title's own menu
-/// (`crate::titlemenu`): what F10's row of it shows. `None` before the
-/// settings are loaded and for a key that is no switch.
-pub(crate) fn switch_on(key: &str) -> Option<bool> {
-    let state = state();
-    let opt = state.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
-    let on = opt.def.choices.iter().position(|c| c.text == "on")?;
-    Some(opt.wanted == Some(on))
-}
-
 /// A row of F10 as the title's own menu shows it (`crate::titlemenu`):
 /// its name, its help, its choices as F10 names them (the default first,
 /// for an option), which one is chosen, and whether the environment or the
@@ -232,7 +225,68 @@ pub(crate) struct RowView {
     pub about: String,
     pub choices: Vec<String>,
     pub at: usize,
+    /// The choice "Restore default" goes back to.
+    pub default_at: usize,
     pub fixed: bool,
+    /// A change takes effect at the next start.
+    pub next_start: bool,
+    /// The first session: the settings file was not there at the start, so a launcher had to hand its values over.
+    pub first_session: bool,
+}
+
+/// The settings file was written new at this start.
+static FIRST_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn first_session() -> bool {
+    FIRST_SESSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The settings' own words of the choices of F10's row of `key`, in its order (the default first),
+/// and what the default is, where it is one of the layer's.
+#[cfg(test)]
+mod upscaler_with_ray_reconstruction_tests {
+    use super::*;
+
+    /// While the title is patched for Ray Reconstruction another upscaler waits for the next start, in F10
+    /// and in the title's menu alike; the mode does not.
+    #[test]
+    fn another_upscaler_waits_for_the_next_start_while_ray_reconstruction_runs() {
+        let when = |key: &str| {
+            let def = SETTINGS.iter().find(|d| d.key == key).expect("a setting");
+            Opt { def, wanted: None, running: None, queued: None, title: None, env: None }.when(true)
+        };
+        let waits = |key: &str| matches!(when(key), When::Start(why) if why.contains("Ray Reconstruction"));
+        assert!(!waits("upscaler"));
+        larp_gpu::dlss::set_reflection_routes(true, true);
+        let (upscaler, mode, sharpening) = (waits("upscaler"), waits("upscaler_mode"), waits("upscaler_sharpening"));
+        larp_gpu::dlss::set_reflection_routes(false, false);
+        assert_eq!((upscaler, mode, sharpening), (true, false, false));
+        // The reason has a text of its own in the menu's languages.
+        assert!(larp_core::i18n::lookup("setting.start_reason.ray_reconstruction").is_some());
+    }
+}
+
+#[cfg(test)]
+mod choice_keys_tests {
+    /// The three values a launcher hands over as switches today are among them, each key once.
+    #[test]
+    fn the_list_of_keys_has_what_a_launcher_asks_for() {
+        let keys = super::choice_keys();
+        for key in ["frame_rate", "resolution", "ray_reconstruction", "upscaler", "title_menu"] {
+            assert_eq!(keys.iter().filter(|k| **k == key).count(), 1, "{key}");
+        }
+        assert!(keys.windows(2).all(|k| k[0] < k[1]), "sorted, none twice");
+        assert!(keys.iter().all(|k| k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn choices_for_test(key: &str) -> Option<(Vec<String>, Option<&'static str>)> {
+    if let Some(def) = larp_game::settings::SETTINGS.iter().find(|d| d.key == key) {
+        let names = std::iter::once("").chain(def.choices.iter().map(|c| c.text)).map(str::to_owned).collect();
+        return Some((names, def.target.layer_default()));
+    }
+    Some((extra::STARTS[extra::start(key)?].values.iter().map(|v| v.0.to_owned()).collect(), None))
 }
 
 /// F10's row of `key`, an option or a row taken at the next start; `None`
@@ -246,8 +300,13 @@ pub(crate) fn row_view(key: &str) -> Option<RowView> {
             label: menu::setting_label(o.def).to_owned(),
             about: menu::setting_about(o.def).to_owned(),
             choices: picks.map(|p| o.display_text(p)).collect(),
-            at: menu::index(o.wanted),
+            // What the environment holds is what runs, whatever the file says (where it is one of
+            // the choices; else the file's).
+            at: menu::index(o.env.as_ref().and_then(|e| o.def.choices.iter().position(|c| (c.value - e.1).abs() < 1e-4)).or(o.wanted)),
+            default_at: menu::index(None),
             fixed: o.env.is_some(),
+            next_start: matches!(o.when(s.live), When::Start(_)),
+            first_session: first_session(),
         });
     }
     let i = extra::start(key)?;
@@ -257,7 +316,10 @@ pub(crate) fn row_view(key: &str) -> Option<RowView> {
         about: larp_core::i18n::text(&format!("look.start.{key}.about")).to_owned(),
         choices: start.values.iter().map(|v| extra::name(v.1).to_owned()).collect(),
         at: extra::current(s, i).min(start.values.len().saturating_sub(1)),
+        default_at: extra::default_of(start),
         fixed: extra::fixed(i),
+        next_start: !look::start_now(key),
+        first_session: first_session(),
     })
 }
 
@@ -285,27 +347,76 @@ pub(crate) fn row_set(key: &str, at: usize) -> bool {
     }
 }
 
-/// When a row of the title's own settings menu last wrote a value, in
-/// milliseconds of this process plus one (0: never).
-static TITLE_ROW_WROTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// How long after such a write a field of the block that differs from the
-/// settings' value is taken as the title's menu's own change.
-const TITLE_ROW_WINDOW_MS: u64 = 10_000;
-
-fn process_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+/// The value F10's row of `key` has now, put into the title's menu's working
+/// copy of the block where the option is a field of it that a change reaches
+/// at once: the title gives that copy to the game when its settings screen is
+/// left, and an old value in it would undo the change ("default" above all,
+/// which no apply puts over the title's). Other options are in no block.
+///
+/// # Safety
+/// `copy` is the menu's working copy, [`BLOCK_SIZE`] bytes, on the thread its
+/// rows are changed on.
+pub(crate) unsafe fn into_title_copy(key: &str, copy: *mut u8) {
+    let state = state();
+    let Some(s) = state.as_ref() else { return };
+    let Some(o) = s.opts.iter().find(|o| o.def.key == key) else { return };
+    if matches!(o.def.target, Target::Field { .. })
+        && matches!(o.when(s.live), When::Now | When::Reset)
+        && let Some(v) = o.wanted.map(|i| o.def.choices[i].value).or(o.title)
+    {
+        // SAFETY: the caller's copy; the offsets lie inside it (the table).
+        unsafe { put(copy, o.def.target, v) };
+    }
 }
 
-/// A row of the title's own settings menu has written a value into the
-/// menu's copy of the block (`crate::titlemenu`, only with
-/// `LARP_TITLE_MENU`). The title gives that copy to its settings manager,
-/// and at the apply that follows ([`applying`]) a field of ours that the
-/// copy has another value for is the title's menu's change: the settings
-/// take that value (file and menu), so that F10 and the title's menu show
-/// one value and the next start has it.
-pub(crate) fn title_row_wrote() {
-    TITLE_ROW_WROTE.store(process_ms(), Ordering::Release);
+/// The fields of the block (their offsets) that the title's own settings
+/// menu has written into its working copy since its screen was entered, each
+/// with the value it wrote last, and no apply has taken yet.
+static TITLE_ROWS_WROTE: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
+
+fn title_rows_wrote() -> std::sync::MutexGuard<'static, Vec<(usize, f64)>> {
+    TITLE_ROWS_WROTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The title's own settings menu has written the field at `at` of its
+/// working copy of the block (`crate::titlemenu`, only with
+/// `LARP_TITLE_MENU`): a row changed, or put back to its default. The title
+/// gives that copy to its settings manager when the screen is left (read in
+/// its code: no sooner, but for a restore), and at that apply ([`applying`])
+/// the settings take the value (file and menu), so that F10 and the title's
+/// menu show one value and the next start has it. However long the player
+/// stays on the screen. A later change of the same field in F10 goes over it
+/// ([`menu::change`]): the last hand on a setting wins, wherever it was.
+/// An apply is that change only if it brings the very value written here: one
+/// of the title's for a reason of its own, with another value, is not the
+/// player's choice (a row set back to what it was leaves nothing to take, and
+/// its mark stays until the screen is entered again).
+///
+/// # Safety
+/// `copy` is the menu's working copy, [`BLOCK_SIZE`] bytes, the field written.
+pub(crate) unsafe fn title_row_wrote(at: usize, copy: *const u8) {
+    let Some(target) = SETTINGS.iter().map(|s| s.target).find(|t| matches!(t, Target::Field { at: a, .. } if *a == at)) else {
+        return;
+    };
+    // SAFETY: the caller's copy; the offset is the table's.
+    let Some(value) = (unsafe { get(copy, target) }) else { return };
+    let mut wrote = title_rows_wrote();
+    wrote.retain(|w| w.0 != at);
+    wrote.push((at, value));
+}
+
+/// The title's settings screen is entered anew: a write of an earlier
+/// visit that no apply took is forgotten.
+pub(crate) fn title_screen_entered() {
+    title_rows_wrote().clear();
+}
+
+/// F10 (or a row of ours in the title's menu) has changed this target: what the
+/// title's menu wrote there before is not taken any more.
+fn title_row_overtaken(target: Target) {
+    if let Target::Field { at, .. } = target {
+        title_rows_wrote().retain(|w| w.0 != at);
+    }
 }
 
 /// What F10's row of the option `key` shows as its value now (its text
@@ -316,25 +427,6 @@ pub(crate) fn shown_in_f10(key: &str) -> Option<String> {
     let state = state();
     let opt = state.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
     Some(opt.text(opt.wanted))
-}
-
-/// The switch `key` changed from the title's own menu: written to the file
-/// and given to the title or the layer exactly as a change in F10 is
-/// ([`menu::change`]). False when it could not be (no settings yet, or no
-/// such switch).
-pub(crate) fn set_switch(key: &str, on: bool) -> bool {
-    let mut state = state();
-    let Some(s) = state.as_mut() else {
-        return false;
-    };
-    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
-        return false;
-    };
-    let Some(to) = s.opts[o].def.choices.iter().position(|c| c.text == if on { "on" } else { "off" }) else {
-        return false;
-    };
-    menu::change(s, o, Some(to));
-    true
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -557,7 +649,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{menu_start_rows, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -593,6 +685,20 @@ fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
 /// A value of the menu's own file beside `settings`.
 pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
+}
+
+/// Every key a player's choice is kept under, F10's options and the rows taken at the next start,
+/// for `off-record settings-keys`: a launcher reads from the list which values this program takes from its
+/// own files, and hands no switch over for them.
+pub fn choice_keys() -> Vec<&'static str> {
+    let mut keys: Vec<_> = larp_game::settings::SETTINGS.iter().map(|s| s.key).chain(extra::STARTS.iter().map(|s| s.key)).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// What the menu's file has under `key`, once the settings are loaded.
+pub(crate) fn kept_in_the_menu_s_file(key: &str) -> Option<String> {
+    menu::value(state().as_ref()?, key)
 }
 
 /// The settings file's keys that are the layer's own and no option of the
@@ -831,6 +937,7 @@ pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            FIRST_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
             let text = file::default_text();
             match save(&path, &text) {
                 Ok(()) => println!(
@@ -1323,9 +1430,9 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
-    // A change made in the title's own menu a moment ago (never at the first apply, where the file's values go in).
-    let wrote = TITLE_ROW_WROTE.load(Ordering::Acquire);
-    let from_title_menu = !first && wrote != 0 && process_ms().saturating_sub(wrote) < TITLE_ROW_WINDOW_MS;
+    // A change made in the title's own menu on this visit of its settings screen (never at
+    // the first apply, where the file's values go in).
+    let wrote = if first { Vec::new() } else { title_rows_wrote().clone() };
     let mut taken = Vec::new();
     for (index, o) in s.opts.iter_mut().enumerate() {
         // The key was `lod_scale` before its rename (RENAMED_KEYS): the hold looked for
@@ -1345,13 +1452,15 @@ pub unsafe fn applying(block: *mut u8) {
             crate::dlss::set_reflection_quality(tier);
         }
         match o.written() {
+            // (A change of ours still waiting may be in the menu's copy already ([`into_title_copy`]):
+            // that value is not the title's own.)
+            None if o.queued.is_some() => {}
             None => o.title = Some(was),
             // The title's menu gave this field of its block another value than ours: its
             // value stays in the block and becomes the settings' (after the loop).
             Some(v)
-                if from_title_menu
-                    && o.env.is_none()
-                    && matches!(o.def.target, Target::Field { .. })
+                if o.env.is_none()
+                    && matches!(o.def.target, Target::Field { at, .. } if wrote.iter().any(|w| w.0 == at && (w.1 - was).abs() < 1e-4))
                     && (was - v).abs() > 1e-4 =>
             {
                 o.title = Some(was);
@@ -1396,6 +1505,10 @@ pub unsafe fn applying(block: *mut u8) {
         }
         if let Err(e) = save(&s.path, &s.file.text()) {
             println!("settings       not written to {} ({e})", s.path.display());
+        }
+        // Taken: an apply of our own after this one finds nothing of the title's menu's in them.
+        for &(index, _) in &taken {
+            title_row_overtaken(s.opts[index].def.target);
         }
     }
     if first {
@@ -1801,9 +1914,27 @@ mod tests {
         }
         // A later apply of a block that holds another `taa` than ours (here in the same
         // test, since it sets [`super::STATE`] too): ours goes over it, unless a row of
-        // the title's own menu wrote a moment before; then the block keeps the title's
+        // the title's own menu wrote that very field; then the block keeps the title's
         // value and the settings take it (the choice of that value, in the file as well).
-        let later = |title_row: bool| {
+        let Target::Field { at, .. } = taa.target else { panic!("taa is a field of the block") };
+        let other = SETTINGS.iter().find_map(|s| match s.target {
+            Target::Field { at: a, .. } if a != at => Some(a),
+            _ => None,
+        });
+        let other = other.expect("another field");
+        // What the title's menu wrote: into a copy of its own, then said.
+        let wrote_there = |field: usize, value: f64| {
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe {
+                put(block, taa.target, value);
+                super::title_row_wrote(field, block);
+            }
+        };
+        let later = |title_wrote: &[(usize, f64)], then_f10: bool| {
+            super::title_screen_entered();
+            title_wrote.iter().for_each(|&(field, value)| wrote_there(field, value));
             *state() = Some(State {
                 path: PathBuf::new(),
                 file: file::File::parse(""),
@@ -1813,9 +1944,9 @@ mod tests {
                 live: false,
                 applied: true,
             });
-            super::TITLE_ROW_WROTE.store(0, Ordering::Release);
-            if title_row {
-                super::title_row_wrote();
+            if then_f10 {
+                // The last hand on the setting is F10's.
+                assert!(super::row_set("taa", 2));
             }
             let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
             let block = copy.as_mut_ptr().cast::<u8>();
@@ -1825,7 +1956,15 @@ mod tests {
                 applying(block);
                 get(block, taa.target)
             };
-            super::TITLE_ROW_WROTE.store(0, Ordering::Release);
+            // A field taken is not taken again; entering the screen anew forgets the rest.
+            if after == Some(TITLE) {
+                assert!(super::title_rows_wrote().iter().all(|w| w.0 != at));
+            }
+            wrote_there(at, 0.0);
+            wrote_there(at, 1.0);
+            assert_eq!(super::title_rows_wrote().iter().filter(|w| w.0 == at).copied().collect::<Vec<_>>(), [(at, 1.0)], "the last value written");
+            super::title_screen_entered();
+            assert!(super::title_rows_wrote().is_empty());
             let s = state().take().expect("the state");
             (after, s.opts[0].wanted, s.file.text().contains("taa = "))
         };
@@ -1841,15 +1980,71 @@ mod tests {
             applied: false,
         });
         let view = super::row_view("taa").expect("a row");
-        assert_eq!((view.choices.len(), view.at, view.fixed), (taa.choices.len() + 1, 2, false));
+        assert_eq!((view.choices.len(), view.at, view.default_at, view.fixed), (taa.choices.len() + 1, 2, 0, false));
+        // Held by the environment at another choice: that one is shown, and it is fixed.
+        state().as_mut().expect("the state").opts[0].env = Some(("held".to_owned(), taa.choices[0].value));
+        assert_eq!(super::row_view("taa").map(|v| (v.at, v.fixed)), Some((1, true)));
+        state().as_mut().expect("the state").opts[0].env = None;
         assert!(super::row_view("no_such_row").is_none());
         assert!(super::row_set("taa", 0), "back to the default");
         assert_eq!(super::row_view("taa").map(|v| v.at), Some(0));
         assert!(!super::row_set("taa", taa.choices.len() + 1), "no such choice");
         assert!(!super::row_set("no_such_row", 0));
+        // The title's menu's working copy gets the value a row of ours changed, and at
+        // "default" the title's own again, so that leaving the screen does not bring back
+        // the old one. No field, no write.
+        {
+            let copy_after = |pick: usize| {
+                let mut guard = state();
+                let s = guard.as_mut().expect("the state");
+                (s.live, s.opts[0].title, s.opts[0].queued) = (true, Some(TITLE), None);
+                drop(guard);
+                super::row_set("taa", pick);
+                let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+                let block = copy.as_mut_ptr().cast::<u8>();
+                // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+                unsafe {
+                    put(block, taa.target, 1.0);
+                    super::into_title_copy("no_such_row", block);
+                    assert_eq!(get(block, taa.target), Some(1.0));
+                    super::into_title_copy("taa", block);
+                    get(block, taa.target)
+                }
+            };
+            assert_eq!(copy_after(1), Some(taa.choices[0].value));
+            assert_eq!(copy_after(0), Some(TITLE));
+            // The screen left while a change from "default" still waits to be given: the copy has
+            // our value, and "default" goes on meaning the title's own.
+            let title_after = |waits: bool| {
+                let mut guard = state();
+                let s = guard.as_mut().expect("the state");
+                let o = &mut s.opts[0];
+                (o.wanted, o.running, o.title) = (Some(0), None, Some(TITLE));
+                o.queued = waits.then_some(Some(0));
+                s.applied = true;
+                drop(guard);
+                let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+                let block = copy.as_mut_ptr().cast::<u8>();
+                // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+                unsafe {
+                    put(block, taa.target, taa.choices[0].value);
+                    applying(block);
+                }
+                state().as_ref().and_then(|s| s.opts[0].title)
+            };
+            assert_eq!(title_after(true), Some(TITLE));
+            // The control: nothing waiting, the block's value is the title's own.
+            assert_eq!(title_after(false), Some(taa.choices[0].value));
+        }
         *state() = None;
-        assert_eq!(later(false), (Some(0.0), Some(0), false), "ours over the block's value");
-        assert_eq!(later(true), (Some(TITLE), Some(2), true), "the title's menu's value taken");
+        assert_eq!(later(&[], false), (Some(0.0), Some(0), false), "ours over the block's value");
+        assert_eq!(later(&[(at, TITLE)], false), (Some(TITLE), Some(2), true), "the title's menu's value taken");
+        // Set there and set back: a later apply of the title's with yet another value is not the player's.
+        assert_eq!(later(&[(at, TITLE), (at, 0.0)], false), (Some(0.0), Some(0), false), "not the value written there");
+        // The controls: the title's menu wrote another field only; and F10 changed this one after it.
+        assert_eq!(later(&[(other, TITLE)], false), (Some(0.0), Some(0), false), "another field's write takes nothing");
+        // (F10's waits here, with no hook that gives it: the block keeps what runs, never the title's.)
+        assert_eq!(later(&[(at, TITLE)], true), (Some(0.0), Some(1), true), "F10's later change stays");
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

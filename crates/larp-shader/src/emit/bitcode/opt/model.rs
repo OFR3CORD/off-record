@@ -346,3 +346,62 @@ pub(super) fn is_mask_op(m: &Module, i: u32) -> bool {
     matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
         && matches!(m.insts[i as usize].op, Op::Select(..) | Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
 }
+
+/// Not a pass: what DLSS Ray Reconstruction's water and glass resolves do with a bright sample
+/// (`emit/lower/reflection_color.rs`), here since only this module can run a module's code.
+mod bright_reflections {
+    use super::super::super::Term;
+    use super::{Bench, run};
+    use crate::emit::lower::reflection_color::{glint_scale, own_light};
+
+    /// The light the resolve keeps of `own`, among eight neighbours of which `counts` says whether each is a ray's.
+    fn kept(own: [f32; 3], around: [([f32; 3], bool); 8]) -> [f32; 3] {
+        let mut t = Bench::new();
+        let light = [0, 1, 2].map(|k| t.arg_f32(0, k));
+        let near: Vec<_> = (0..8u32)
+            .map(|n| ([0, 1, 2].map(|k| t.arg_f32(0, 3 + 3 * n + k)), t.arg_i1(0, 100 + n)))
+            .collect();
+        let (light, top) = own_light(&mut t.m, 0, light);
+        let scale = glint_scale(&mut t.m, 0, top, &near);
+        for ch in light {
+            let ch = t.m.bin(0, super::Bin::Mul, ch, scale);
+            t.show(0, ch);
+        }
+        t.m.terminate(0, Term::Ret);
+        let shown = run(&t.m, &|name, a| {
+            let k = a[0] as usize;
+            match name {
+                "arg.i1" => u64::from(around[k - 100].1),
+                _ if k < 3 => u64::from(own[k].to_bits()),
+                _ => u64::from(around[(k - 3) / 3].0[(k - 3) % 3].to_bits()),
+            }
+        });
+        [0, 1, 2].map(|k| f32::from_bits(shown[k].1[0] as u32))
+    }
+
+    #[test]
+    fn a_sunlit_cloud_stays_and_a_lone_glint_is_bounded() {
+        let all = |v: f32| [([v; 3], true); 8];
+        let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() <= b[k].abs() * 1e-5);
+        // Inside a cloud: as it is, and an endless pixel as bright as the cloud.
+        assert!(close(kept([256.0; 3], all(256.0)), [256.0; 3]));
+        assert!(close(kept([f32::INFINITY; 3], all(256.0)), [256.0; 3]));
+        // Alone among dark ones: 48 in its own hue.
+        assert!(close(kept([480.0, 240.0, 120.0], all(1.0)), [48.0, 24.0, 12.0]));
+        // Up to 48: untouched, whatever is around it.
+        assert_eq!(kept([48.0, 3.0, 0.5], all(0.0)), [48.0, 3.0, 0.5]);
+        // No number: black. Below nothing: nothing.
+        assert_eq!(kept([f32::NAN, 5.0, 5.0], all(256.0)), [0.0; 3]);
+        assert_eq!(kept([-1.0, 5.0, 5.0], all(256.0)), [0.0, 5.0, 5.0]);
+        // Half of the neighbours a cloud (its edge): their mean. What is no ray's, no number or endless does not count.
+        let mut edge = all(200.0);
+        (0..4).for_each(|n| edge[n].0 = [0.0; 3]);
+        assert!(close(kept([200.0; 3], edge), [100.0; 3]));
+        (0..4).for_each(|n| edge[n].1 = false);
+        assert!(close(kept([200.0; 3], edge), [200.0; 3]));
+        edge = all(200.0);
+        (edge[0].0, edge[1].0) = ([f32::NAN; 3], [f32::INFINITY; 3]);
+        assert!(close(kept([200.0; 3], edge), [200.0; 3]));
+        assert!(close(kept([200.0; 3], [([200.0; 3], false); 8]), [48.0; 3]));
+    }
+}

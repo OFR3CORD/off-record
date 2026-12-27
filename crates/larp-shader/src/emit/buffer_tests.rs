@@ -110,6 +110,30 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// Every code of every width from 1 to 16, its top and the signed ones too, gives the nearest
+/// float by the three operations of `norm_float_quotient`, whichever of its two multiply-adds the
+/// host fuses.
+#[test]
+fn float_quotients_are_nearest_for_every_code() {
+    let mad = |fused: bool, a: f32, b: f32, c: f32| if fused { a.mul_add(b, c) } else { a * b + c };
+    for w in 1..=16u32 {
+        let d = (1u32 << w) - 1;
+        let (top, per) = (d as f32, 1.0 / d as f32);
+        for a in 0..=d {
+            let want = if a == d { 1.0f32.to_bits() } else { nearest(a, d) };
+            for sign in [1.0f32, -1.0] {
+                let f = if a == 0 { 0.0 } else { sign * a as f32 };
+                let want = if a != 0 && sign < 0.0 { want | 0x8000_0000 } else { want };
+                for (one, two) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let q = f * per;
+                    let got = mad(two, mad(one, q, -top, f), per, q).to_bits();
+                    assert_eq!(got, want, "{w}-bit code {a} by {sign}, fused {one} {two}: {got:#010x}, want {want:#010x}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -566,6 +590,15 @@ pub(super) mod gpu {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
+            // (`LARP_D3D12_DEBUG`: as `Host::new`)
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+                let mut debug: Option<ID3D12Debug> = None;
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(debug) = debug
+                {
+                    debug.EnableDebugLayer();
+                }
+            }
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
             if warp {
@@ -593,7 +626,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -617,7 +650,7 @@ pub(super) mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1089,6 +1122,78 @@ pub(super) mod gpu {
                 assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
             });
         }
+    }
+
+    /// [`lower::TEST_NORM_FUSED`] while it lives.
+    struct NormFused;
+    impl NormFused {
+        fn set(on: bool) -> Self {
+            lower::TEST_NORM_FUSED.set(Some(on));
+            Self
+        }
+    }
+    impl Drop for NormFused {
+        fn drop(&mut self) {
+            lower::TEST_NORM_FUSED.set(None);
+        }
+    }
+
+    /// EVERY code of every width a normalized buffer format has (2, 8, 10, 11 and 16 bits, unsigned
+    /// and signed, both lowest signed codes -1.0, code 0 as +0) loads as the nearest float, by the
+    /// float way and by the integer way, as the host's own compiler makes them.
+    #[test]
+    fn every_normalized_code_loads_as_the_nearest_float() {
+        // The first format of each (width of its first channel, signed).
+        let mut formats: Vec<(u8, u32, bool)> = Vec::new();
+        for format in 1..=128u8 {
+            let Some((bits, signed)) = lower::normalized_format(format) else { continue };
+            if !formats.iter().any(|&(_, b, s)| (b, s) == (bits[0], signed)) {
+                formats.push((format, bits[0], signed));
+            }
+        }
+        let mut widths: Vec<(u32, bool)> = formats.iter().map(|&(_, b, s)| (b, s)).collect();
+        widths.sort_unstable();
+        let all = [2, 8, 10, 11, 16].iter().flat_map(|&b| [(b, false), (b, true)]).collect::<Vec<_>>();
+        assert_eq!(widths, all, "the widths of the normalized formats' first channels");
+        for on in [true, false] {
+            let _way = NormFused::set(on);
+            for &(format, bits, signed) in &formats {
+                let shader = tbuffer_load_of_v1(0, format);
+                // The other channels' bits must not matter: all set in every other code.
+                let codes: Vec<u32> = (0..1u32 << bits).collect();
+                for part in codes.chunks(4096) {
+                    let cases: Vec<[u32; 4]> =
+                        part.iter().map(|&a| [if a & 1 == 1 { a | (!0u32).checked_shl(bits).unwrap_or(0) } else { a }, 0, 0, 0]).collect();
+                    let mut seen = 0;
+                    run_cases(&shader, &cases, |backend, [stored, ..], got| {
+                        seen += 1;
+                        let a = stored & ((1u64 << bits) - 1) as u32;
+                        let (m, d, negative) = if signed {
+                            let top = (1i32 << (bits - 1)) - 1;
+                            let s = (((a << (32 - bits)) as i32) >> (32 - bits)).max(-top);
+                            (s.unsigned_abs(), top as u32, s < 0)
+                        } else {
+                            (a, (1u32 << bits) - 1, false)
+                        };
+                        let q = if m == d { 1.0f32.to_bits() } else { super::nearest(m, d) };
+                        let want = if negative { q | 0x8000_0000 } else { q };
+                        assert_eq!(
+                            got, want,
+                            "{backend}, float way {on}: {bits}-bit, signed {signed}, format {format}: {a:#x} loads as {got:#010x}, want {want:#010x}"
+                        );
+                    });
+                    assert!(seen >= cases.len());
+                }
+                eprintln!("float way {on}: format {format}, {bits} bits, signed {signed}: {} codes", codes.len());
+            }
+        }
+    }
+
+    /// `normalized_codes_truncate_back_to_themselves` by the integer way (the float way is on).
+    #[test]
+    fn normalized_codes_truncate_back_by_the_integer_way() {
+        let _way = NormFused::set(false);
+        normalized_codes_truncate_back_to_themselves();
     }
 
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a
@@ -1985,20 +2090,24 @@ pub(super) mod gpu {
     }
 
     /// [`constants_cs`] with the views read through root views of their own bound as root
-    /// constant buffers (`LARP_ROOT_CONSTANTS=1`, [`super::super::rooted_constants`]).
+    /// constant buffers (`LARP_ROOT_CONSTANTS=1`, [`super::super::rooted_constants`]) at the
+    /// view or its copy (`LARP_ROOT_CONSTANTS_IN_PLACE=0`).
     fn rooted_constants_cs(body: &[u32]) -> (HostShader, usize) {
-        super::super::TEST_ROOTED_CONSTANTS.set(Some(true));
-        let r = constants_cs(body);
-        super::super::TEST_ROOTED_CONSTANTS.set(None);
-        r
+        rooted_cs(body, false)
     }
 
     /// [`rooted_constants_cs`] with the root constant buffers read where their views lie
     /// (`LARP_ROOT_CONSTANTS_IN_PLACE=1`, [`super::super::rooted_in_place`]).
     fn rooted_in_place_cs(body: &[u32]) -> (HostShader, usize) {
-        super::super::TEST_ROOTED_IN_PLACE.set(Some(true));
-        let r = rooted_constants_cs(body);
+        rooted_cs(body, true)
+    }
+
+    fn rooted_cs(body: &[u32], in_place: bool) -> (HostShader, usize) {
+        super::super::TEST_ROOTED_CONSTANTS.set(Some(true));
+        super::super::TEST_ROOTED_IN_PLACE.set(Some(in_place));
+        let r = constants_cs(body);
         super::super::TEST_ROOTED_IN_PLACE.set(None);
+        super::super::TEST_ROOTED_CONSTANTS.set(None);
         r
     }
 
@@ -2331,6 +2440,108 @@ pub(super) mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
         assert!(head_differs > 0, "the test cannot tell #3458's head's binding from the list's");
+    }
+
+    /// [`cs_native`]'s program with a buffer view at entry 1 of the table, whose dword at `offset`
+    /// it stores; with the table's list as a root constant buffer (`LARP_ROOT_LISTS=1`,
+    /// [`super::super::rooted_lists`]) or not.
+    fn listed_cs(offset: u32, rooted: bool, check: impl FnOnce(&lower::Lowered)) -> HostShader {
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(mubuf(0x0C, 0, 0, 12, false, offset as _));
+        super::super::TEST_ROOTED_LISTS.set(Some(rooted));
+        let shader = build_cs_full(&body, false, [1, 1, 1], false, false, Some((8, ResourceType::Srv)), check);
+        super::super::TEST_ROOTED_LISTS.set(None);
+        shader
+    }
+
+    /// `LARP_ROOT_LISTS=1`: a table read at two places fixed in the code has its list in a root
+    /// constant buffer, named by the table's root parameter, and the program reads neither a slot
+    /// nor a view's shift from memory, nor the table's user data. The lists' and the quad mask's
+    /// forms, which a pipeline falls back to, keep their lists. Where the host wants it, no row of
+    /// the list is one the driver knows (`USER_ZERO`).
+    #[test]
+    fn a_tables_list_is_a_root_constant_buffer_when_asked() {
+        use super::super::{SLOT_LIST_BASE, SLOT_SHIFTS, SLOT_TABLES, USER_ZERO, list_table};
+        let list = SLOT_LIST_BASE + 1;
+        assert_eq!((list_table(list), list_table(SLOT_LIST_BASE - 1), list_table(SLOT_LIST_BASE + 64)), (Some(1), None, None));
+        let table = |s: &HostShader| s.user_data.iter().any(|u| u.root == RootType::Table);
+        for wanted in [false, true] {
+            lower::TEST_USER_ZERO.set(Some(wanted));
+            let rooted = listed_cs(16, true, |l| {
+                // The slots of both views and the shift of the raw one read (the stored-to view's
+                // shift too): each at a row behind or in what stands before the list.
+                assert!(l.rooted_rows.len() >= 3, "{:?}", l.rooted_rows);
+                assert!(l.rooted_rows.iter().all(|&(row, added)| (0..=4).contains(&row) && added.is_some() == wanted), "{:?}", l.rooted_rows);
+            });
+            lower::TEST_USER_ZERO.set(None);
+            assert_eq!(rooted.root_cbvs, [list]);
+            assert!(!rooted.root_srvs.iter().any(|s| [SLOT_TABLES, SLOT_SHIFTS].contains(s)), "{:?}", rooted.root_srvs);
+            assert!(!table(&rooted), "{:?}", rooted.user_data);
+            assert_eq!(rooted.user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO)), wanted);
+        }
+        let lists = listed_cs(16, false, |_| ());
+        assert!(lists.root_cbvs.is_empty() && lists.root_srvs.contains(&SLOT_TABLES) && table(&lists), "{:?}", lists.root_srvs);
+        for (what, s) in [
+            ("lists", lower::with_lists(|| listed_cs(16, true, |_| ()))),
+            ("quad mask", lower::with_quad_mask(|| listed_cs(16, true, |_| ()))),
+        ] {
+            assert!(s.root_cbvs.is_empty() && s.root_srvs.contains(&SLOT_TABLES), "{what}: {:?}", s.root_cbvs);
+        }
+        // One place alone (the view stored to) is not worth a root view.
+        super::super::TEST_ROOTED_LISTS.set(Some(true));
+        let one = build_cs_full(&[], false, [1, 1, 1], false, false, None, |_| {});
+        super::super::TEST_ROOTED_LISTS.set(None);
+        assert!(one.root_cbvs.is_empty() && one.root_srvs.contains(&SLOT_TABLES), "{:?}", one.root_cbvs);
+    }
+
+    /// The program that reads its table's list from a root constant buffer stores on the hardware
+    /// and on WARP what the one that reads it from memory stores: the dword of a view that begins
+    /// 0, 4, 8 or 12 bytes early, wherever its slot's shift stands. With another shift before the
+    /// list the dword is another: the test can fail.
+    #[test]
+    fn a_tables_list_through_a_root_constant_buffer_reads_what_the_lists_read() {
+        use super::super::{LIST_LEAD, SLOT_LIST_BASE, SLOT_SHIFTS};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = (0..1024u32).flat_map(|k| (0x1000_0000 + k).to_le_bytes()).collect();
+        let le = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        // The table's list: the view stored to at heap slot 0, the one read at slot 5.
+        let list = [0u32, 5];
+        let (mut ran, mut compared) = (0, 0);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            ran += 1;
+            for offset in [0u32, 4, 64, 2000] {
+                let (lists, rooted) = (listed_cs(offset, false, |_| ()), listed_cs(offset, true, |_| ()));
+                for shift in [0u32, 4, 8, 12] {
+                    let mut shifts = vec![0u32; 64];
+                    shifts[5] = shift;
+                    let raw = Some((5, bytes.clone(), bytes.len() as u32));
+                    let through_lists = Bound { list: list.to_vec(), raw: raw.clone(), root_srvs: vec![(SLOT_SHIFTS, le(&shifts))], ..Default::default() };
+                    // As the host writes it (`larp-gpu`'s `write_list`): entry 1's shift in bits 2 and 3.
+                    let mut shown = vec![0u32; LIST_LEAD as usize];
+                    shown[0] = shift / 4 << 2;
+                    shown.extend(list);
+                    let through_root = Bound { raw, root_srvs: vec![(SLOT_LIST_BASE + 1, le(&shown))], ..Default::default() };
+                    let read = |s: &HostShader, b: &Bound| run_bound(&host, s, &[[0; 4]], None, b).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    let want = 0x1000_0000 + (offset + shift) / 4;
+                    assert_eq!(read(&lists, &through_lists), want, "{label}: the lists, offset {offset}, shift {shift}");
+                    assert_eq!(read(&rooted, &through_root), want, "{label}: the root constant buffer, offset {offset}, shift {shift}");
+                    let mut other = shown.clone();
+                    other[0] ^= 1 << 2;
+                    let other = Bound { raw: Some((5, bytes.clone(), bytes.len() as u32)), root_srvs: vec![(SLOT_LIST_BASE + 1, le(&other))], ..Default::default() };
+                    assert_ne!(read(&rooted, &other), want, "{label}: the shift before the list is not read");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+        assert!(compared >= 16, "{compared} compared");
     }
 
     /// A wave64 program on a wave32 host, in a group of one console wave and of two: each
@@ -4347,11 +4558,19 @@ mod lds_or_reduction_tests {
 
 /// Translations of a saved corpus, for comparing two builds of the translator (`LARP_ONE_WAVE_LDS`,
 /// 12-18: off must translate every program as before). `LARP_CORPUS=<folder>` of `.cdxil`
-/// files (a run's `LARP_SHADER_SAVE`), `LARP_CORPUS_OUT=<file>`: one line per program, its
+/// files, also in folders of it (a run's `LARP_SHADER_SAVE`), `LARP_CORPUS_OUT=<file>`: one line per program, its
 /// name and the BLAKE3 of its DXIL (or the error), translated as on a host of 32-lane waves,
-/// on `LARP_CORPUS_THREADS` threads (8). Ignored: run with `--ignored corpus_translations`.
+/// on `LARP_CORPUS_THREADS` threads (8). `LARP_CORPUS_NVIDIA=1`: as with an NVIDIA card, whose
+/// forms differ. Ignored: run with `--ignored corpus_translations`.
 mod corpus_translations {
     use super::super::{lower, translate};
+
+    /// `LARP_CORPUS_NVIDIA=1`: the rest of this process translates as with an NVIDIA card.
+    fn as_asked() {
+        if std::env::var_os("LARP_CORPUS_NVIDIA").is_some_and(|v| v == "1") {
+            super::super::set_host_nvidia(true);
+        }
+    }
 
     fn line(path: &std::path::Path) -> String {
         let bytes = std::fs::read(path).expect("read");
@@ -4362,7 +4581,16 @@ mod corpus_translations {
         let (got, ops) = super::super::shader::recording(|| std::panic::catch_unwind(|| translate(&bytes)));
         match got {
             Ok(Ok(shader)) => {
-                let mut line = format!("{name}\t{}\t{}", shader.dxil.len(), blake3::hash(&shader.dxil).to_hex());
+                // (and the branches a pixel program's quads took together, and the lanes left)
+                let left: Vec<String> =
+                    super::super::lanes_left().iter().map(|l| format!("{:#x} {}", l.offset, l.what)).collect();
+                let quads = super::super::quad_branches_taken();
+                let mut line = format!(
+                    "{name}\t{}\t{}\t{quads}\t{}",
+                    shader.dxil.len(),
+                    blake3::hash(&shader.dxil).to_hex(),
+                    left.join("; ")
+                );
                 if detail {
                     let count = |op: &str| ops.iter().filter(|o| *o == op).count();
                     let valid = match super::super::validator::Validator::load(
@@ -4394,12 +4622,9 @@ mod corpus_translations {
         let (Some(dir), Some(out)) = (std::env::var_os("LARP_CORPUS"), std::env::var_os("LARP_CORPUS_OUT")) else {
             return;
         };
-        let mut names: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .expect("corpus folder")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
-            .collect();
+        as_asked();
+        let mut names = Vec::new();
+        containers(std::path::Path::new(&dir), &mut names);
         names.sort();
         let threads: usize = std::env::var("LARP_CORPUS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
         let names = std::sync::Arc::new(names);
@@ -4422,5 +4647,149 @@ mod corpus_translations {
         text.push('\n');
         std::fs::write(out, text).expect("write");
         eprintln!("corpus: {} programs, {} translated, {failed} not", names.len(), lines.len() - failed);
+    }
+
+    /// The containers below `at`.
+    fn containers(at: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(at).expect("corpus folder").flatten().map(|e| e.path()) {
+            if entry.is_dir() {
+                containers(&entry, into);
+            } else if entry.extension().is_some_and(|e| e == "cdxil") {
+                into.push(entry);
+            }
+        }
+    }
+
+    /// The validator takes every translation of a saved corpus (`LARP_CORPUS`, folders of
+    /// `.cdxil` files), a pixel program's also as its quad mask variant. A mesh program whose
+    /// outputs take more than D3D12 allows is asked for with each pixel program it is paired
+    /// with (`LARP_CORPUS_PAIRS`, a file with a line `<mesh> <pixel>` for each, by their
+    /// files' names), both as a pipeline of the two gets them; one with no pair there is wrong.
+    /// The game does not ask the validator: it computes the container's hash itself, so a refused
+    /// program goes to the driver unsaid. Ignored (it needs the title's programs); the one command:
+    /// `LARP_CORPUS=<folder> LARP_CORPUS_PAIRS=<file> cargo test --release -p larp-shader --lib -- --ignored every_translation_passes_the_validator`
+    #[test]
+    #[ignore = "needs a saved corpus of the title's programs"]
+    fn every_translation_passes_the_validator() {
+        use super::super::{
+            Semantic, declared_inputs, mesh_output_over, translate_for_inputs, translate_quad_masked, translate_without_unread,
+            validator::Validator,
+        };
+
+        as_asked();
+        // (Translations that read tables' constants, and tables' lists, through root constant buffers of
+        // ours: a switch for them that does nothing would pass unseen.)
+        let rooted = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+        let corpus = std::env::var_os("LARP_CORPUS").expect("LARP_CORPUS: a folder of .cdxil files");
+        let mut files = Vec::new();
+        containers(std::path::Path::new(&corpus), &mut files);
+        assert!(!files.is_empty(), "no .cdxil file below {}", corpus.display());
+        let stem = |path: &std::path::Path| path.file_name().unwrap().to_string_lossy().split('.').next().unwrap().to_owned();
+        let by_name: std::collections::HashMap<String, &std::path::PathBuf> = files.iter().map(|f| (stem(f), f)).collect();
+        let listed = std::env::var_os("LARP_CORPUS_PAIRS").map(|p| std::fs::read_to_string(p).expect("the pairs")).unwrap_or_default();
+        let pairs: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.split_once(' ')).collect();
+        // A mesh program over the limit with each of its pixel programs, and the quad mask
+        // variants of those: how many the validator took, and what is wrong with the others.
+        let paired = |name: &str, mesh: &[u8], v: &mut Validator| -> (usize, Vec<String>) {
+            let (mut taken, mut wrong) = (0, Vec::new());
+            for &(_, pixel) in pairs.iter().filter(|p| p.0 == name) {
+                let bytes = std::fs::read(by_name[pixel]).expect("the pixel program");
+                for masked in [false, true] {
+                    let mut one = || -> Result<(), String> {
+                        let text = |e: crate::ShaderError| e.to_string();
+                        let mut ps = translate_without_unread(&bytes, masked).map_err(text)?;
+                        let asked: Vec<Semantic> = declared_inputs(&ps.dxil).map_err(text)?.into_iter().map(|i| i.0).collect();
+                        let mut ms = translate_for_inputs(mesh, &asked).map_err(text)?;
+                        // (the bindings are the ones of the program's own translation)
+                        let own = if masked { translate_quad_masked(&bytes) } else { translate(&bytes) }.map_err(text)?;
+                        for (made, own) in [(&ps, own), (&ms, translate(mesh).map_err(text)?)] {
+                            if (super::super::HostShader { dxil: own.dxil.clone(), ..made.clone() }) != own {
+                                return Err(format!("the {:?} stage binds otherwise", own.stage));
+                            }
+                        }
+                        // (`LARP_TEST_DUMP`, a folder: both forms of both stages, for `tools/compare_forms.py`)
+                        if let Some(dir) = std::env::var_os("LARP_TEST_DUMP") {
+                            let own_ps = if masked { translate_quad_masked(&bytes) } else { translate(&bytes) }.map_err(text)?;
+                            let own_ms = translate(mesh).map_err(text)?;
+                            for (stage, form, code) in
+                                [("ps", "whole", &own_ps), ("ps", "short", &ps), ("ms", "whole", &own_ms), ("ms", "short", &ms)]
+                            {
+                                let file = format!("{name}-{pixel}{}.{stage}.{form}.dxil", if masked { "-q" } else { "" });
+                                std::fs::write(std::path::Path::new(&dir).join(file), &code.dxil).expect("the dump");
+                            }
+                        }
+                        v.validate(&mut ps.dxil).map_err(|e| format!("pixel: {e}"))?;
+                        v.validate(&mut ms.dxil).map_err(|e| format!("mesh: {e}"))
+                    };
+                    match one() {
+                        Ok(()) => taken += 1,
+                        Err(e) => wrong.push(format!("with {pixel}{}: {}", if masked { ", quad mask" } else { "" }, e.lines().next().unwrap_or(""))),
+                    }
+                }
+            }
+            if taken == 0 && wrong.is_empty() {
+                wrong.push("more output than D3D12 allows, and no pixel program of its known".to_owned());
+            }
+            (taken, wrong)
+        };
+        let threads: usize = std::env::var("LARP_CORPUS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1);
+        // Of one file: its name, how many translations the validator took, and what it said of the others.
+        let check = |path: &std::path::Path, v: &mut Validator| -> (String, usize, Vec<String>) {
+            let bytes = std::fs::read(path).expect("read");
+            let name = stem(path);
+            let pixel = path.to_string_lossy().ends_with(".pixel.cdxil");
+            let (mut taken, mut refused) = (0, Vec::new());
+            for masked in [false, true] {
+                if masked && !pixel {
+                    continue;
+                }
+                let made = std::panic::catch_unwind(|| if masked { translate_quad_masked(&bytes) } else { translate(&bytes) });
+                // (a program the translator does not take is another test's matter)
+                let Ok(Ok(mut shader)) = made else { continue };
+                let of = |is: fn(u8) -> bool| shader.root_cbvs.iter().any(|&slot| is(slot));
+                for (count, some) in
+                    rooted.iter().zip([of(super::super::is_direct_constant_slot), of(|s| super::super::list_table(s).is_some())])
+                {
+                    count.fetch_add(usize::from(some), std::sync::atomic::Ordering::Relaxed);
+                }
+                if path.to_string_lossy().ends_with(".mesh.cdxil") && mesh_output_over(&shader.dxil) {
+                    let (pairs_taken, wrong) = paired(&name, &bytes, v);
+                    taken += pairs_taken;
+                    refused.extend(wrong);
+                    continue;
+                }
+                match v.validate(&mut shader.dxil) {
+                    Ok(()) => taken += 1,
+                    Err(e) => refused.push(format!("{}{}", if masked { "quad mask variant: " } else { "" }, e.lines().next().unwrap_or(""))),
+                }
+            }
+            (name, taken, refused)
+        };
+        let of_all: Vec<(String, usize, Vec<String>)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (files, check) = (&files, &check);
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(scope, move || {
+                            lower::TEST_HOST_WAVE32.set(Some(true));
+                            let mut v = Validator::load(Validator::default_path().as_deref()).expect("the validator (LARP_DXIL)");
+                            files.iter().skip(t).step_by(threads).map(|p| check(p, &mut v)).collect::<Vec<_>>()
+                        })
+                        .expect("thread")
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("worker")).collect()
+        });
+        let taken: usize = of_all.iter().map(|f| f.1).sum();
+        let [constants, lists] = rooted.map(std::sync::atomic::AtomicUsize::into_inner);
+        eprintln!(
+            "{} programs, {taken} translations taken; {constants} read tables' constants through root constant buffers, {lists} tables' lists",
+            files.len()
+        );
+        let mut wrong: Vec<String> =
+            of_all.iter().filter(|f| !f.2.is_empty()).map(|f| format!("{}: {}", f.0, f.2.join("; "))).collect();
+        wrong.sort();
+        assert!(wrong.is_empty(), "{} programs:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

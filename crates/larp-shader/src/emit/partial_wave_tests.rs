@@ -142,6 +142,24 @@ pub(super) fn translated_by(
         &resource::Resources,
     ) -> Result<HostShader, ShaderError>,
 ) -> Result<HostShader, ShaderError> {
+    translated_wave(body, true, host_wave32, how)
+}
+
+/// [`translated_by`] as a console program of waves of 64 lanes (`wave64`) or of 32, whose group is
+/// one wave.
+pub(super) fn translated_wave(
+    body: &[u32],
+    wave64: bool,
+    host_wave32: bool,
+    how: impl FnOnce(
+        &Container,
+        &NativeProgram,
+        &ir::Program,
+        &structure::Structured,
+        &io::Io,
+        &resource::Resources,
+    ) -> Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     words.extend_from_slice(body);
@@ -149,7 +167,7 @@ pub(super) fn translated_by(
     words.push(S_ENDPGM);
     let native = NativeProgram {
         stage: HwStage::Cs,
-        wave64: true,
+        wave64,
         vgprs: 16,
         layout: vec![
             RootParam {
@@ -181,7 +199,7 @@ pub(super) fn translated_by(
         }],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
-            threads: [64, 1, 1],
+            threads: [if wave64 { 64 } else { 32 }, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -205,7 +223,7 @@ pub(super) fn translated_by(
 }
 
 /// The DXIL operations (`dx.op.*`) a translation calls.
-fn ops(dxil: &[u8]) -> Vec<String> {
+pub(super) fn ops(dxil: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = lower::int_image_load_tests::dxil_names(dxil)
         .into_iter()
         .filter(|n| n.starts_with("dx.op."))

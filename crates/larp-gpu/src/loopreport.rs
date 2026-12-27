@@ -9,6 +9,11 @@
 //! memory the CPU maps: [`report`], with the diagnostics report, says each
 //! loop the first time its entry is found, and clears what it read, so an
 //! entry two loops share shows both in turn.
+//!
+//! The same buffer takes what `LARP_ROOT_ROWS_PROBE=1` finds
+//! (`larp_shader::emit::root_rows_probe`): the pixel programs that got other
+//! constants from a root constant buffer at the row their code names than at
+//! the same row the driver does not know, in one draw.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -39,7 +44,10 @@ fn made() -> Option<&'static Made> {
         crate::host::name(&buffer, || "loop report".into());
         tracing::debug!(
             slot = larp_shader::emit::loop_report_slot(),
-            "loop report: translated loops stopped by the iteration limit are named (LARP_LOOP_REPORT)"
+            loops = larp_shader::emit::loop_report(),
+            rows = larp_shader::emit::root_rows_probe(),
+            "loop report: translated loops stopped by the iteration limit are named (LARP_LOOP_REPORT), and constants \
+             the driver gives of another draw (LARP_ROOT_ROWS_PROBE)"
         );
         Some(Made { buffer, data: data as usize })
     })
@@ -50,7 +58,7 @@ fn made() -> Option<&'static Made> {
 /// through, if the switch is on and `first_dynamic`, the heap's first
 /// dynamic slot, puts that slot where shaders know it.
 pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32) {
-    if !larp_shader::emit::loop_report() {
+    if !larp_shader::emit::loop_report() && !larp_shader::emit::root_rows_probe() {
         return;
     }
     let slot = larp_shader::emit::loop_report_slot();
@@ -96,7 +104,19 @@ pub(crate) fn report() {
         };
         let reports = found.entry((hash, offset)).or_insert(0);
         *reports += 1;
-        if *reports == 1 {
+        if offset & larp_shader::emit::ROW_REPORT != 0 {
+            if *reports == 1 {
+                tracing::warn!(
+                    program = format_args!("{hash:016x}"),
+                    root_constant_buffer = offset >> 16 & 0xFF,
+                    row = offset & 0xFFFF,
+                    "root rows probe: a pixel program got other constants at a row its code names than at the same row \
+                     unknown to the driver, in one draw (said once per program, buffer and row)"
+                );
+            } else {
+                again += 1;
+            }
+        } else if *reports == 1 {
             tracing::warn!(
                 hash = format_args!("{hash:016x}"),
                 loop_at = format_args!("{offset:#x}"),
@@ -106,13 +126,23 @@ pub(crate) fn report() {
             again += 1;
         }
     }
-    let programs = found
-        .keys()
-        .map(|k| k.0)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let of = |rows: bool| {
+        let keys = found.keys().filter(move |k| (k.1 & larp_shader::emit::ROW_REPORT != 0) == rows);
+        (keys.clone().count(), keys.map(|k| k.0).collect::<std::collections::BTreeSet<_>>().len())
+    };
+    if larp_shader::emit::root_rows_probe() {
+        let (rows, programs) = of(true);
+        tracing::info!(
+            rows,
+            programs,
+            found_again = again,
+            "  root rows probe: rows of root constant buffers read wrong where the code names them, and their pixel \
+             programs, since the start (0: the driver gave every draw its own)"
+        );
+    }
+    let (loops, programs) = of(false);
     tracing::debug!(
-        loops = found.len(),
+        loops,
         programs,
         stopped_again = again,
         torn_entries = torn,

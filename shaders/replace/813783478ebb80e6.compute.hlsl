@@ -1400,6 +1400,14 @@ void comp_main(inout SunBlock metadata)
             precise float _426 = (-0.0f) - _419;
             float _428 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : ((1u == (3u & _403)) || ((2u == (7u & _403)) || (1u == (1u & (_403 >> 6u))))))))) ? _426 : _419;
             uint _429 = asuint(_428);
+            // The depths of the quad's other pixels (console 0x1a978-0x1a988: DPP with fi, the register of a lane that is off
+            // too). Read here, where every pixel that has a depth is: behind the branch that uses them the others are
+            // gone, and a read of a lane that is not there is not defined.
+            uint _429_quad = WaveGetLaneIndex() & 4294967292u;
+            uint _429_turn = (WaveGetLaneIndex() & 3u) << 1u;
+            uint _429_at177 = WaveReadLaneAt(_429, _429_quad | ((177u >> _429_turn) & 3u));
+            uint _429_at27 = WaveReadLaneAt(_429, _429_quad | ((27u >> _429_turn) & 3u));
+            uint _429_at78 = WaveReadLaneAt(_429, _429_quad | ((78u >> _429_turn) & 3u));
             bool _430 = 0.0f == _399;
             uint _52158;
             bool _81745;
@@ -21267,9 +21275,9 @@ void comp_main(inout SunBlock metadata)
                             uint _64699 = WaveReadLaneAt(_64612, firstbitlow(_64695.x));
                             uint _64702 = (WaveGetLaneIndex() & 3u) << 1u;
                             uint _64705 = WaveGetLaneIndex() & 4294967292u;
-                            uint _64707 = WaveReadLaneAt(_429, _64705 | ((177u >> _64702) & 3u));
-                            uint _64711 = WaveReadLaneAt(_429, _64705 | ((27u >> _64702) & 3u));
-                            uint _64715 = WaveReadLaneAt(_429, _64705 | ((78u >> _64702) & 3u));
+                            uint _64707 = _429_at177;
+                            uint _64711 = _429_at27;
+                            uint _64715 = _429_at78;
                             uint _64720 = uint(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _64698))));
                             float _64722 = asfloat(_64612);
                             uint4 _64729 = WaveActiveBallot(_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (!(asfloat(_64699) == _64722))))));

@@ -28,6 +28,8 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod beside;
+#[cfg(feature = "diagnostics")]
+mod unordered;
 mod byteviews;
 mod pix;
 mod made;
@@ -71,6 +73,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 mod screenshot;
+pub mod mark;
 /// Asks for the next presented frame to be saved as a PNG (the title's screenshot call).
 pub use screenshot::request as request_screenshot;
 pub mod channel;

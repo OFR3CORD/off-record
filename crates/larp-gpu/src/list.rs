@@ -1305,7 +1305,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
+            {
+                crate::barriers::other_barrier(list);
+                crate::barriers::stores(list, |s| s.global(&crate::barriers::FULL));
+            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never

@@ -493,6 +493,58 @@ pub(crate) fn map() -> &'static Map {
 /// Frames within which a G-buffer or camera observation is considered fresh.
 pub(crate) const FRESH_FRAMES: u64 = 12;
 
+/// The clock what Ray Reconstruction sees is aged by: the upscales so far. An observation is
+/// stamped with the number of upscales recorded before it, so one recorded before this frame's
+/// upscale has this upscale's number, and one of the frame before has it too (recorded behind its
+/// upscale) or the number before: the threads record a frame's lists in any order. An upscale may
+/// then take what the world's frame before left (the same textures, which this frame's passes fill
+/// ahead of it).
+///
+/// Presents are no such clock: a menu presents for minutes and draws no world, and made frames
+/// add their own. By presents the first frame after a menu found its G-buffer or camera too old,
+/// eleven times in a session of two hours, and showed that frame's reflections undenoised.
+pub(super) struct World {
+    upscales: AtomicU64,
+    /// Tests: the clock as it was, by this many presents.
+    #[cfg(test)]
+    presents: Option<AtomicU64>,
+}
+
+/// The clock of the run.
+pub(super) static WORLD: World = World::new();
+
+impl World {
+    const fn new() -> World {
+        World {
+            upscales: AtomicU64::new(0),
+            #[cfg(test)]
+            presents: None,
+        }
+    }
+
+    /// The stamp of something seen now.
+    pub(super) fn stamp(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(presents) = &self.presents {
+            return presents.load(Relaxed) + 1;
+        }
+        self.upscales.load(Relaxed)
+    }
+
+    /// An upscale is recorded: its number, which what is seen until the next one is stamped above.
+    pub(super) fn upscale(&self) -> u64 {
+        let now = self.stamp();
+        self.upscales.fetch_add(1, Relaxed);
+        now
+    }
+}
+
+/// Whether what was stamped `seen` is fresh for upscale `now`: at most [`FRESH_FRAMES`] upscales
+/// old. (One stamped above `now` was seen while the upscale is being recorded.)
+pub(super) fn fresh(seen: u64, now: u64) -> bool {
+    now.saturating_sub(seen) <= FRESH_FRAMES
+}
+
 /// DXGI typeless formats that need their view format to create a typed SRV.
 pub(crate) fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
@@ -546,6 +598,11 @@ static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 const GIVE_UP_AFTER: u64 = 30;
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// Frames Ray Reconstruction took since the start, and those it fell back in (`crate::mark`).
+pub(crate) fn counts() -> [u64; 2] {
+    [USED.load(Relaxed), FELL_BACK.load(Relaxed)]
+}
 
 /// Which upscaler took the last upscaling: 0 none yet, 1 DLSS SR, 2 Ray Reconstruction.
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
@@ -721,7 +778,7 @@ struct RecordedView {
 
 impl RecordedView {
     fn push(views: &mut VecDeque<Self>, mut observation: Self) {
-        views.retain(|sample| sample.frame >= observation.frame.saturating_sub(FRESH_FRAMES));
+        views.retain(|sample| fresh(sample.frame, observation.frame));
         if let Some(existing) = views.iter_mut().find(|sample| {
             sample.frame == observation.frame
                 && sample.depth == observation.depth
@@ -739,7 +796,7 @@ impl RecordedView {
     }
 
     fn fits_surface(&self, render: [u32; 2], now: u64, depth_serial: u64) -> bool {
-        (now.saturating_sub(FRESH_FRAMES)..=now.saturating_add(4)).contains(&self.frame)
+        fresh(self.frame, now)
             && self.depth == depth_serial
             && (self.viewport[0] - render[0] as f32).abs() < 1.0
             && (self.viewport[1] - render[1] as f32).abs() < 1.0
@@ -816,7 +873,7 @@ pub(crate) fn note_view(constants: &[u8; 480], viewport: Option<[f32; 2]>, depth
     let Some(view) = View::of_constants(constants) else {
         return;
     };
-    let frame = crate::queue::presented() + 1;
+    let frame = WORLD.stamp();
     let Some(depth) = crate::resource::host_copy_made(depth as crate::object::This) else {
         return;
     };
@@ -878,6 +935,39 @@ pub(super) struct Guides {
     pub _held: Vec<crate::resource::Held>,
 }
 
+impl Guides {
+    /// What Ray Reconstruction is given beside the colour, by name (`crate::mark`).
+    pub(super) fn named<'a>(
+        &'a self,
+        depth: &'a ID3D12Resource,
+        motion: &'a ID3D12Resource,
+        kept_light: Option<&'a ID3D12Resource>,
+    ) -> Vec<crate::mark::Guide<'a>> {
+        let optional = [
+            ("roughness", &self.roughness),
+            ("specular-hit-distance", &self.specular_hit_distance),
+            ("specular-motion", &self.specular_motion),
+            ("before-transparency", &self.color_before_transparency),
+            ("depth-of-field", &self.dof_guide),
+            ("subsurface", &self.sss_guide),
+            ("responsivity", &self.responsivity_mask),
+            ("transparency", &self.transparency_layer),
+            ("transparency-motion", &self.transparency_mvecs),
+        ];
+        [
+            ("depth", depth),
+            ("motion", motion),
+            ("diffuse-albedo", &self.diffuse_albedo),
+            ("specular-albedo", &self.specular_albedo),
+            ("normals-roughness", &self.normals),
+        ]
+        .into_iter()
+        .chain(optional.into_iter().filter_map(|(name, texture)| Some((name, texture.as_ref()?))))
+        .chain(kept_light.map(|mask| ("kept-light", mask)))
+        .collect()
+    }
+}
+
 fn prepared(
     host: &crate::host::HostList,
     bound: &gbuffer::Bound,
@@ -922,6 +1012,8 @@ pub(super) fn prepared_texture(
 
 /// Dispatch inputs needed to gather guides and build specular motion vectors.
 pub(super) struct DispatchInfo<'a> {
+    /// The upscale's number ([`World::upscale`]).
+    pub world: u64,
     pub render: [u32; 2],
     pub jitter: [f32; 2],
     pub mvec_scale: [f32; 2],
@@ -959,17 +1051,19 @@ pub(super) fn gather(host: &crate::host::HostList, info: &DispatchInfo<'_>) -> O
         return fallback(&format!("primary motion vectors: {why}"));
     }
     let depth_serial = crate::resource::host_copy_made(info.depth_title as crate::object::This).map(|d| d.serial);
-    let now = crate::queue::presented() + 1;
+    let now = info.world;
     let Some(bound) = gbuffer::latest(info.depth_title) else {
         return fallback(&format!(
             "the G-buffer pass {} needs the upscale's depth texture",
             gbuffer::pass_key(&map.pass)
         ));
     };
-    if !(now.saturating_sub(FRESH_FRAMES)..=now.saturating_add(4)).contains(&bound.frame) {
+    if !fresh(bound.frame, now) {
         return fallback(&format!(
-            "the G-buffer pass {} needs a binding within {FRESH_FRAMES} frames of the upscale",
-            gbuffer::pass_key(&map.pass)
+            "the G-buffer pass {} needs a binding within {FRESH_FRAMES} frames of the upscale (the last other pass \
+             of four targets or more: {})",
+            gbuffer::pass_key(&map.pass),
+            gbuffer::other()
         ));
     }
     if bound.size != info.render {
@@ -1323,7 +1417,8 @@ fn fallback(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != why {
+    // (each count that doubles too: 310 frames in a row stood unsaid behind one line on 12-24)
+    if *last != why || FELL_BACK.load(Relaxed).is_power_of_two() {
         tracing::warn!(
             used = USED.load(Relaxed),
             fell_back = FELL_BACK.load(Relaxed),
@@ -1426,12 +1521,151 @@ mod tests {
             consumed: false,
         };
         assert!(sample(100).fits(render, jitter, 104, 42));
-        assert!(sample(108).fits(render, jitter, 104, 42));
+        assert!(sample(105).fits(render, jitter, 104, 42));
         assert!(!sample(91).fits(render, jitter, 104, 42));
         assert!(!sample(100).fits(render, [0.0, 0.0], 104, 42));
         assert!(sample(100).fits_surface(render, 104, 42));
         assert!(!sample(100).fits_surface(render, 104, 99));
         assert!(!sample(100).fits_surface([1280, 720], 104, 42));
+    }
+
+    /// In which order a frame's upscale, its G-buffer pass and its present come. (The present is
+    /// on a thread of its own: the pass may be recorded behind the upscale, and behind the present
+    /// too.)
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        PassFirst,
+        UpscaleFirst,
+        PresentBeforePass,
+    }
+
+    /// Plays a run through the G-buffer's and the cameras' own lists: 40 frames of the world, a
+    /// menu of `menu` presents, 40 frames of the world, with `per` presents a frame before and
+    /// after the menu (frame generation). `other`: the first pass and camera behind the menu are
+    /// of another depth texture. `by_presents`: the clock as it was. The frames whose upscale
+    /// found no G-buffer or no camera.
+    fn refused(per: [u64; 2], menu: u64, order: Order, other: bool, by_presents: bool) -> Vec<u64> {
+        const DEPTH: u64 = 42;
+        const RENDER: [u32; 2] = [1920, 1088];
+        let presents = std::cell::Cell::new(1000u64);
+        let mut world = World::new();
+        if by_presents {
+            world.presents = Some(AtomicU64::new(1000));
+        }
+        let present = |n: u64| {
+            presents.set(presents.get() + n);
+            if let Some(p) = &world.presents {
+                p.store(presents.get(), Relaxed);
+            }
+        };
+        let (mut passes, mut views) = (gbuffer::Passes::new(), VecDeque::new());
+        let view = View {
+            world_to_view: IDENTITY,
+            view_to_world: IDENTITY,
+            position: [0.0; 3],
+            scale: [1.0, 1.0],
+            jitter: [0.0; 2],
+            projection: IDENTITY,
+            inverse_projection: IDENTITY,
+        };
+        let pass = |depth: u64, passes: &mut gbuffer::Passes, views: &mut VecDeque<RecordedView>| {
+            passes.note(world.stamp(), depth, Vec::new(), RENDER);
+            // (the camera moves a little in each frame)
+            let view = View { position: [presents.get() as f32, depth as f32, 0.0], ..view };
+            let viewport = RENDER.map(|n| n as f32);
+            RecordedView::push(views, RecordedView { frame: world.stamp(), viewport, depth, view, prepass: false, consumed: false });
+        };
+        let found = |passes: &gbuffer::Passes, views: &VecDeque<RecordedView>| {
+            let now = world.upscale();
+            passes.latest(DEPTH).is_some_and(|b| fresh(b.frame, now)) && views.iter().any(|v| v.fits_surface(RENDER, now, DEPTH))
+        };
+        pass(DEPTH, &mut passes, &mut views);
+        let mut out = Vec::new();
+        for (part, per) in per.into_iter().enumerate() {
+            for frame in 0..40 {
+                if other && part == 1 && frame == 0 {
+                    pass(7, &mut passes, &mut views);
+                }
+                let ok = match order {
+                    Order::PassFirst => {
+                        pass(DEPTH, &mut passes, &mut views);
+                        let ok = found(&passes, &views);
+                        present(per);
+                        ok
+                    }
+                    Order::UpscaleFirst => {
+                        let ok = found(&passes, &views);
+                        pass(DEPTH, &mut passes, &mut views);
+                        present(per);
+                        ok
+                    }
+                    Order::PresentBeforePass => {
+                        let ok = found(&passes, &views);
+                        present(per);
+                        pass(DEPTH, &mut passes, &mut views);
+                        ok
+                    }
+                };
+                if !ok {
+                    out.push(part as u64 * 40 + frame);
+                }
+            }
+            present(menu);
+        }
+        out
+    }
+
+    const ORDERS: [Order; 3] = [Order::PassFirst, Order::UpscaleFirst, Order::PresentBeforePass];
+
+    /// A menu opens and closes: no frame of the world is refused, whichever list is recorded
+    /// first, for a menu of any length, and also when the first pass behind it is of another
+    /// depth texture (which must not take the old one out of the lists).
+    #[test]
+    fn no_frame_is_refused_when_a_menu_closes() {
+        for menu in [0, 5, 11, 12, 13, 300, 100_000] {
+            for order in ORDERS {
+                for other in [false, true] {
+                    assert_eq!(refused([1, 1], menu, order, other, false), [], "menu {menu}, {order:?}, another depth first {other}");
+                }
+            }
+        }
+    }
+
+    /// The same with frame generation going off for the menu and on behind it, on and off, or
+    /// changing its number of frames: more presents to a frame of the world.
+    #[test]
+    fn no_frame_is_refused_when_frame_generation_goes_off_and_on() {
+        for per in [[1, 2], [2, 1], [2, 2], [1, 4], [4, 1]] {
+            for menu in [0, 300] {
+                for order in ORDERS {
+                    assert_eq!(refused(per, menu, order, false, false), [], "presents a frame {per:?}, menu {menu}, {order:?}");
+                }
+            }
+        }
+    }
+
+    /// The control: by presents, as it was, the first frame behind a menu is refused where the
+    /// upscale is recorded first, and only there.
+    #[test]
+    fn by_presents_the_first_frame_behind_a_menu_was_refused() {
+        for order in [Order::UpscaleFirst, Order::PresentBeforePass] {
+            for other in [false, true] {
+                assert_eq!(refused([1, 1], 300, order, other, true), [40], "{order:?}, another depth first {other}");
+            }
+        }
+        assert_eq!(refused([1, 1], 300, Order::PassFirst, false, true), []);
+        assert_eq!(refused([1, 1], 5, Order::UpscaleFirst, false, true), []);
+    }
+
+    /// Something that has not been seen for more than [`FRESH_FRAMES`] upscales is old.
+    #[test]
+    fn a_pass_that_stopped_is_refused() {
+        let world = World::new();
+        let seen = world.stamp();
+        for _ in 0..=FRESH_FRAMES {
+            assert!(fresh(seen, world.upscale()));
+        }
+        assert!(!fresh(seen, world.upscale()));
     }
 
     #[test]
